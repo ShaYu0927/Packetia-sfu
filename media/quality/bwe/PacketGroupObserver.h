@@ -10,6 +10,13 @@
 
 namespace media
 {
+ /* 已接收包的发送时间和 接收时间，用于判断突发到达*/
+struct BurstReference
+{
+    uint64_t send_time_ms;
+    uint64_t receive_time_ms;
+};
+
 struct PacketGroup
 {
     uint64_t id = 0;                               /* 分组标识。 */
@@ -24,6 +31,7 @@ struct PacketGroup
     uint64_t lost_bytes = 0;                       /* 丢失数据包的累计字节数。 */
     std::optional<double> queue_delay_ms;         /* 估算的排队时延，单位：毫秒；无法估算时为空。 */
     std::optional<uint64_t> last_received_send_time_ms; /* 已接收包的最晚发送时间，供组间时延计算使用。 */
+
 };
 
 struct PacketGroupContext
@@ -42,6 +50,7 @@ struct PacketGroupObservation
     std::optional<double> loss_rate;              /* 丢包率，通常取值为 0～1；无有效统计时为空。 */
     std::optional<double> delay_trend_slope;      /* 时延对接收时间的回归斜率，单位为 ms/ms。 */
 };
+
 
 class IPacketGroupObserver
 {
@@ -74,6 +83,7 @@ private:
     std::array<uint64_t, kDedupWindowSize> seen_sequences_{};   /* 	记录最近处理过的扩展序号，避免同一包反馈被重复计算 */
     int64_t newest_sequence_ = -1;                              /*  保存最新序号，用于维护去重窗口、识别过旧反馈 */
     std::optional<PacketGroup> pending_group_;                  /* 正在收集、尚未完成的分组，可跨多次反馈继续累积 */
+    std::optional<BurstReference> burst_reference_;
     std::optional<PacketGroup> previous_group_;                 /* 保留前一个分组，供相邻分组的时间差计算使用. */
     struct TrendSample
     {

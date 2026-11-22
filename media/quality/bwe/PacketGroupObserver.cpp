@@ -75,6 +75,7 @@ void PacketGroupObserver::Reset()
     seen_sequences_.fill(0);
     newest_sequence_ = -1;
     pending_group_.reset();
+    burst_reference_.reset();
     ResetTrend();
 }
 
@@ -94,15 +95,34 @@ void PacketGroupObserver::ResetTrend()
 std::optional<PacketGroup> PacketGroupObserver::AddPacketToGroup(const PacketFeedback& packet)
 {
     const uint64_t send_time_ms = packet.sent_packet.send_time_ms;
-    // 已完成组不再修改；先检查倒退时间，避免无符号减法下溢。
+    bool is_burst = false;
+
     if (pending_group_ && send_time_ms < pending_group_->first_send_time_ms)
         return std::nullopt;
 
+    /* 判断当前包是否与上一已接收包构成突发到达 */
+    if(pending_group_ && packet.received && burst_reference_.has_value())
+    {
+        const uint64_t previous_send_time_ms = burst_reference_->send_time_ms;
+        const uint64_t previous_receive_time_ms = burst_reference_->receive_time_ms;
+
+        /* 时间倒退可能造成乱序，先检查再做无符号减法，避免越界*/
+        if(send_time_ms >= previous_send_time_ms && packet.receive_time_ms >= previous_receive_time_ms)
+        {
+            const uint64_t send_delta_ms = send_time_ms - previous_send_time_ms;
+            const uint64_t receive_delta_ms = packet.receive_time_ms - previous_receive_time_ms;
+
+            /* 接收间隔小于5 ms， 并且小于发送间隔*/
+            is_burst = receive_delta_ms < kGroupDurationMs && receive_delta_ms < send_delta_ms;
+        }
+    }
+
     std::optional<PacketGroup> completed;
-    if (pending_group_ && send_time_ms - pending_group_->first_send_time_ms > kGroupDurationMs)
+    if (pending_group_ && send_time_ms - pending_group_->first_send_time_ms > kGroupDurationMs && !is_burst)
     {
         completed = *pending_group_;
         pending_group_.reset();
+        burst_reference_.reset();
     }
 
     if (!pending_group_)
@@ -124,6 +144,8 @@ std::optional<PacketGroup> PacketGroupObserver::AddPacketToGroup(const PacketFee
             group.first_receive_time_ms = packet.receive_time_ms;
         if (!group.last_receive_time_ms || packet.receive_time_ms > *group.last_receive_time_ms)
             group.last_receive_time_ms = packet.receive_time_ms;
+
+        burst_reference_ = BurstReference{ send_time_ms, packet.receive_time_ms};
     }
     else
     {
