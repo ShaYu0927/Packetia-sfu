@@ -4,6 +4,7 @@
 #include "SendSideController.h"
 
 #include <algorithm>
+#include <iostream>
 #include <limits>
 
 namespace
@@ -157,23 +158,27 @@ TEST(ProbeController, GrowingQueueStopsExecutionBeforeFinishedAfterEnoughObserva
 {
     ProbeController controller;
     const auto plan = Start(controller);
-    auto feedback = Receipts();
-    feedback.feedback_time_ms = 1200;
-    feedback.packet_feedbacks.resize(13); // Only 96 ms: too short to judge queue growth.
-    for (size_t i = 0; i < feedback.packet_feedbacks.size(); ++i)
-        feedback.packet_feedbacks[i].receive_time_ms = 50000 + i * 12;
-    controller.OnFeedback(feedback, {}, {});
+    auto first = Receipts();
+    first.feedback_time_ms = 1200;
+    first.packet_feedbacks.resize(14);
+    for (size_t index = 0; index < first.packet_feedbacks.size(); ++index)
+        first.packet_feedbacks[index].receive_time_ms = 50000 + index * 12;
+
+    TransportFeedback second;
+    second.feedback_time_ms = 1220;
+    second.packet_feedbacks.push_back(first.packet_feedbacks.back());
+    first.packet_feedbacks.pop_back();
+
+    controller.OnFeedback(first, {}, {});
     EXPECT_FALSE(controller.TakeResult());
-    auto packet = feedback.packet_feedbacks.back();
-    ++packet.sent_packet.transport_sequence;
-    packet.sent_packet.send_time_ms += 8;
-    packet.receive_time_ms += 12;
-    feedback.packet_feedbacks.push_back(packet);
-    controller.OnFeedback(feedback, {}, {});
+    EXPECT_EQ(controller.OnProcessInterval(Context(first.feedback_time_ms)).reason,
+        ProbeDecisionReason::InProgress);
+
+    controller.OnFeedback(second, {}, {});
     const auto result = controller.TakeResult();
     ASSERT_TRUE(result);
     EXPECT_EQ(result->outcome, ProbeOutcome::Congested);
-    EXPECT_EQ(result->at_time_ms, 1200U);
+    EXPECT_EQ(result->at_time_ms, second.feedback_time_ms);
     EXPECT_EQ(result->capacity_bps, 0U);
     Finish(controller, plan);
     EXPECT_FALSE(controller.TakeResult());
@@ -206,13 +211,59 @@ TEST(ProbeController, RawTwccLossStopsExecutionEvenIfSmoothedEstimateHasNoLoss)
     Start(controller);
     auto feedback = Receipts();
     feedback.feedback_time_ms = 1200;
-    feedback.packet_feedbacks.resize(10);
+    feedback.packet_feedbacks.resize(20);
     feedback.packet_feedbacks[0].received = false;
     feedback.packet_feedbacks[1].received = false;
     controller.OnFeedback(feedback, {}, {});
     const auto result = controller.TakeResult();
     ASSERT_TRUE(result);
     EXPECT_EQ(result->outcome, ProbeOutcome::Congested);
+    EXPECT_EQ(result->evidence.reason, ProbeResultReason::FeedbackLoss);
+    EXPECT_EQ(result->evidence.packets, 20U);
+    EXPECT_EQ(result->evidence.lost, 2U);
+}
+
+TEST(ProbeController, SmallLossReportCanBeCorrectedByLaterReceipts)
+{
+    ProbeController controller;
+    const auto plan = Start(controller);
+    auto first = Receipts();
+    first.feedback_time_ms = 1090;
+    first.packet_feedbacks.resize(6);
+    first.packet_feedbacks[0].received = false;
+    first.packet_feedbacks[1].received = false;
+    BweResult bwe;
+    bwe.loss_rate = 2.0 / 6.0;
+    controller.OnFeedback(first, {}, bwe);
+    EXPECT_FALSE(controller.TakeResult());
+
+    Finish(controller, plan);
+    controller.OnFeedback(Receipts(), {}, {});
+    const auto result = controller.TakeResult();
+    ASSERT_TRUE(result);
+    EXPECT_EQ(result->outcome, ProbeOutcome::Succeeded);
+    EXPECT_EQ(result->evidence.lost, 0U);
+}
+
+TEST(ProbeController, LossBeforeProbeWindowDoesNotStopExecution)
+{
+    ProbeController controller;
+    Start(controller);
+    auto feedback = Receipts();
+    feedback.feedback_time_ms = 1200;
+    feedback.packet_feedbacks.resize(4);
+    auto& old_received = feedback.packet_feedbacks[0];
+    old_received.sent_packet.send_time_ms = 984;
+    old_received.sent_packet.is_probe = false;
+    auto& old_lost = feedback.packet_feedbacks[1];
+    old_lost.sent_packet.send_time_ms = 992;
+    old_lost.sent_packet.is_probe = false;
+    old_lost.received = false;
+
+    controller.OnFeedback(feedback, {}, {});
+    EXPECT_FALSE(controller.TakeResult());
+    EXPECT_EQ(controller.OnProcessInterval(Context(feedback.feedback_time_ms)).reason,
+        ProbeDecisionReason::InProgress);
 }
 
 TEST(ProbeController, ExecutionWithoutReceiptsTimesOutAndBacksOff)
@@ -421,6 +472,237 @@ TEST(ProbeLoop, SuccessfulFeedbackRaisesBudgetAndPersistsInRateController)
     controller.OnNetworkRouteChange({1700, config.bitrate});
     EXPECT_FALSE(controller.LastProbeResult());
     EXPECT_FALSE(controller.GetNetworkState(1700).has_target_rate);
+}
+
+TEST(ProbeLoop, RecoversAboveWeakLinkBudgetAfterProbeBackoff)
+{
+    constexpr uint32_t weak_capacity_bps = 350000;
+    constexpr uint32_t recovered_capacity_bps = 1200000;
+    constexpr uint64_t first_probe_ms = 1000;
+    constexpr uint64_t feedback_delay_ms = 650;
+    constexpr uint64_t recovery_ms = 3000;
+    constexpr uint64_t retry_ms = first_probe_ms + feedback_delay_ms + 6000;
+    constexpr uint64_t packet_bytes = 280;
+    constexpr uint64_t packet_budget_bytes = 300;
+
+    NetworkControllerConfig config;
+    config.bitrate = {100000, weak_capacity_bps, recovered_capacity_bps};
+    config.feedback_timeout_ms = 10000;
+    GoogCcNetworkController controller(config);
+    int64_t next_sequence = 0;
+    const auto run_probe = [&](const ProbePlan& plan, uint64_t start_ms, uint32_t capacity_bps) {
+        const uint64_t packet_count = plan.max_bytes / packet_budget_bytes;
+        TransportFeedback feedback;
+        feedback.feedback_time_ms = start_ms + feedback_delay_ms;
+        for (uint64_t index = 0; index < packet_count; ++index)
+        {
+            const auto send_offset_ms = index * plan.duration_ms / packet_count;
+            const auto link_offset_ms = index * packet_bytes * 8000 / capacity_bps;
+            PacketFeedback packet;
+            packet.sent_packet.transport_sequence = next_sequence++;
+            packet.sent_packet.send_time_ms = start_ms + send_offset_ms;
+            packet.sent_packet.size_bytes = packet_bytes;
+            packet.sent_packet.is_probe = true;
+            packet.sent_packet.probe_cluster_id = plan.cluster_id;
+            packet.received = true;
+            packet.receive_time_ms = start_ms + std::max(send_offset_ms, link_offset_ms);
+            feedback.packet_feedbacks.push_back(packet);
+        }
+        controller.OnProbeEvent({ProbeEventType::Started, plan, 1, start_ms, 0});
+        controller.OnProbeEvent({ProbeEventType::Finished, plan, 1,
+            start_ms + plan.duration_ms, packet_count * packet_budget_bytes});
+        return controller.OnTransportPacketsFeedback({std::move(feedback)});
+    };
+
+    ProbeRequest request{first_probe_ms, 1, 0, 400000};
+    auto first = controller.GetProbeDecision(request).plan;
+    ASSERT_TRUE(first);
+    first->cluster_id = 1;
+    const auto weak_update = run_probe(*first, first_probe_ms, weak_capacity_bps);
+    ASSERT_TRUE(controller.LastProbeResult());
+    EXPECT_EQ(controller.LastProbeResult()->outcome, ProbeOutcome::Congested);
+    ASSERT_TRUE(weak_update.has_target_rate);
+    EXPECT_LE(weak_update.target_rate.target_bitrate_bps, weak_capacity_bps);
+
+    for (const uint64_t now_ms : {recovery_ms, retry_ms - 1})
+    {
+        controller.OnProcessInterval({now_ms});
+        request.now_ms = now_ms;
+        const auto decision = controller.GetProbeDecision(request);
+        EXPECT_EQ(decision.reason, ProbeDecisionReason::CoolingDown);
+        EXPECT_FALSE(decision.plan);
+    }
+
+    controller.OnProcessInterval({retry_ms});
+    request.now_ms = retry_ms;
+    auto retry = controller.GetProbeDecision(request).plan;
+    ASSERT_TRUE(retry);
+    retry->cluster_id = 2;
+    const auto update = run_probe(*retry, retry_ms, recovered_capacity_bps);
+    ASSERT_TRUE(controller.LastProbeResult());
+    EXPECT_EQ(controller.LastProbeResult()->outcome, ProbeOutcome::Succeeded);
+    ASSERT_TRUE(update.has_target_rate);
+    EXPECT_GT(update.target_rate.target_bitrate_bps, weak_capacity_bps);
+}
+
+TEST(ProbeLoop, ComparesRecoveryProbeCapsOn700KbpsLink)
+{
+    constexpr uint32_t link_bps = 700000;
+    constexpr uint32_t initial_target_bps = 500000;
+    constexpr uint32_t audio_bps = 30000;
+    constexpr uint32_t video_bps = 400000;
+    constexpr uint64_t probe_start_ms = 1300;
+    constexpr uint64_t microseconds_per_second = 1000000;
+    constexpr uint64_t padding_budget_bytes = 300;
+    constexpr uint64_t padding_rtp_bytes = 260;
+    constexpr uint64_t audio_packet_bytes = 75;
+
+    for (const uint32_t cap_bps : {0U, 680000U})
+    {
+        SCOPED_TRACE(cap_bps);
+        DownlinkBandwidthAllocator allocator;
+        const std::vector<DownlinkDemand> demands{
+            {"audio", true, true, 128, audio_bps}, {"video", false, true, 128, video_bps}};
+        const auto required = allocator.RequiredBudgetToResume(audio_bps, video_bps);
+        ASSERT_EQ(required, 600000U);
+        DownlinkBandwidthBudget budget;
+        budget.estimate_valid = true;
+        budget.target_bps = initial_target_bps;
+        budget.measured_at_ms = 1000;
+        allocator.Allocate(budget, demands, 1000);
+        ASSERT_FALSE(allocator.Allocate(budget, demands, probe_start_ms)[1].allowed);
+
+        NetworkControllerConfig config;
+        config.bitrate = {100000, initial_target_bps, 2000000};
+        if (cap_bps)
+            config.probe_controller_factory = [cap_bps] { return std::make_unique<ProbeController>(cap_bps); };
+        GoogCcNetworkController controller(config);
+        auto plan = controller.GetProbeDecision({probe_start_ms, 1, audio_bps, video_bps, required}).plan;
+        ASSERT_TRUE(plan);
+        EXPECT_EQ(plan->pacing_bitrate_bps, cap_bps ? cap_bps : 750000U);
+        EXPECT_EQ(plan->pacing_bitrate_bps, audio_bps + plan->bitrate_bps);
+        plan->cluster_id = 7;
+
+        struct SimulatedPacket
+        {
+            uint64_t send_offset_us;
+            bool padding;
+        };
+        const uint64_t packet_count = plan->max_bytes / padding_budget_bytes;
+        const uint64_t duration_us = uint64_t(plan->duration_ms) * 1000;
+        std::vector<SimulatedPacket> packets;
+        for (uint64_t index = 0; index < packet_count; ++index)
+            packets.push_back({index * padding_budget_bytes * 8 * microseconds_per_second / plan->bitrate_bps, true});
+        for (uint64_t offset_us = 0; offset_us < duration_us; offset_us += 20000)
+            packets.push_back({offset_us, false});
+        std::stable_sort(packets.begin(), packets.end(), [](const auto& left, const auto& right) {
+            return left.send_offset_us < right.send_offset_us;
+        });
+
+        uint64_t link_free_us = 0;
+        int64_t sequence = 0;
+        TransportFeedback feedback;
+        for (const auto& simulated : packets)
+        {
+            const uint64_t link_bytes = simulated.padding ? padding_budget_bytes : audio_packet_bytes;
+            link_free_us = std::max(link_free_us, simulated.send_offset_us) +
+                (link_bytes * 8 * microseconds_per_second + link_bps - 1) / link_bps;
+            PacketFeedback packet;
+            packet.sent_packet.transport_sequence = sequence++;
+            packet.sent_packet.send_time_ms = probe_start_ms + simulated.send_offset_us / 1000;
+            packet.sent_packet.size_bytes = simulated.padding ? padding_rtp_bytes : audio_packet_bytes;
+            packet.sent_packet.is_probe = simulated.padding;
+            packet.sent_packet.probe_cluster_id = simulated.padding ? plan->cluster_id : -1;
+            packet.received = true;
+            packet.receive_time_ms = probe_start_ms + link_free_us / 1000;
+            feedback.packet_feedbacks.push_back(packet);
+        }
+
+        const uint64_t finish_ms = probe_start_ms + plan->duration_ms;
+        feedback.feedback_time_ms = std::max(finish_ms, probe_start_ms + (link_free_us + 999) / 1000) + 50;
+        controller.OnProbeEvent({ProbeEventType::Started, *plan, 1, probe_start_ms, 0});
+        controller.OnProbeEvent({ProbeEventType::Finished, *plan, 1, finish_ms, packet_count * padding_budget_bytes});
+        const auto update = controller.OnTransportPacketsFeedback({feedback});
+        const auto result = controller.LastProbeResult();
+        ASSERT_TRUE(result);
+        ASSERT_TRUE(update.has_target_rate);
+        ASSERT_EQ(result->outcome, cap_bps ? ProbeOutcome::Succeeded : ProbeOutcome::Congested);
+        budget.estimate_valid = update.target_rate.estimate.bandwidth_bps != 0;
+        budget.measured_at_ms = feedback.feedback_time_ms;
+        budget.target_bps = update.target_rate.target_bitrate_bps;
+        allocator.Allocate(budget, demands, feedback.feedback_time_ms);
+        const auto allocations = allocator.Allocate(budget, demands, feedback.feedback_time_ms + 1000);
+        const bool video_admitted = allocations[1].allowed;
+        std::cout << "[PROBE_COMPARISON] planned_total_bps=" << plan->pacing_bitrate_bps
+                  << " padding_rtp_bytes=" << packet_count * padding_rtp_bytes
+                  << " outcome=" << (cap_bps ? "succeeded" : "congested")
+                  << " measured_capacity_bps=" << result->capacity_bps
+                  << " target_bps=" << budget.target_bps << " video_admitted=" << video_admitted << '\n';
+        EXPECT_LT(budget.target_bps, *required);
+        EXPECT_FALSE(video_admitted);
+    }
+}
+
+TEST(ProbeLoop, DefaultFeedbackTimeoutClearsBackoffWhenTwccGoesSilent)
+{
+    constexpr uint64_t congested_feedback_ms = 1200;
+    constexpr uint64_t feedback_expires_ms = congested_feedback_ms + 5000;
+    constexpr uint64_t cooldown_ends_ms = congested_feedback_ms + 6000;
+
+    for (const bool media_feedback_continues : {false, true})
+    {
+        SCOPED_TRACE(media_feedback_continues ? "Media TWCC continues" : "TWCC goes silent");
+        NetworkControllerConfig config;
+        config.bitrate = Context().constraints;
+        GoogCcNetworkController controller(config);
+        auto plan = controller.GetProbeDecision(Context().request).plan;
+        ASSERT_TRUE(plan);
+        plan->cluster_id = 7;
+        controller.OnProbeEvent({ProbeEventType::Started, *plan, 1, 1000, 0});
+
+        auto lost = Receipts();
+        lost.feedback_time_ms = congested_feedback_ms;
+        lost.packet_feedbacks.resize(10);
+        for (auto& packet : lost.packet_feedbacks) packet.received = false;
+        controller.OnTransportPacketsFeedback({std::move(lost)});
+        ASSERT_TRUE(controller.LastProbeResult());
+        ASSERT_EQ(controller.LastProbeResult()->outcome, ProbeOutcome::Congested);
+
+        if (media_feedback_continues)
+        {
+            PacketFeedback audio;
+            audio.sent_packet.transport_sequence = 10;
+            audio.sent_packet.send_time_ms = 3950;
+            audio.sent_packet.size_bytes = 160;
+            audio.received = true;
+            audio.receive_time_ms = 52950;
+            TransportFeedback media_feedback;
+            media_feedback.feedback_time_ms = 4000;
+            media_feedback.packet_feedbacks.push_back(audio);
+            controller.OnTransportPacketsFeedback({std::move(media_feedback)});
+        }
+
+        const auto decision_at = [&](uint64_t now_ms) {
+            controller.OnProcessInterval({now_ms});
+            return controller.GetProbeDecision(Context(now_ms).request);
+        };
+        EXPECT_EQ(decision_at(feedback_expires_ms - 1).reason, ProbeDecisionReason::CoolingDown);
+        const auto at_timeout = decision_at(feedback_expires_ms);
+        if (media_feedback_continues)
+        {
+            EXPECT_EQ(at_timeout.reason, ProbeDecisionReason::CoolingDown);
+            EXPECT_EQ(decision_at(cooldown_ends_ms - 1).reason, ProbeDecisionReason::CoolingDown);
+            const auto at_cooldown_end = decision_at(cooldown_ends_ms);
+            ASSERT_TRUE(at_cooldown_end.plan);
+            EXPECT_EQ(at_cooldown_end.plan->generation, plan->generation);
+        }
+        else
+        {
+            ASSERT_TRUE(at_timeout.plan);
+            EXPECT_NE(at_timeout.plan->generation, plan->generation);
+            EXPECT_FALSE(controller.LastProbeResult());
+        }
+    }
 }
 
 TEST(ProbeLoop, AlreadyReceivedFeedbackCanCompleteOnFinishedEvent)

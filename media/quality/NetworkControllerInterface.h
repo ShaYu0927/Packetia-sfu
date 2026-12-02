@@ -65,6 +65,8 @@ struct RoundTripTimeUpdate
 struct TransportPacketsFeedbackMessage
 {
     TransportFeedback feedback;
+    // Positive receipts for probe packets already counted missing by BWE.
+    std::vector<PacketFeedback> probe_corrections{};
 };
 
 /**

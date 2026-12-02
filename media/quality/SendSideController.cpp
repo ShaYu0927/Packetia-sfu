@@ -135,21 +135,41 @@ bool SendSideController::OnRtcpPacket(const uint8_t* data, size_t size, uint64_t
         {
             ++diagnostic_totals_.twcc_reports_total;
             auto feedback = adapter_.Build(report, history_, receive_time_ms);
+            diagnostic_totals_.unmatched_twcc_packets_total += report.packets.size() - feedback.packet_feedbacks.size();
+
+            std::vector<PacketFeedback> probe_corrections;
+            auto& packets = feedback.packet_feedbacks;
+            const auto remaining = std::remove_if(packets.begin(), packets.end(), [&](const PacketFeedback& packet) {
+                const auto& sent = packet.sent_packet;
+                const auto sequence = sent.transport_sequence;
+
+                if (sent.is_probe && !packet.received)
+                {
+                    return !history_.MarkReportedMissing(sequence);
+                }
+
+                const bool is_correction = sent.is_probe && history_.WasReportedMissing(sequence);
+                history_.RemovePacket(sequence);
+
+                if (is_correction)
+                    probe_corrections.push_back(packet);
+
+                return is_correction;
+            });
+            packets.erase(remaining, packets.end());
+
+            const bool has_fresh_feedback = !feedback.packet_feedbacks.empty();
+            if (!has_fresh_feedback && probe_corrections.empty()) continue;
             diagnostic_totals_.matched_feedback_packets_total += feedback.packet_feedbacks.size();
-            diagnostic_totals_.received_feedback_packets_total += feedback.ReceivedCount();
-            if (report.packets.size() > feedback.packet_feedbacks.size())
-                diagnostic_totals_.unmatched_twcc_packets_total += report.packets.size() - feedback.packet_feedbacks.size();
-            if (feedback.packet_feedbacks.empty()) continue;
-            /* 已经收到反馈的包不再需要保留在发送历史中 */
-            for (const auto& packet : feedback.packet_feedbacks)
-                history_.RemovePacket(packet.sent_packet.transport_sequence);
-            
-            /* 把逐包反馈交给拥塞控制器 */
-            update = controller_.OnTransportPacketsFeedback({std::move(feedback)});
-            has_twcc_ = true;
-            
-            /* 记录最近一次有效 TWCC 的本地接收时间 */
-            last_valid_twcc_receive_time_ms_ = receive_time_ms;
+            diagnostic_totals_.received_feedback_packets_total += feedback.ReceivedCount() + probe_corrections.size();
+            diagnostic_totals_.corrected_probe_packets_total += probe_corrections.size();
+            auto twcc_update = controller_.OnTransportPacketsFeedback({std::move(feedback), std::move(probe_corrections)});
+            if (twcc_update.HasUpdates()) update = std::move(twcc_update);
+            if (has_fresh_feedback)
+            {
+                has_twcc_ = true;
+                last_valid_twcc_receive_time_ms_ = receive_time_ms;
+            }
         }
 
         /*

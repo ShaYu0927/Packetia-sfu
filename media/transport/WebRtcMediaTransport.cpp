@@ -1,11 +1,32 @@
 #include "WebRtcMediaTransport.h"
+#include <charconv>
 #include <chrono>
+#include <cstdlib>
+#include <string_view>
 
 namespace media::transport
 {
+namespace
+{
+NetworkControllerConfig WebRtcNetworkControllerConfig()
+{
+    NetworkControllerConfig config;
+    if (const auto* value = std::getenv("PACKETIA_QOS_PROBE_MAX_TOTAL_BPS"))
+    {
+        const std::string_view text(value);
+        uint32_t cap_bps = 0;
+        const auto end = text.data() + text.size();
+        const auto parsed = std::from_chars(text.data(), end, cap_bps);
+        if (parsed.ec == std::errc{} && parsed.ptr == end && cap_bps)
+            config.probe_controller_factory = [cap_bps] { return std::make_unique<ProbeController>(cap_bps); };
+    }
+    return config;
+}
+}
+
 WebRtcMediaTransport::WebRtcMediaTransport(uint64_t id, Dispatch dispatch, PacedSendQueue::Schedule schedule)
     : id_(id), dispatch_(std::move(dispatch)), schedule_(std::move(schedule)),
-      controller_(std::make_shared<media::SendSideController>())
+      controller_(std::make_shared<media::SendSideController>(WebRtcNetworkControllerConfig()))
 {
     controller_->SetNetworkAvailable(false);
 }

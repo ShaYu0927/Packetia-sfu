@@ -82,6 +82,30 @@ struct ProbeEvent
 // Execution completion alone is never evidence of available capacity.
 enum class ProbeOutcome { Succeeded, Inconclusive, Congested, TimedOut, Aborted };
 
+enum class ProbeResultReason
+{
+    Unspecified,
+    BandwidthOveruse,
+    BandwidthLoss,
+    FeedbackLoss,
+    PaddingLoss,
+    PaddingArrivalSpan,
+    MediaAndPaddingArrivalSpan,
+    LowSendRate,
+};
+
+const char* ToString(ProbeResultReason reason);
+
+struct ProbeResultEvidence
+{
+    ProbeResultReason reason = ProbeResultReason::Unspecified;
+    std::optional<size_t> packets;
+    std::optional<size_t> lost;
+    std::optional<uint64_t> send_span_ms;
+    std::optional<uint64_t> receive_span_ms;
+    std::optional<double> bandwidth_loss_rate;
+};
+
 struct ProbeResult
 {
     int cluster_id = -1;
@@ -89,6 +113,7 @@ struct ProbeResult
     ProbeOutcome outcome = ProbeOutcome::Inconclusive;
     uint32_t capacity_bps = 0;
     uint64_t at_time_ms = 0;
+    ProbeResultEvidence evidence{};
 };
 
 // Transport-owned; called under the SendSideController mutex, without I/O or callbacks.
@@ -108,6 +133,9 @@ public:
 class ProbeController final : public IProbeController
 {
 public:
+    ProbeController() = default;
+    explicit ProbeController(uint32_t max_total_probe_bps)
+        : max_total_probe_bps_(max_total_probe_bps) {}
     ProbeDecision OnProcessInterval(const ProbeContext& context) override;
     void OnFeedback(const TransportFeedback& feedback,
                     const PacketGroupObservation& groups, const BweResult& estimate) override;
@@ -129,7 +157,9 @@ private:
     ProbeDecisionReason CheckStartConditions(const ProbeContext& context) const;
     ProbeDecision BuildPlan(const ProbeContext& context) const;
     void Evaluate(uint64_t now_ms);
-    void Complete(ProbeOutcome outcome, uint64_t now_ms, uint32_t capacity_bps = 0);
+    void Complete(ProbeOutcome outcome, uint64_t now_ms, uint32_t capacity_bps = 0,
+                  ProbeResultEvidence evidence = {});
+    const uint32_t max_total_probe_bps_ = 0;
     std::optional<Cluster> cluster_;
     std::optional<ProbeResult> result_;
     std::optional<uint64_t> last_completed_ms_;

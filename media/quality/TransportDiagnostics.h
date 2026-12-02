@@ -30,6 +30,7 @@ struct TransportDiagnostics
     uint64_t twcc_reports_total = 0, rr_reports_total = 0;
     uint64_t matched_feedback_packets_total = 0, received_feedback_packets_total = 0;
     uint64_t unmatched_twcc_packets_total = 0;
+    uint64_t corrected_probe_packets_total = 0;
     ControllerDiagnostics controller;
     std::optional<ProbePlan> active_probe;
     std::optional<ProbeResult> last_probe_result;

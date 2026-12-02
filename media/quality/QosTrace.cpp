@@ -94,6 +94,10 @@ void QosTrace::Observe(uint64_t id, const TransportDiagnostics& snapshot,
             emit_("qos_probe_result", {{"transport_id", id}, {"monotonic_ms", result.at_time_ms},
                 {"path_epoch", snapshot.path_epoch}, {"cluster_id", result.cluster_id},
                 {"generation", result.generation}, {"outcome", OutcomeName(result.outcome)},
+                {"reason", ToString(result.evidence.reason)},
+                {"evidence_packets", result.evidence.packets}, {"evidence_lost_packets", result.evidence.lost},
+                {"send_span_ms", result.evidence.send_span_ms}, {"receive_span_ms", result.evidence.receive_span_ms},
+                {"bandwidth_loss_rate", result.evidence.bandwidth_loss_rate},
                 {"capacity_bps", result.outcome == ProbeOutcome::Succeeded ? std::optional<uint32_t>(result.capacity_bps) : std::nullopt}});
             probe_result_ = identity;
         }
@@ -118,6 +122,7 @@ void QosTrace::Observe(uint64_t id, const TransportDiagnostics& snapshot,
     add("rr_reports_total", snapshot.rr_reports_total); add("matched_feedback_packets_total", snapshot.matched_feedback_packets_total);
     add("received_feedback_packets_total", snapshot.received_feedback_packets_total);
     add("unmatched_twcc_packets_total", snapshot.unmatched_twcc_packets_total);
+    add("corrected_probe_packets_total", snapshot.corrected_probe_packets_total);
     add("active_probe_cluster_id", snapshot.active_probe ? std::optional<int>(snapshot.active_probe->cluster_id) : std::nullopt);
     add("pacing_bitrate_bps", queue ? std::optional<uint32_t>(queue->pacing_bitrate_bps) : std::nullopt);
     add("queued_bytes", queue ? std::optional<uint64_t>(queue->queued_bytes) : std::nullopt);

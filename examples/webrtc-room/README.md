@@ -74,6 +74,12 @@ npm run qos:summary
 按 `pid + node_id + transport_id` 关联记录，其中浏览器 `sessionId` 对应该进程的 `transport_id`。
 当前只采样下行订阅连接，发布会话仅记录身份映射，因此发布会话样本数为 0 属于预期行为。
 
+对比下行探测力度时，用相同的媒体源和下行限速跑两次。第一轮执行 `npm start`，第二轮重启时执行
+`PACKETIA_QOS_PROBE_MAX_TOTAL_BPS=680000 npm start`。该值限制音频、视频和 padding 合计的探测计划码率。
+视频带宽暂停后，将两轮的下行限速都恢复到 `700 kbps`，对比 `qos_probe_started` 的
+`total_pacing_bps`、`qos_probe_result` 的结果、`qos_probe_execution` 的 `accounted_bytes`，
+以及 `qos_track_state` 回到 `forwarding` 的时间和后续状态。
+
 需要验证浏览器测试确实采集到服务端发送量、RTCP 反馈和分配日志时：
 
 ```sh
@@ -189,10 +195,55 @@ PACKETIA_DEMO_URL=http://127.0.0.1:18100 npm run check:quality
 | `quality-desktop.png` / `quality-mobile.png` | 浏览器页面截图 |
 | `duplex-result.json` | 原有三浏览器联调结果 |
 
-C++ 测试验证可重复的算法行为；浏览器测试验证本机真实收发及统计链路。
-当前测试没有对媒体 UDP 注入带宽、延迟或丢包，不能据此宣称公网弱网效果、20 Mbps 能力或多人容量达标。
-测拥塞降码率、暂停后恢复，需要在实际媒体路径施加网络条件，并结合服务器指标观察。
-Chrome 的 HTTP 请求限速不能替代 WebRTC UDP 弱网模拟。
+C++ 测试验证可重复的算法行为。`check:quality` 和 `check` 验证本机真实收发及统计链路。
+
+## 下行弱网实验
+
+在本地启动 `npm start`，再从本目录运行 `npm run check:weak-network`。测试启动两个独立的 Chrome 进程。
+发布端使用 360p30 固定运动画面、模拟音频和 Chrome 编码码率提示，实际发流码率会随编码器变化。
+订阅端的媒体 UDP 经过本机代理。代理对 SFU 到订阅端的报文按包含 IPv4 和 UDP 头部的字节数限速，
+队列等待上限为 150 ms，溢出后丢包。订阅端发回的 RTCP 经代理直接转发，发布端直连 SFU。
+
+| 阶段 | 下行带宽 | 时长 |
+| --- | ---: | ---: |
+| 基线 | 不限速 | 8 秒 |
+| 瓶颈 | 120 kbps | 12 秒 |
+| 部分恢复 | 700 kbps | 18 秒 |
+| 解除限速 | 不限速 | 12 秒 |
+
+如果启动时自定义了 `PACKETIA_DEMO_HTTP_PORT` 或 `PACKETIA_DEMO_MEDIA_PORT`，测试端使用相同设置。
+启动端设置 `PACKETIA_LOG_FILE` 时，在测试端用 `PACKETIA_QOS_TRACE_FILE` 指向同一文件。评估探测上限时，
+以 `PACKETIA_QOS_PROBE_MAX_TOTAL_BPS=680000 npm start` 重启，再重复同一实验。
+
+每次运行在 `artifacts/weak-network-时间戳-进程号/` 保留 `result.json`、`server-qos.jsonl` 和 `server-summary.json`。
+`result.json` 包含各阶段的实际吞吐、队列溢出、接收帧率、音频包有进展的采样窗口、视频状态和探测结果。
+测试检查选中的 ICE 候选对、实际瓶颈丢包和有效 TWCC。视频恢复时机与探测结果作为测量值记录。
+音频窗口按收到的 RTP 负载统计，解码恢复时间的采样粒度约为一秒。实验覆盖本机单向容量变化与排队溢出。
+
+`qos_probe_result` 的 `reason` 给出探测中止的分支。`evidence_packets` 和 `evidence_lost_packets`
+记录该判定所用的包数。跨度判定同时记录 `send_span_ms` 和 `receive_span_ms`。
+探测包首次被报告丢失后，发送历史会保留该包，等待正向回执或历史过期。迟到回执用于修正探测簇，
+`qos_sample.corrected_probe_packets_total` 统计该连接累计修正的探测包。常规 BWE 的样本和时间戳沿用首次反馈。
+
+### 音频抖动缓冲
+
+```sh
+PACKETIA_WEAK_NETWORK_PROFILE=audio npm run check:weak-network
+PACKETIA_WEAK_NETWORK_PROFILE=audio PACKETIA_AUDIO_JITTER_BUFFER_TARGET_MS=20 npm run check:weak-network
+```
+
+音频模式用本机 UDP 代理按 20 ms 和 40 ms 周期成批交付下行报文，再恢复即时交付。各阶段持续 16 秒。
+这是浏览器接收侧的周期性到包实验。GCF 用例的端到端结果需用对应的蜂窝测试配置和声学测量链路复测。
+第二条命令给 Chrome 音频接收器设置 20 ms 缓冲目标提示。对比 `audio_playout` 的实际缓冲、
+内部目标、最低缓冲、丢失补偿样本和加减速样本，检查延迟变化及其播放代价。
+
+### 本机复测（2026-12-02，macOS）
+
+- 视频实验在 120 kbps 阶段出现 17 个下行队列溢出丢包，视频暂停，12 个采样窗口均收到音频 RTP。
+  升到 700 kbps 后队列没有溢出，一轮探测成功并估得约 240 kbps，18 秒内未恢复视频。
+  全程处理了 9 个迟到的探测回执。
+- 音频实验的一次默认配置与 20 ms 目标提示对照中，20 ms 批量到包阶段的实际缓冲均值约为 48 ms 和 57 ms，
+  40 ms 批量到包阶段约为 40 ms 和 56 ms。缓冲目标提示保留为实验选项。
 
 ## 本次验证记录（2026-11-18，macOS）
 

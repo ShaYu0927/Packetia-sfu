@@ -14,6 +14,7 @@ constexpr uint32_t kProbeDurationMs = 500;
 constexpr uint64_t kMaxProbeBytes = 128 * 1024;
 constexpr uint64_t kMinProbeBytes = 1500;
 constexpr size_t kMinFeedbackPackets = 5;
+constexpr size_t kMinEarlyLossPackets = 20;
 constexpr uint64_t kMinSendSpanMs = 100;
 constexpr double kMaxLossRate = 0.05;
 constexpr uint64_t kProbeOveragePercent = 150;
@@ -22,6 +23,14 @@ bool IsCongested(const BweResult& estimate)
 {
     return estimate.usage == BandwidthUsage::kOverUsing ||
         !std::isfinite(estimate.loss_rate) || estimate.loss_rate > kMaxLossRate;
+}
+
+bool HasEarlyLoss(size_t packets, size_t lost)
+{
+    // Smaller TWCC reports can mark reordered packets missing. Wait for more
+    // evidence unless loss is concentrated enough to stop the padding early.
+    return (packets >= kMinEarlyLossPackets && lost * 20 > packets) ||
+        (lost >= 3 && lost * 5 >= packets);
 }
 }
 
@@ -40,6 +49,21 @@ const char* ToString(ProbeDecisionReason reason)
     case ProbeDecisionReason::NetworkUnavailable: return "NetworkUnavailable";
     case ProbeDecisionReason::StalePath: return "StalePath";
     default: return "Unspecified";
+    }
+}
+
+const char* ToString(ProbeResultReason reason)
+{
+    switch (reason)
+    {
+    case ProbeResultReason::BandwidthOveruse: return "bandwidth_overuse";
+    case ProbeResultReason::BandwidthLoss: return "bandwidth_loss";
+    case ProbeResultReason::FeedbackLoss: return "feedback_loss";
+    case ProbeResultReason::PaddingLoss: return "padding_loss";
+    case ProbeResultReason::PaddingArrivalSpan: return "padding_arrival_span";
+    case ProbeResultReason::MediaAndPaddingArrivalSpan: return "media_and_padding_arrival_span";
+    case ProbeResultReason::LowSendRate: return "low_send_rate";
+    default: return nullptr;
     }
 }
 
@@ -87,7 +111,8 @@ ProbeDecision ProbeController::BuildPlan(const ProbeContext& context) const
     // The allocation threshold is a desired measured budget. Probe above it to
     // leave room for measurement headroom and conservative padding accounting.
     const uint64_t desired = (recovery_target * kProbeOveragePercent + 99) / 100;
-    const uint64_t total = std::min(ceiling, desired);
+    uint64_t total = std::min(ceiling, desired);
+    if (max_total_probe_bps_) total = std::min<uint64_t>(total, max_total_probe_bps_);
     if (total <= request.active_bitrate_bps) return {true, std::nullopt, ProbeDecisionReason::NoHeadroom};
 
     ProbePlan plan;
@@ -127,9 +152,11 @@ void ProbeController::OnProbeEvent(const ProbeEvent& event)
 void ProbeController::OnFeedback(const TransportFeedback& feedback, const PacketGroupObservation&,
                                   const BweResult& estimate)
 {
+    // 用 SFU 收到这批反馈的本地时间，先检查本轮探测是否已超时。
     OnTime(feedback.feedback_time_ms);
     if (!cluster_ || feedback.feedback_time_ms < cluster_->started_ms) return;
-    bool has_current_packet = false;
+    size_t current_packet_count = 0;
+    size_t current_lost_count = 0;
     for (const auto& packet : feedback.packet_feedbacks)
     {
         const auto& sent = packet.sent_packet;
@@ -137,14 +164,24 @@ void ProbeController::OnFeedback(const TransportFeedback& feedback, const Packet
             sent.send_time_ms - cluster_->started_ms >= cluster_->plan.duration_ms ||
             sent.send_time_ms > feedback.feedback_time_ms) continue;
         if (sent.is_probe && sent.probe_cluster_id != cluster_->plan.cluster_id) continue;
-        has_current_packet = true;
-        // Bound memory even if a peer supplies many fragmented or repeated reports.
-        if (cluster_->packets.size() < 4096) cluster_->packets.emplace(sent.transport_sequence, packet);
+        ++current_packet_count;
+        if (!packet.received) ++current_lost_count;
+        const auto known = cluster_->packets.find(sent.transport_sequence);
+        if (known != cluster_->packets.end())
+        {
+            if (!known->second.received && packet.received) known->second = packet;
+        }
+        else if (cluster_->packets.size() < 4096)
+            cluster_->packets.emplace(sent.transport_sequence, packet);
     }
-    // Media and padding share this transport. Media-only feedback can also stop a probe.
-    if (has_current_packet && (IsCongested(estimate) || feedback.LossRate() > kMaxLossRate))
+    if (current_packet_count > 0 &&
+        (estimate.usage == BandwidthUsage::kOverUsing || !std::isfinite(estimate.loss_rate)))
     {
-        Complete(ProbeOutcome::Congested, feedback.feedback_time_ms);
+        const auto reason = estimate.usage == BandwidthUsage::kOverUsing ? ProbeResultReason::BandwidthOveruse :
+            ProbeResultReason::BandwidthLoss;
+        Complete(ProbeOutcome::Congested, feedback.feedback_time_ms, 0,
+            {.reason = reason, .packets = current_packet_count, .lost = current_lost_count,
+             .bandwidth_loss_rate = std::isfinite(estimate.loss_rate) ? std::optional<double>(estimate.loss_rate) : std::nullopt});
         return;
     }
     Evaluate(feedback.feedback_time_ms);
@@ -154,13 +191,14 @@ void ProbeController::Evaluate(uint64_t now_ms)
 {
     if (!cluster_) return;
     const auto& cluster = *cluster_;
-    size_t probes = 0, lost = 0;
+    size_t probes = 0, lost = 0, all_lost = 0;
     uint64_t first = std::numeric_limits<uint64_t>::max(), last = 0;
     uint64_t probe_bytes = 0;
     uint64_t first_probe_receive = std::numeric_limits<uint64_t>::max(), last_probe_receive = 0;
     for (const auto& entry : cluster.packets)
     {
         const auto& packet = entry.second;
+        if (!packet.received) ++all_lost;
         if (!packet.sent_packet.is_probe) continue;
         ++probes;
         if (!packet.received) { ++lost; continue; }
@@ -170,9 +208,20 @@ void ProbeController::Evaluate(uint64_t now_ms)
         first_probe_receive = std::min(first_probe_receive, packet.receive_time_ms);
         last_probe_receive = std::max(last_probe_receive, packet.receive_time_ms);
     }
+    const auto all_packets = cluster.packets.size();
+    if (HasEarlyLoss(all_packets, all_lost))
+    {
+        Complete(ProbeOutcome::Congested, now_ms, 0,
+            {.reason = ProbeResultReason::FeedbackLoss, .packets = all_packets, .lost = all_lost});
+        return;
+    }
     if (probes < kMinFeedbackPackets) return;
-    if (lost * 20 > probes)
-    { Complete(ProbeOutcome::Congested, now_ms); return; }
+    if (HasEarlyLoss(probes, lost))
+    {
+        Complete(ProbeOutcome::Congested, now_ms, 0,
+            {.reason = ProbeResultReason::PaddingLoss, .packets = probes, .lost = lost});
+        return;
+    }
 
     // Stop on sustained queue growth during execution, before waiting for Finished.
     if (last > first && last - first >= kMinSendSpanMs && last_probe_receive >= first_probe_receive)
@@ -180,18 +229,35 @@ void ProbeController::Evaluate(uint64_t now_ms)
         const uint64_t send_span = last - first;
         const uint64_t receive_span = last_probe_receive - first_probe_receive;
         if (receive_span > send_span + std::max<uint64_t>(20, send_span / 5))
-        { Complete(ProbeOutcome::Congested, now_ms); return; }
+        {
+            Complete(ProbeOutcome::Congested, now_ms, 0,
+                {.reason = ProbeResultReason::PaddingArrivalSpan, .packets = probes, .lost = lost,
+                 .send_span_ms = send_span, .receive_span_ms = receive_span});
+            return;
+        }
     }
     if (!cluster.finished_ms) return;
     // The executor charges 300 bytes per padding packet. Unknown feedback is not a receipt.
     const uint64_t expected_packets = cluster.accounted_bytes / 300;
     if (expected_packets < kMinFeedbackPackets || probes * 5 < expected_packets * 4) return;
+    if (lost * 20 > probes || all_lost * 20 > all_packets)
+    {
+        const bool padding_loss = lost * 20 > probes;
+        Complete(ProbeOutcome::Congested, now_ms, 0,
+            {.reason = padding_loss ? ProbeResultReason::PaddingLoss : ProbeResultReason::FeedbackLoss,
+             .packets = padding_loss ? probes : all_packets, .lost = padding_loss ? lost : all_lost});
+        return;
+    }
     const uint64_t execution_ms = std::min<uint64_t>(cluster.plan.duration_ms,
         *cluster.finished_ms - cluster.started_ms);
     if (last <= first || last - first < std::max<uint64_t>(kMinSendSpanMs, execution_ms * 7 / 10)) return;
     const uint64_t send_span = last - first;
     if (probe_bytes * 8000.0 / send_span < cluster.plan.bitrate_bps * 0.7)
-    { Complete(ProbeOutcome::Inconclusive, now_ms); return; }
+    {
+        Complete(ProbeOutcome::Inconclusive, now_ms, 0,
+            {.reason = ProbeResultReason::LowSendRate, .packets = probes, .lost = lost, .send_span_ms = send_span});
+        return;
+    }
 
     uint64_t bytes = 0, first_send_size = 0, first_receive_size = 0;
     uint64_t receive_first = std::numeric_limits<uint64_t>::max(), receive_last = 0;
@@ -209,19 +275,26 @@ void ProbeController::Evaluate(uint64_t now_ms)
     if (receive_last <= receive_first) return;
     const uint64_t receive_span = receive_last - receive_first;
     if (receive_span > send_span + std::max<uint64_t>(20, send_span / 5))
-    { Complete(ProbeOutcome::Congested, now_ms); return; }
+    {
+        Complete(ProbeOutcome::Congested, now_ms, 0,
+            {.reason = ProbeResultReason::MediaAndPaddingArrivalSpan, .packets = probes, .lost = lost,
+             .send_span_ms = send_span, .receive_span_ms = receive_span});
+        return;
+    }
     // Use actual wire-send/arrival spreads, not enqueue time or planned bitrate.
     // Subtract each interval's first packet to avoid the small-cluster rate bias.
     const double send_rate = (bytes - first_send_size) * 8000.0 / send_span;
     const double receive_rate = (bytes - first_receive_size) * 8000.0 / receive_span;
     const double measured = std::min(send_rate, receive_rate) * 0.9;
     const uint32_t ceiling = cluster.plan.pacing_bitrate_bps ? cluster.plan.pacing_bitrate_bps : cluster.plan.bitrate_bps;
-    Complete(ProbeOutcome::Succeeded, now_ms, static_cast<uint32_t>(std::min<double>(measured, ceiling)));
+    Complete(ProbeOutcome::Succeeded, now_ms, static_cast<uint32_t>(std::min<double>(measured, ceiling)),
+        {.packets = probes, .lost = lost, .send_span_ms = send_span, .receive_span_ms = receive_span});
 }
 
-void ProbeController::Complete(ProbeOutcome outcome, uint64_t now_ms, uint32_t capacity_bps)
+void ProbeController::Complete(ProbeOutcome outcome, uint64_t now_ms, uint32_t capacity_bps,
+                               ProbeResultEvidence evidence)
 {
-    result_ = ProbeResult{cluster_->plan.cluster_id, cluster_->plan.generation, outcome, capacity_bps, now_ms};
+    result_ = ProbeResult{cluster_->plan.cluster_id, cluster_->plan.generation, outcome, capacity_bps, now_ms, evidence};
     cluster_.reset();
     last_completed_ms_ = now_ms;
     cooldown_ms_ = outcome == ProbeOutcome::Succeeded ? 3000 : std::min<uint32_t>(cooldown_ms_ * 2, 30000);
