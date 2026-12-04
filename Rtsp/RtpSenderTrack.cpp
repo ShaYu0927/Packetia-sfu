@@ -158,7 +158,7 @@ void RtpSenderTrack::BeginDiscontinuity()
     _forwarding.BeginDiscontinuity();
 }
 
-bool RtpSenderTrack::SendPadding(size_t padding_bytes, int probe_cluster_id)
+bool RtpSenderTrack::SendPadding(size_t padding_bytes, int probe_cluster_id, double probe_interval_ms)
 {
     if (!_config.transport_cc_extension_id || !padding_bytes || padding_bytes > 255) return false;
     common::ByteVector packet(12 + padding_bytes, 0);
@@ -172,7 +172,8 @@ bool RtpSenderTrack::SendPadding(size_t padding_bytes, int probe_cluster_id)
     if (_config.rewrite_header_extensions && !RewriteHeaderExtensions(packet)) return false;
     media::TransportSequenceNumber transport_sequence;
     if (!PrepareTransportCc(packet, transport_sequence) ||
-        !SendRtpPacket(packet, false, transport_sequence, sequence, probe_cluster_id, media::MediaKind::Padding)) return false;
+        !SendRtpPacket(packet, false, transport_sequence, sequence, probe_cluster_id, media::MediaKind::Padding,
+                       probe_interval_ms)) return false;
     // Padding occupies downstream sequence space, but no source sequence.
     _forwarding.OnPaddingSent(sequence);
     ++_packet_count;
@@ -539,7 +540,7 @@ bool RtpSenderTrack::PrepareTransportCc(common::ByteVector& packet, media::Trans
 
 bool RtpSenderTrack::SendRtpPacket(const common::ByteVector& packet, bool retransmit,
                                    const media::TransportSequenceNumber& sequence, uint16_t rtp_sequence,
-                                   int probe_cluster_id, media::MediaKind kind)
+                                   int probe_cluster_id, media::MediaKind kind, double probe_interval_ms)
 {
     const auto transport = _transport.lock();
     if (!transport || packet.empty() || !transport->IsWritable()) return false;
@@ -568,7 +569,10 @@ bool RtpSenderTrack::SendRtpPacket(const common::ByteVector& packet, bool retran
                 info.ssrc, info.rtp_sequence, info.send_time_ms, info.size_bytes);
         };
     }
-    media_latency::SendScope trace_scope(retransmit);
+    media_latency::SendScope trace_scope(retransmit || kind == media::MediaKind::Padding);
+    if (probe_cluster_id >= 0 && probe_interval_ms > 0)
+        return transport->SendProbeRtp(packet.data(), packet.size(), {probe_cluster_id, probe_interval_ms},
+                                       {}, std::move(on_sent)) == SendResult::Ok;
     return transport->SendRtpWithCompletion(packet.data(), packet.size(), retransmit,
                                              std::move(on_sent)) == SendResult::Ok;
 }

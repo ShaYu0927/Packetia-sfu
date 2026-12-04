@@ -76,9 +76,10 @@ AgentSession VoiceAgentService::CreateSessionOnAgent(const std::string& room, co
     if (options_.worker)
     {
         session.agent_id = "agent-" + session.session_id;
-        auto admission = meetings_->AdmitAgent(room, owner, session.agent_id);
+        auto admission = meetings_->AdmitAgent(room, owner, session.agent_id, options_.offer_audio_token);
         job = {session.session_id, room, session.agent_id,
-            std::move(admission.assignment.node.signaling_url), std::move(admission.token)};
+            std::move(admission.assignment.node.signaling_url), std::move(admission.token),
+            std::move(admission.audio_join_token)};
         session.state = AgentSessionState::Starting;
     }
     const auto inserted = sessions_.emplace(session.session_id, session);

@@ -538,8 +538,11 @@ void SfuEndpoint::ForwardRtpToSubscribers(uint32_t source_ssrc, const uint8_t* d
             if (*route->source_ssrc != source_ssrc) continue;
             if (auto destination = route->destination.lock()) 
             {
+                const auto posted_ns = trace ? media_latency::NowNs() : 0;
                 media_affinity::PostToMediaStream(destination->Id(), route->sender->GetSsrc(),
-                    [route, packet, trace] {
+                    [route, packet, trace, posted_ns] {
+                        if (posted_ns)
+                            media_latency::Observe(media_latency::Stage::SubscriberQueue, posted_ns, media_latency::NowNs());
                         media_latency::PacketScope scope(trace);
                         if (auto target = route->destination.lock()) target->Deliver(route, packet);
                     });

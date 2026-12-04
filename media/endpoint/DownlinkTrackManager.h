@@ -69,6 +69,9 @@ private:
     uint32_t RequiredBitrate(const Subscription& route) const;
     void Probe(TransportGroup& group, const DownlinkBandwidthBudget& budget,
         const std::vector<DownlinkDemand>& demands, uint64_t now_ms);
+    bool TryStartProbe(TransportGroup& group, const DownlinkBandwidthBudget& budget,
+        const std::vector<DownlinkDemand>& demands, uint64_t now_ms);
+    void SendProbePadding(TransportGroup& group, uint64_t now_ms);
     void FinishProbe(TransportGroup& group, uint64_t now_ms, ProbeEventType type);
 };
 }

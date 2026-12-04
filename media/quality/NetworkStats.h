@@ -271,6 +271,18 @@ struct NetworkStatsSnapshot
     SmoothedNetworkMetrics smoothed;
 };
 
+struct MediaLossWindow
+{
+    LossReport report;
+    size_t pending_packets = 0;
+};
+
+struct PendingMediaLoss
+{
+    uint64_t first_missing_ms;
+    std::shared_ptr<MediaLossWindow> window;
+};
+
 }
 
 #endif /* _NET_WORK_STATS_H_ */

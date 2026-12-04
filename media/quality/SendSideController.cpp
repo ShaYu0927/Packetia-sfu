@@ -142,12 +142,42 @@ bool SendSideController::OnRtcpPacket(const uint8_t* data, size_t size, uint64_t
             const auto remaining = std::remove_if(packets.begin(), packets.end(), [&](const PacketFeedback& packet) {
                 const auto& sent = packet.sent_packet;
                 const auto sequence = sent.transport_sequence;
-
+                auto current_window = std::make_shared<MediaLossWindow>();
                 if (sent.is_probe && !packet.received)
                 {
                     return !history_.MarkReportedMissing(sequence);
                 }
 
+                if (!sent.is_probe)
+                {
+                    if (!packet.received)
+                    {
+                        const auto inserted = pending_media_loss_.try_emplace(sequence, PendingMediaLoss{receive_time_ms, current_window});
+                        if(inserted.second)
+                        {
+                            ++current_window->pending_packets;
+                        }
+                        return true;
+                    }
+                    const auto pending = pending_media_loss_.find(sequence);
+                    if(pending == pending_media_loss_.end())
+                    {
+                        ++current_window->report.received_packets;
+                    }
+                    else
+                    {
+                        const auto window = pending->second.window;
+                        pending_media_loss_.erase(pending);
+
+                        ++window->report.received_packets;
+                        --window->pending_packets;
+                        if(window->pending_packets == 0)
+                        {
+                            ready_media_loss.push_back(window->report);
+                        }
+                    }
+                    pending_media_loss_.erase(sequence);
+                }
                 const bool is_correction = sent.is_probe && history_.WasReportedMissing(sequence);
                 history_.RemovePacket(sequence);
 
@@ -183,19 +213,13 @@ bool SendSideController::OnRtcpPacket(const uint8_t* data, size_t size, uint64_t
         for (const auto& report : collector.receiver_reports)
         {
             ++diagnostic_totals_.rr_reports_total;
-            // 根据 RR 中的 SSRC 查找对应媒体流的 RTP 时钟频率。
-            //
-            // 常见时钟频率：
-            // - Opus 音频：48000 Hz
-            // - H.264 视频：90000 Hz
+            /* 根据 RR 中的 SSRC 查找对应媒体流的 RTP 时钟频率 */
             const auto sender = sender_clock_rates_.find(report.ssrc);
             if (sender == sender_clock_rates_.end()) continue;
             WeakNetFeedback feedback;
             feedback.now_ms = receive_time_ms;
             feedback.loss_rate = static_cast<double>(report.fraction_lost) / 256.0;
-            feedback.jitter_ms = sender->second == 0 ? 0 : static_cast<uint32_t>(
-                std::min<uint64_t>(static_cast<uint64_t>(report.jitter) * 1000 / sender->second,
-                                   std::numeric_limits<uint32_t>::max()));
+            feedback.jitter_ms = sender->second == 0 ? 0 : static_cast<uint32_t>(std::min<uint64_t>(static_cast<uint64_t>(report.jitter) * 1000 / sender->second,std::numeric_limits<uint32_t>::max()));
             feedback.rtt_ms = RttMs(report.lsr, report.dlsr);
             if (!IsTwccRecent(receive_time_ms))
                 update = controller_.OnReceiverFeedback(feedback);
@@ -238,6 +262,22 @@ void SendSideController::OnReceiverFeedback(const WeakNetFeedback& feedback)
 
 bool SendSideController::ProcessIntervalLocked(uint64_t now_ms)
 {
+    constexpr uint64_t kMediaLossConfirmationMs = 100;
+    auto it = pending_media_loss_.begin();
+
+    while(it != pending_media_loss_.end())
+    {
+        const uint64_t first_missing_time_ms = it->second.first_missing_ms;
+        if (now_ms - first_missing_time_ms < kMediaLossConfirmationMs || now_ms < first_missing_time_ms)
+        {
+            ++it;
+            continue;
+        }
+        ++confirmed_media_loss_count_;
+        history_.RemovePacket(it->first);
+        it = pending_media_loss_.erase(it);
+    }
+
     history_.RemoveExpired(now_ms, config_.feedback_timeout_ms);
     const bool had_state = controller_.GetNetworkState(0).HasUpdates();
     controller_.OnProcessInterval({now_ms});
@@ -253,16 +293,33 @@ bool SendSideController::ProcessIntervalLocked(uint64_t now_ms)
 
 void SendSideController::OnProcessInterval(uint64_t now_ms)
 {
+    ProcessInterval(now_ms, nullptr);
+}
+
+std::optional<DownlinkBandwidthBudget> SendSideController::ProcessIntervalAndGetBudget(uint64_t now_ms)
+{
+    DownlinkBandwidthBudget budget;
+    if (ProcessInterval(now_ms, &budget)) return std::nullopt;
+    return budget;
+}
+
+bool SendSideController::ProcessInterval(uint64_t now_ms, DownlinkBandwidthBudget* budget)
+{
     UpdateCallback callback;
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        if (!available_ || !ProcessIntervalLocked(now_ms)) return;
+        if (!available_ || !ProcessIntervalLocked(now_ms))
+        {
+            if (budget) *budget = GetBandwidthBudgetLocked();
+            return false;
+        }
         callback = update_callback_;
     }
     // Publish only the transition. Replaying cached actions on each tick would
     // repeat PLI/probe requests and make application updates timer-dependent.
     if (callback) callback(NetworkControlUpdate{});
     NotifyBudgetObservers();
+    return true;
 }
 
 void SendSideController::SetNetworkAvailable(bool available)
@@ -343,6 +400,11 @@ void SendSideController::RemoveBudgetObserver(BudgetObserverId id)
 DownlinkBandwidthBudget SendSideController::GetBandwidthBudget() const
 {
     std::lock_guard<std::mutex> lock(mutex_);
+    return GetBandwidthBudgetLocked();
+}
+
+DownlinkBandwidthBudget SendSideController::GetBandwidthBudgetLocked() const
+{
     const auto update = controller_.GetNetworkState(0);
     DownlinkBandwidthBudget budget;
     budget.path_epoch = path_epoch_;

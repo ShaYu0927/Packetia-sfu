@@ -34,4 +34,17 @@ if(TARGET packetia_libwebsockets)
         PUBLIC "${agent_source_dir}"
         PRIVATE "${agent_source_dir}/../..")
     target_link_libraries(packetia_agent_room_websocket PRIVATE packetia_libwebsockets Threads::Threads)
+    if(TARGET packetia_agent_rpc)
+        find_package(LibDataChannel CONFIG QUIET)
+        find_path(PACKETIA_OPUS_INCLUDE_DIR opus.h PATH_SUFFIXES opus)
+        find_library(PACKETIA_OPUS_LIBRARY opus)
+        if(TARGET LibDataChannel::LibDataChannel AND PACKETIA_OPUS_INCLUDE_DIR AND PACKETIA_OPUS_LIBRARY)
+            target_sources(packetia_agent_room_websocket PRIVATE
+                "${agent_source_dir}/AgentAudioReceiver.cpp" "${agent_source_dir}/AgentAsrStream.cpp")
+            target_compile_definitions(packetia_agent_room_websocket PUBLIC PACKETIA_AGENT_ASR=1)
+            target_include_directories(packetia_agent_room_websocket PRIVATE "${PACKETIA_OPUS_INCLUDE_DIR}")
+            target_link_libraries(packetia_agent_room_websocket PRIVATE
+                LibDataChannel::LibDataChannel "${PACKETIA_OPUS_LIBRARY}")
+        endif()
+    endif()
 endif()

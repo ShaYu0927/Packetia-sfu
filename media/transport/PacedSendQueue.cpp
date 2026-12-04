@@ -19,8 +19,9 @@ uint64_t NowMs()
         std::chrono::steady_clock::now().time_since_epoch()).count();
 }
 // Reserved capacity keeps a video burst from consuming audio/control slots.
-constexpr std::array<std::size_t, 3> kByteLimits{16 * 1024, 48 * 1024, 192 * 1024};
-constexpr std::array<std::size_t, 3> kPacketLimits{32, 96, 384};
+constexpr std::array<std::size_t, 4> kByteLimits{16 * 1024, 48 * 1024, 192 * 1024, 32 * 1024};
+constexpr std::array<std::size_t, 4> kPacketLimits{32, 96, 384, 64};
+constexpr auto kProbeLane = static_cast<std::size_t>(PacedSendQueue::Priority::Probe);
 constexpr double kBurstBytes = 1200;
 }
 
@@ -31,11 +32,13 @@ struct PacedSendQueue::State
     Rate rate;
     Clock clock;
     mutable std::mutex mutex;
-    std::array<std::deque<Packet>, 3> queues;
-    std::array<std::size_t, 3> bytes{}, packets{};
+    std::array<std::deque<Packet>, kByteLimits.size()> queues;
+    std::array<std::size_t, kByteLimits.size()> bytes{}, packets{};
     uint64_t rejected = 0, last_ms = 0;
     double credit = 0;
     uint32_t previous_rate = 0;
+    int probe_cluster_id = -1;
+    double next_probe_send_ms = 0;
     bool scheduled = false, closed = false;
 
     void Clear()
@@ -49,9 +52,18 @@ struct PacedSendQueue::State
         credit = 0;
         previous_rate = 0;
         last_ms = clock();
+        probe_cluster_id = -1;
+        next_probe_send_ms = 0;
     }
     bool Empty() const
-    { return queues[0].empty() && queues[1].empty() && queues[2].empty(); }
+    { return queues[0].empty() && queues[1].empty() && queues[2].empty() && queues[kProbeLane].empty(); }
+
+    double ProbeWaitMs() const
+    {
+        const auto& probes = queues[kProbeLane];
+        if (probes.empty() || probes.front().probe->cluster_id != probe_cluster_id) return 0;
+        return std::max(0.0, std::floor(next_probe_send_ms) - static_cast<double>(clock()));
+    }
 };
 
 PacedSendQueue::PacedSendQueue(Schedule schedule, Consume consume, Rate rate, Clock clock)
@@ -67,7 +79,8 @@ PacedSendQueue::PacedSendQueue(Schedule schedule, Consume consume, Rate rate, Cl
 PacedSendQueue::~PacedSendQueue() { Close(); }
 
 PacedSendQueue::Result PacedSendQueue::Send(Priority priority, const uint8_t* data, std::size_t size,
-                                          std::function<bool()> valid, std::function<void()> on_sent)
+                                          std::function<bool()> valid, std::function<void()> on_sent,
+                                          std::optional<RtpProbePacing> probe)
 {
     const auto state = state_;
     const auto lane = static_cast<std::size_t>(priority);
@@ -75,14 +88,18 @@ PacedSendQueue::Result PacedSendQueue::Send(Priority priority, const uint8_t* da
     {
         std::lock_guard<std::mutex> lock(state->mutex);
         if (state->closed) return Result::Closed;
-        if (!data || !size || lane >= state->queues.size() || size > kByteLimits[lane] - state->bytes[lane] ||
+        if (!data || !size || lane >= state->queues.size() || (lane == kProbeLane) != probe.has_value() ||
+            (probe && (probe->cluster_id < 0 || !std::isfinite(probe->interval_ms) || probe->interval_ms <= 0)) ||
+            size > kByteLimits[lane] - state->bytes[lane] ||
             state->packets[lane] >= kPacketLimits[lane])
         { ++state->rejected; return Result::Full; }
         // Check capacity before copying, so overload cannot accumulate packet tasks.
         try
         {
+            const auto trace = priority == Priority::Control ? media_latency::SendTrace{} : media_latency::CurrentSend();
             state->queues[lane].push_back({priority, {data, data + size}, std::move(valid),
-                                          std::move(on_sent), state->clock()});
+                                          std::move(on_sent), state->clock(), trace, trace ? media_latency::NowNs() : 0,
+                                          probe});
         }
         catch (const std::bad_alloc&) { ++state->rejected; return Result::Full; }
         state->bytes[lane] += size;
@@ -121,34 +138,61 @@ void PacedSendQueue::Pump(const std::shared_ptr<State>& state)
         if (state->closed) return;
         const auto now = state->clock();
         const auto elapsed = now >= state->last_ms ? now - state->last_ms : 0;
-        // Credit accrues at the OLD rate; a rate increase cannot rewrite history.
-        // Cap catch-up after an idle/blocked owner, rather than releasing a huge burst.
-        state->credit = std::min(kBurstBytes, state->credit +
-            static_cast<double>(elapsed) * state->previous_rate / 8000.0);
+    
+        state->credit = std::min(kBurstBytes, state->credit + static_cast<double>(elapsed) * state->previous_rate / 8000.0);
         state->last_ms = now;
         state->previous_rate = rate;
     }
     unsigned controls = 0;
+
+    /* 优先级取包 */
     for (unsigned batch = 0; batch < 16; ++batch)
     {
         std::optional<Packet> packet;
-        std::size_t lane;
+        std::size_t lane;  /* 哪条发送队列发包 */
         {
             std::lock_guard<std::mutex> lock(state->mutex);
             if (state->closed) return;
-            if (controls < 4 && !state->queues[0].empty()) { lane = 0; ++controls; }
+            if (controls < 4 && !state->queues[0].empty()) 
+            { 
+                lane = 0; 
+                ++controls; 
+            }
             else if (rate && state->credit >= 0 && !state->queues[1].empty()) lane = 1;
             else if (rate && state->credit >= 0 && !state->queues[2].empty()) lane = 2;
+            else if (rate && state->credit >= 0 && !state->queues[kProbeLane].empty() && state->ProbeWaitMs() == 0)
+                lane = kProbeLane;
             else break;
             packet.emplace(std::move(state->queues[lane].front()));
             state->queues[lane].pop_front();
-            if (lane) state->credit -= packet->bytes.size(); // At most one packet of debt.
         }
         const auto size = packet->bytes.size();
         bool failed = false;
         try
         {
-            if (!packet->valid || packet->valid()) state->consume(std::move(*packet));
+            if (!packet->valid || packet->valid())
+            {
+                if(lane)
+                {
+                    std::lock_guard<std::mutex> lock(state->mutex);
+                    state->credit -= static_cast<double>(size);
+                    if (packet->probe)
+                    {
+                        const auto now_ms = static_cast<double>(state->clock());
+                        // Carry fractional milliseconds across on-time sends. After a late
+                        // wakeup, resume from the current time without a catch-up burst.
+                        const auto base_ms = state->probe_cluster_id == packet->probe->cluster_id ?
+                            std::max(now_ms, state->next_probe_send_ms) : now_ms;
+                        state->probe_cluster_id = packet->probe->cluster_id;
+                        state->next_probe_send_ms = base_ms + std::max(1.0, packet->probe->interval_ms);
+                    }
+                }
+                if (packet->trace)
+                    media_latency::Observe(packet->priority == Priority::Audio ? media_latency::Stage::AudioPacerQueue :
+                        media_latency::Stage::VideoPacerQueue, packet->queued_ns, media_latency::NowNs());
+                media_latency::SendScope scope(packet->trace);
+                state->consume(std::move(*packet));
+            }
         }
         catch (...) { failed = true; }
         {
@@ -161,10 +205,16 @@ void PacedSendQueue::Pump(const std::shared_ptr<State>& state)
     uint32_t delay = 1;
     {
         std::lock_guard<std::mutex> lock(state->mutex);
-        if (state->closed || state->Empty()) { state->scheduled = false; return; }
+        if (state->closed || state->Empty()) 
+        { 
+            state->scheduled = false; 
+            return; 
+        }
         if (state->queues[0].empty() && state->credit < 0 && rate)
             delay = static_cast<uint32_t>(std::clamp(std::ceil(-state->credit * 8000.0 / rate), 1.0, 5.0));
         else if (!rate && state->queues[0].empty()) delay = 5;
+        else if (state->queues[0].empty() && state->queues[1].empty() && state->queues[2].empty())
+            delay = static_cast<uint32_t>(std::clamp(state->ProbeWaitMs(), 1.0, 5.0));
     }
     Wake(state, delay);
 }

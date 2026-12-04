@@ -4,6 +4,11 @@ package packetia.agent.v1;
 
 service AgentWorker {
   rpc RunSession(stream SessionJob) returns (stream SessionJoined);
+  rpc SubmitTranscript(CustomerMessage) returns (CustomerReply);
+}
+
+service CustomerSupport {
+  rpc HandleCustomerMessage(CustomerMessage) returns (CustomerReply);
 }
 
 message SessionJob {
@@ -12,8 +17,19 @@ message SessionJob {
   string agent_id = 3;
   string signaling_url = 4;
   string join_token = 5;
+  string audio_join_token = 6;
 }
 
 message SessionJoined {
   string participant_id = 1;
+}
+
+message CustomerMessage {
+  string session_id = 1;
+  uint64 turn_id = 2;
+  string text = 3;
+}
+
+message CustomerReply {
+  string text = 1;
 }

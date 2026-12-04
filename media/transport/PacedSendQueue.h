@@ -1,5 +1,8 @@
 #pragma once
 
+#include "MediaLatency.h"
+#include "IMediaTransport.h"
+
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -14,7 +17,7 @@ namespace media::transport
 class PacedSendQueue
 {
 public:
-    enum class Priority : std::size_t { Control, Audio, Media };
+    enum class Priority : std::size_t { Control, Audio, Media, Probe };
     enum class Result { Accepted, Full, Closed };
     struct Packet
     {
@@ -23,6 +26,9 @@ public:
         std::function<bool()> valid;
         std::function<void()> on_sent;
         uint64_t queued_ms;
+        media_latency::SendTrace trace;
+        uint64_t queued_ns;
+        std::optional<RtpProbePacing> probe;
     };
     struct Stats
     {
@@ -52,7 +58,8 @@ public:
     PacedSendQueue(const PacedSendQueue&) = delete;
     PacedSendQueue& operator=(const PacedSendQueue&) = delete;
     Result Send(Priority priority, const uint8_t* data, std::size_t size,
-                std::function<bool()> valid = {}, std::function<void()> on_sent = {});
+                std::function<bool()> valid = {}, std::function<void()> on_sent = {},
+                std::optional<RtpProbePacing> probe = {});
     // Cancel queued packets on path changes; an existing wakeup is reused.
     void Reset();
     void Close();

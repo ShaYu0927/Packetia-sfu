@@ -80,6 +80,31 @@ TEST(MediaPacer, ProbeControllerRateReachesPacedPacketsAndAutomaticallyExpires)
     EXPECT_FALSE(controller.IsProbeActive(plan->cluster_id, h.now));
 }
 
+TEST(MediaPacer, ProbePacketsStaySpacedAfterLateWakeupAndYieldToMedia)
+{
+    Harness h;
+    const std::vector<uint8_t> padding(264, 7);
+    for (int i = 0; i < 4; ++i)
+        ASSERT_EQ(h.queue.Send(Priority::Probe, padding.data(), padding.size(), {}, {}, RtpProbePacing{1, 5.0}),
+                  Result::Accepted);
+    h.Advance(0);
+    ASSERT_EQ(h.sent.size(), 1U);
+    ASSERT_EQ(h.Send(Priority::Audio, 100), Result::Accepted);
+    ASSERT_EQ(h.Send(Priority::Media, 100), Result::Accepted);
+    h.now = 20;
+    h.Advance(20);
+    ASSERT_EQ(h.sent.size(), 4U);
+    EXPECT_EQ(h.sent[1].packet.priority, Priority::Audio);
+    EXPECT_EQ(h.sent[2].packet.priority, Priority::Media);
+    EXPECT_EQ(h.sent[3].packet.priority, Priority::Probe);
+    h.Advance(24);
+    ASSERT_EQ(h.sent.size(), 4U);
+    h.Advance(30);
+    ASSERT_EQ(h.sent.size(), 6U);
+    EXPECT_EQ(h.sent[4].at, 25U);
+    EXPECT_EQ(h.sent[5].at, 30U);
+}
+
 TEST(MediaPacer, VideoCannotConsumeReservedAudioAndControlCapacity)
 {
     Harness h;

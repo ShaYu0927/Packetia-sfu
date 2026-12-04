@@ -89,10 +89,11 @@ RoomAdmission MeetingModule::Admit(const std::string& room, const std::string& u
     const auto operation = Acquire();
     return operation.runtime->admissions->Admit(room, user, name);
 }
-RoomAdmission MeetingModule::AdmitAgent(const std::string& room, const std::string& owner, const std::string& agent)
+RoomAdmission MeetingModule::AdmitAgent(const std::string& room, const std::string& owner, const std::string& agent,
+    bool offer_audio_token)
 {
     const auto operation = Acquire();
-    return operation.runtime->admissions->AdmitAgent(room, owner, agent);
+    return operation.runtime->admissions->AdmitAgent(room, owner, agent, offer_audio_token);
 }
 RoomCommandResult MeetingModule::ManageRoom(const std::string& room, const std::string& owner, nlohmann::json command)
 {

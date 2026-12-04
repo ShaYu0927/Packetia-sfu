@@ -367,15 +367,20 @@ TEST(SendSideTransportTest, PeriodicTimeoutNotifiesOnceAndRetainsRecentSendsAndS
         ++notifications;
         controller.GetBandwidthBudget();
     });
-    controller.OnProcessInterval(6999);
+    const auto before_timeout = controller.ProcessIntervalAndGetBudget(6999);
+    ASSERT_TRUE(before_timeout);
+    EXPECT_EQ(before_timeout->measured_at_ms, 2000U);
     EXPECT_EQ(updates, 0);
-    controller.OnProcessInterval(7000);
-    controller.OnProcessInterval(7001);
+    EXPECT_FALSE(controller.ProcessIntervalAndGetBudget(7000));
+    const auto after_timeout = controller.ProcessIntervalAndGetBudget(7001);
+    ASSERT_TRUE(after_timeout);
+    EXPECT_FALSE(after_timeout->estimate_valid);
+    EXPECT_EQ(after_timeout->measured_at_ms, 0U);
     EXPECT_EQ(clears, 1);
     EXPECT_EQ(notifications, 1);
     EXPECT_FALSE(controller.GetNetworkState().HasUpdates());
-    EXPECT_TRUE(controller.GetBandwidthBudget().network_available);
-    EXPECT_EQ(controller.GetBandwidthBudget().path_epoch, epoch);
+    EXPECT_TRUE(after_timeout->network_available);
+    EXPECT_EQ(after_timeout->path_epoch, epoch);
     EXPECT_EQ(controller.SequenceAllocator()->PeekNextExtendedSequence(), 3);
 
     twcc = Twcc(1, {true});

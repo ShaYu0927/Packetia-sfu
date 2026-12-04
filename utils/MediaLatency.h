@@ -30,7 +30,8 @@ struct SendTrace
 enum class Stage : std::size_t
 {
     Ingress, WorkerQueue, BeforeForward, Fanout,
-    UdpSend, UdpTotal, TcpSend, TcpTotal, Count
+    UdpSend, UdpTotal, TcpSend, TcpTotal,
+    SubscriberQueue, AudioPacerQueue, VideoPacerQueue, UdpQueue, Count
 };
 
 enum class Counter : std::size_t
@@ -92,6 +93,7 @@ class SendScope
 {
 public:
     explicit SendScope(bool retransmit) noexcept;
+    explicit SendScope(SendTrace trace) noexcept;
     ~SendScope();
     SendScope(const SendScope&) = delete;
     SendScope& operator=(const SendScope&) = delete;

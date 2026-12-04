@@ -34,6 +34,12 @@ enum class MediaTransportState
     Failed
 };
 
+struct RtpProbePacing
+{
+    int cluster_id;
+    double interval_ms;
+};
+
 /*
  * Protocol-neutral RTP/RTCP byte transport.
  *
@@ -75,6 +81,12 @@ public:
         if (valid && !valid()) return SendResult::NotWritable;
         return type == MediaPacketType::Rtp ?
             SendRtpWithCompletion(data, size, retransmit, std::move(on_sent)) : Send(type, data, size, retransmit);
+    }
+
+    virtual SendResult SendProbeRtp(const uint8_t* data, size_t size, RtpProbePacing,
+                                    std::function<bool()> valid, std::function<void()> on_sent)
+    {
+        return SendWithValidity(MediaPacketType::Rtp, data, size, false, std::move(valid), std::move(on_sent));
     }
 
     virtual void Close() = 0;

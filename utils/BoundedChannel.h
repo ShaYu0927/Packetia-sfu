@@ -34,9 +34,15 @@ public:
         bytes_ += bytes; ++messages_; return true;
     }
     void Release(std::size_t bytes, std::size_t messages = 1)
-    { std::lock_guard<std::mutex> lock(mutex_); bytes_ -= bytes; messages_ -= messages; }
+    { 
+        std::lock_guard<std::mutex> lock(mutex_); 
+        bytes_ -= bytes; messages_ -= messages; 
+    }
     std::pair<std::size_t, std::size_t> Used() const
-    { std::lock_guard<std::mutex> lock(mutex_); return {bytes_, messages_}; }
+    { 
+        std::lock_guard<std::mutex> lock(mutex_); 
+        return {bytes_, messages_}; 
+    }
 private:
     const std::size_t max_bytes_, max_messages_;
     mutable std::mutex mutex_;

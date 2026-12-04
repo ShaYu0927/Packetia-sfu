@@ -173,6 +173,31 @@ function summarizeAudio(samples) {
     inserted_samples: delta('inserted'), removed_samples: delta('removed')};
 }
 
+function summarizeVideoProgress(samples, startedAtMs) {
+  let firstDecodedAt = null;
+  let decodedWindows = 0;
+  let quietMs = 0;
+  let longestQuietMs = 0;
+  for (let index = 1; index < samples.length; ++index) {
+    const previous = samples[index - 1];
+    const current = samples[index];
+    if (current.receive.state.frames > previous.receive.state.frames) {
+      firstDecodedAt ??= current.at_ms;
+      ++decodedWindows;
+      quietMs = 0;
+    } else if (firstDecodedAt !== null) {
+      quietMs += current.at_ms - previous.at_ms;
+      longestQuietMs = Math.max(longestQuietMs, quietMs);
+    }
+  }
+  return {
+    first_decoded_frames_ms: firstDecodedAt === null ? null : firstDecodedAt - startedAtMs,
+    video_windows_with_decoded_frames: decodedWindows,
+    video_longest_no_decode_ms_after_progress: firstDecodedAt === null ? null : longestQuietMs,
+    video_trailing_no_decode_ms_after_progress: firstDecodedAt === null ? null : quietMs,
+  };
+}
+
 function summarizePhase({samples, started_at_ms, ended_at_ms}, records) {
   const first = samples[0];
   const last = samples.at(-1);
@@ -185,10 +210,9 @@ function summarizePhase({samples, started_at_ms, ended_at_ms}, records) {
     .map(record => record.data.target_bitrate_bps).filter(Number.isFinite);
   const states = inPhase.filter(record => record.event === 'qos_track_state');
   const resumed = states.find(record => record.data.to === 'forwarding');
-  const resumedDecode = samples.find((entry, index) => index > 0 &&
-    entry.receive.state.frames > samples[index - 1].receive.state.frames);
   return {
     video_fps: (last.receive.state.frames - first.receive.state.frames) / seconds,
+    ...summarizeVideoProgress(samples, started_at_ms),
     audio_bytes: last.receive.state.audioBytes - first.receive.state.audioBytes,
     audio_windows_with_packets: samples.slice(1).filter((entry, index) =>
       entry.receive.state.audioBytes > samples[index].receive.state.audioBytes).length,
@@ -203,7 +227,8 @@ function summarizePhase({samples, started_at_ms, ended_at_ms}, records) {
     track_transitions: states.map(record => ({to: record.data.to, reason: record.data.reason,
       elapsed_ms: Date.parse(record.timestamp) - started_at_ms})),
     first_forwarding_ms: resumed ? Date.parse(resumed.timestamp) - started_at_ms : null,
-    first_decoded_frames_ms: resumedDecode ? resumedDecode.at_ms - started_at_ms : null,
+    video_pauses_while_forwarding: states.filter(record =>
+      record.data.from === 'forwarding' && record.data.to === 'paused').length,
     probe_targets_bps: inPhase.filter(record => record.event === 'qos_probe_started').map(record => record.data.total_pacing_bps),
     probe_outcomes: inPhase.filter(record => record.event === 'qos_probe_result').map(record => record.data.outcome),
     probe_results: inPhase.filter(record => record.event === 'qos_probe_result').map(record => record.data),

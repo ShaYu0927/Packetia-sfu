@@ -1,6 +1,7 @@
 #pragma once
 
 #include "BoundedChannel.h"
+#include "MediaLatency.h"
 #include "SharedBuffer.h"
 #include "UdpDatagramTransport.h"
 #include "MetricTypes.h"
@@ -57,6 +58,8 @@ private:
         std::function<bool()> valid;
         std::function<void()> on_sent;
         std::shared_ptr<Accounting> accounting;
+        media_latency::SendTrace trace;
+        uint64_t enqueued_ns;
     };
     using Queue = utils::BoundedChannel<PendingDatagram>;
     std::shared_ptr<Counters> counters_;

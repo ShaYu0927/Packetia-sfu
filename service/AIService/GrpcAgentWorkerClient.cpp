@@ -28,6 +28,7 @@ class GrpcAgentWorkerClient final : public AgentWorker
             request_.set_agent_id(std::move(job.agent_id));
             request_.set_signaling_url(std::move(job.signaling_url));
             request_.set_join_token(std::move(job.join_token));
+            request_.set_audio_join_token(std::move(job.audio_join_token));
         }
 
         void Run()
@@ -53,6 +54,7 @@ class GrpcAgentWorkerClient final : public AgentWorker
         {
             std::lock_guard<std::mutex> lock(owner_.mutex_);
             request_.clear_join_token();
+            request_.clear_audio_join_token();
             job_sent_ = ok;
             if (!ok) ReleaseWriteHold();
             else if (stop_requested_) CloseWrites();

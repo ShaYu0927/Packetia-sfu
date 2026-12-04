@@ -184,7 +184,7 @@ public:
     // Start a new forwarding epoch after intentional packet suppression. The
     // first recovery packet follows the last sent RTP sequence, including pads.
     void BeginDiscontinuity();
-    bool SendPadding(size_t padding_bytes, int probe_cluster_id = -1);
+    bool SendPadding(size_t padding_bytes, int probe_cluster_id = -1, double probe_interval_ms = 0);
 
     uint32_t GetSsrc() const { return _config.local_ssrc; }
 
@@ -223,7 +223,8 @@ private:
 
     bool SendRtpPacket(const common::ByteVector& packet, bool retransmit,
                        const media::TransportSequenceNumber& sequence, uint16_t rtp_sequence,
-                       int probe_cluster_id = -1, media::MediaKind kind = media::MediaKind::Unknown);
+                       int probe_cluster_id = -1, media::MediaKind kind = media::MediaKind::Unknown,
+                       double probe_interval_ms = 0);
 
     bool BuildRtxPacket(const uint8_t* original_data, size_t original_size,  uint16_t rtx_sequence, common::ByteVector& output) const;
 

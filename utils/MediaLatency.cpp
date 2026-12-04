@@ -67,7 +67,8 @@ thread_local LocalState local;
 
 constexpr const char* kStageNames[] = {
     "ingress", "worker_queue", "before_forward", "fanout",
-    "udp_send", "udp_total", "tcp_send", "tcp_total"
+    "udp_send", "udp_total", "tcp_send", "tcp_total",
+    "subscriber_queue", "audio_pacer_queue", "video_pacer_queue", "udp_queue"
 };
 constexpr const char* kCounterNames[] = {
     "ingress_sampled", "worker_started", "queue_dropped", "forward_inputs",
@@ -156,10 +157,14 @@ PacketScope::PacketScope(PacketTrace packet) noexcept
 }
 PacketScope::~PacketScope() { local.packet = previous_packet_; local.send = previous_send_; }
 
-SendScope::SendScope(bool retransmit) noexcept : previous_(local.send)
+SendScope::SendScope(bool retransmit) noexcept
+    : SendScope(!retransmit && local.packet && local.packet.worker_ns
+        ? SendTrace{local.packet, NowNs()} : SendTrace{})
+{}
+
+SendScope::SendScope(SendTrace trace) noexcept : previous_(local.send)
 {
-    local.send = !retransmit && local.packet && local.packet.worker_ns
-        ? SendTrace{local.packet, NowNs()} : SendTrace{};
+    local.send = trace;
 }
 SendScope::~SendScope() { local.send = previous_; }
 
@@ -184,7 +189,9 @@ void ReportIfDue(bool force) noexcept
     {
         const bool has_counts = std::any_of(stats.counters.begin(), stats.counters.end(),
                                            [](uint64_t n) { return n != 0; });
-        if (!has_counts) return;
+        const bool has_timings = std::any_of(stats.stages.begin(), stats.stages.end(),
+                                            [](const Histogram& histogram) { return histogram.Count() != 0; });
+        if (!has_counts && !has_timings) return;
         std::ostringstream out;
         out << "[media-latency] thread=" << std::this_thread::get_id()
             << " window_ms=" << elapsed_ms << " sample_every=" << Config().sample_every;

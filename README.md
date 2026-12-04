@@ -4,7 +4,7 @@
 并提供录制、转码、混流及 AI 处理组件的接入边界。
 
 项目正在逐步拆清媒体核心、业务控制和处理组件的职责。当前支持单进程运行，以及独立控制服务与多个 SFU 节点；
-处理组件默认仍在单进程入口内运行，外部 Agent、Egress 和处理任务 RPC 尚未实现。
+语音 Agent 支持独立 Worker。录制、转码和混流组件默认在单进程入口运行。
 
 - [当前能力与限制](#当前能力与限制)
 - [架构与模块](#架构与模块)
@@ -31,7 +31,7 @@
 | 视频转码 | FFmpeg 软件编解码，支持 H264/H265/VP8/VP9/AV1，一次解码生成多档输出 | 依赖本机 FFmpeg 实现；尚无远程任务 API、派生流 RTP 输出与浏览器播放闭环 |
 | 混流 | 输入配置、任务生命周期、有界队列及输出接口 | 实际拼画面、混音和编解码后端需要实现 `IMixBackend` |
 | AI | 模型提供者接口、请求编排与帧处理入口 | 默认提供者未配置模型，不会执行实际推理 |
-| 语音 Agent 框架 | Control 内的会话创建、查询、停止与房主权限检查 | 仅管理内存元数据，Agent 入房、gRPC、音频及 ASR/LLM/TTS 尚未接通 |
+| 语音 Agent | Control 管理会话和房主权限，独立 Worker 经 gRPC 接收任务，支持 WebSocket 入退房、Opus 订阅、外接 ASR 和文本客服 | 音频识别要求房间内恰有一条符合条件的 Opus 音轨，语音回复需接入 TTS 和音轨发布 |
 | 控制面 | 账号与会话、房间管理、节点注册与心跳、房间分配、JWT 准入 | 单控制服务与 SQLite；同一房间固定一个 SFU，尚无跨节点媒体分发和节点故障迁移 |
 | 监控 | HTTP 指标快照、Worker、发送队列与进程资源指标 | AI、混流和转码自有队列的指标尚未统一覆盖 |
 
@@ -318,7 +318,7 @@ python3 deploy/cluster/deploy.py up --single-sfu --recreate
 | `queued_bytes` / `queued_packets` | 容量占用，包含已出队但尚未返回的消费回调 |
 | `oldest_wait_ms` | 当前队列中最老包的等待时长，包含控制包 |
 | `rejected_packets` | 因无效输入、队列容量或内存分配失败而拒绝的累计包数 |
-| `queued_rtp_bytes` | 仍在音频、媒体队列中等待的字节数，不含控制包及已出队包 |
+| `queued_rtp_bytes` | 仍在音频、媒体和探测队列中等待的 RTP 字节数，不含控制包及已出队包 |
 | `pacing_bitrate_bps` | 当前配置的 pacing 速率，单位 bit/s |
 | `estimated_drain_ms` | `ceil(queued_rtp_bytes × 8000 / pacing_bitrate_bps)`；空队列为 0，有积压且速率为 0 时无值 |
 
@@ -371,6 +371,18 @@ HTTP 适配器复用该日志器，记录启动/停止、关键运行失败和�
 字段口径和与浏览器报告的关联方法见[媒体质量诊断日志](docs/media-quality-diagnostics.md)。
 
 ## 近期改动与验证
+
+### 2026-12-04 下行探测节奏、反馈维护与语音 Agent
+
+- `DownlinkTrackManager` 拆分了探测计划启动、Padding 投递和结束处理。媒体 Tick 按探测码率、已过时间和总字节上限计算入队额度。WebRTC Pacer 将 Padding 放入独立队列，最多 64 包、32 KiB，优先发送控制、音频和媒体包。探测间隔按每包 300 字节的预算折算，最小 1 ms。调度晚醒时从当前时间续发，避免把积压的探测包集中发出。[探测投递](media/endpoint/DownlinkTrackManager.cpp) · [Pacer 调度](media/transport/PacedSendQueue.cpp)
+- 常规下行 Tick 通过 `ProcessIntervalAndGetBudget()` 合并控制器维护和带宽预算读取，每条连接在这两步的加锁次数从两次减到一次。反馈超时仍在解锁后通知。超时回调可能取消订阅或切换路径，所以 Tick 在通知结束后重新读取当前连接预算。[发送侧控制器](media/quality/SendSideController.cpp)
+- TWCC 首次报告普通媒体包缺失时，控制器保留该包的发送历史，等待 100 ms 确认。迟到的正向回执可撤销待确认记录，超时则清理历史并累计确认丢包数。确认后的丢包报告仍待接入带宽估算。[TWCC 反馈与确认逻辑](media/quality/SendSideController.cpp)
+- 弱网报告按阶段记录首次解码时间、解码有进展的采样窗口数、恢复后的最长及末尾连续无新帧时长，以及服务端从转发切到暂停的次数。媒体延迟采样沿发送链路记录订阅 Worker 排队、音频 Pacer 排队、视频 Pacer 排队和 UDP 排队。仓库移除旧的运行产物 `app.log`。[弱网报告口径](examples/webrtc-room/README.md#下行弱网实验) · [延迟采样](utils/MediaLatency.cpp)
+- 独立 Agent Worker 新增 `SubmitTranscript` 并接入 `CustomerSupport.HandleCustomerMessage`。启用 ASR 时，Worker 选用 Control 签发的订阅凭证，订阅唯一符合条件的 Opus 音轨，解码为 16 kHz 单声道 Float32 PCM，通过 WebSocket 送给 sherpa-onnx。最终转写按会话和轮次调用文本客服。[提交客服文本](#提交客服文本) · [从房间音轨触发客服](#从房间音轨触发客服)
+
+本机通过 23 项 JavaScript 测试，以及 `test_rtp_input`、`media_pacer` 和 3 组媒体延迟测试。`test_weak_network_manual` 通过 186 项，3 个 TWCC 丢包及诊断断言失败。保留当前 TWCC 改动并使用合并加锁前的代码，得到相同失败结果。本轮未测量实际锁等待时间，也未复跑浏览器弱网实验。
+
+启用 gRPC、libdatachannel 和 libopus 后，`PacketiaControl`、`PacketiaSfu` 和 `PacketiaAgentWorker` 构建通过，`VoiceAgentUnitTest`、`MeetingControlIntegrationTest` 和 `AgentWorkerRpcIntegrationTest` 通过。本轮未连接真实 sherpa-onnx 模型复测完整语音链路。
 
 ### 2026-12-02 下行弱网实验与探测反馈修正
 
@@ -468,9 +480,9 @@ Control 配置项 `voice_agent_enabled` 默认开启，设为 `false` 后创建�
 接口目前只注册到 `PacketiaControl`，单进程 `Packetia` 未注册。
 
 Control 先检查房主权限并分配 SFU，再为独立的机器人身份签发 60 秒的入会 JWT。凭证绑定房间、节点及房间分配代次，
-只授予入会权限。Worker 的 WebSocket 客户端使用 `packetia` 子协议连接该 SFU 并发送 `join`。
+普通凭证授予入会权限。派发给独立 Worker 时，Control 另附一份带订阅权限的凭证，供启用 ASR 的 Worker 选用。
+Worker 的 WebSocket 客户端使用 `packetia` 子协议连接该 SFU 并发送 `join`。
 收到匹配房间和机器人身份的 `joined` 后，会话转为 `running`。停止会话会发送 `leave`。
-本阶段实现信令入会及退会。音轨订阅、音轨发布和模型调用留待媒体接入。
 
 `VoiceAgentService` 通过 `Options::worker` 注入 `AgentWorker`，使用 `StartSession` 和 `StopSession` 启停任务。
 这两个入口异步执行，Worker 通过事件报告入会、停止和失败。Worker 的 `Stop` 返回前需结束所有回调。
@@ -488,6 +500,37 @@ Control 先检查房主权限并分配 SFU，再为独立的机器人身份签�
 Control 通过 gRPC 双向流 `RunSession` 派发任务，Worker 使用任务里的 JWT 连接 SFU 并回传 `participant_id`。
 Control 结束流的发送方向后，Worker 发起退会并返回终止状态。SFU 移除了 Agent 时，Worker 也会结束流。
 Worker 进程退出时，活动 RPC 会话进入 `failed`，可通过停止接口清理后重新创建。
+
+#### 提交客服文本
+
+独立客服进程实现 `agent_worker.proto` 中的 `CustomerSupport.HandleCustomerMessage`。
+启动 Worker 时用 `PACKETIA_CUSTOMER_SUPPORT_ADDRESS` 指定客服进程的回环地址，例如 `127.0.0.1:50052`。
+Agent 入会后，调用 Worker 的 `SubmitTranscript`，携带 `x-packetia-agent-token`、`session_id`、正整数
+`turn_id` 和这一轮完整的 `text`。Worker 异步把请求发给客服进程，并将回复的 `text` 返回给调用方。
+每个会话一次处理一个请求，客服调用最长等待 5 秒。可以直接提交「我想查订单」联调文本链路。
+
+#### 从房间音轨触发客服
+
+独立 C++ Worker 拼接房间音频与外部识别。任务入会和清理沿用 `RunSession`，整句处理借鉴 jambonz `gather`，
+由 sherpa-onnx 的 `is_final` 标记决定何时调用客服。
+
+```text
+浏览器 → SFU → Worker 订阅 Opus 音轨 → 解码为 PCM → sherpa-onnx
+                                               Worker ← 整句文本
+                                               Worker → CustomerSupport.HandleCustomerMessage
+```
+
+1. 安装 `libdatachannel` 和 `libopus` 后构建独立 Worker。CMake 自动检测依赖。若依赖安装在自定义前缀，
+   将其加入 `CMAKE_PREFIX_PATH`，或通过 `LibDataChannel_DIR` 指定 CMake 包目录。
+2. 启动独立的 `sherpa-onnx-online-websocket-server`，加载流式模型，设置 `--port=6006`、
+   `--input-sample-rate=16000` 和 `--enable-endpoint=true`。
+3. 为 Worker 设置 `PACKETIA_AGENT_ASR_ADDRESS=127.0.0.1:6006` 和 `PACKETIA_CUSTOMER_SUPPORT_ADDRESS`，
+   通过现有创建 Agent 接口启动会话。省略 ASR 地址时使用纯信令入会，仍可手动调用 `SubmitTranscript`。
+
+房间里恰有一条其他参与者发布的未静音 Opus 音轨时，Worker 自动订阅，并发送单声道 Float32 PCM。
+没有唯一音轨时暂停识别。切换音轨或退会时关闭旧的 ASR 流。中间转写只留在识别链路，非空的最终转写携带
+`session_id` 和递增的 `turn_id` 进入客服业务。客服尚在处理上一轮时，Worker 丢弃新一轮并记录状态码。
+这条链路在客服进程收到整句且返回文本后结束，语音回复仍需要 TTS 和发布音轨。
 
 #### 会话执行模型
 

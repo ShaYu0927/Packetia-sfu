@@ -9,13 +9,14 @@ RoomAdmission RoomAdmissionService::Admit(const std::string& room, const std::st
 }
 
 RoomAdmission RoomAdmissionService::AdmitAgent(const std::string& room, const std::string& owner,
-    const std::string& agent)
+    const std::string& agent, bool offer_audio_token)
 {
     meetings_->RequireOwner(room, owner);
-    return Issue(agent, "Voice Agent", {room, true, false, false, false, false});
+    return Issue(agent, "Voice Agent", {room, true, false, false, false, false}, offer_audio_token);
 }
 
-RoomAdmission RoomAdmissionService::Issue(const std::string& subject, const std::string& name, auth::RoomGrant grant)
+RoomAdmission RoomAdmissionService::Issue(const std::string& subject, const std::string& name, auth::RoomGrant grant,
+    bool offer_audio_token)
 {
     const auto assignment = nodes_->AssignRoom(grant.room);
     auth::AuthContext context;
@@ -26,6 +27,13 @@ RoomAdmission RoomAdmissionService::Issue(const std::string& subject, const std:
     context.video = std::move(grant);
     context.node_id = assignment.node.id; context.instance_id = assignment.node.instance;
     context.assignment_id = assignment.assignment_id;
-    return {assignment, auth::SignJoinToken(context, secret_, now), context.expires_at_unix_seconds};
+    RoomAdmission admission{assignment, auth::SignJoinToken(context, secret_, now), context.expires_at_unix_seconds, {}};
+    if (offer_audio_token)
+    {
+        context.token_id = cluster::Coordinator::RandomId();
+        context.video.can_subscribe = true;
+        admission.audio_join_token = auth::SignJoinToken(context, secret_, now);
+    }
+    return admission;
 }
 }

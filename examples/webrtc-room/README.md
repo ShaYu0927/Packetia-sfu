@@ -254,8 +254,9 @@ C++ 测试验证可重复的算法行为。`check:quality` 和 `check` 验证本
 
 每次运行在 `artifacts/weak-network-时间戳-进程号/` 保留 `result.json`、`server-qos.jsonl` 和 `server-summary.json`。
 `result.json` 包含各阶段的实际吞吐、队列溢出、接收帧率、音频包有进展的采样窗口、视频状态和探测结果。
-测试检查选中的 ICE 候选对、实际瓶颈丢包和有效 TWCC。视频恢复时机与探测结果作为测量值记录。
-音频窗口按收到的 RTP 负载统计，解码恢复时间的采样粒度约为一秒。实验覆盖本机单向容量变化与排队溢出。
+测试检查选中的 ICE 候选对、实际瓶颈丢包和有效 TWCC。每个阶段记录首次解码时间、有新解码帧的采样窗口数、
+开始解码后的最长无新帧时长和阶段结束时的连续无新帧时长。`video_pauses_while_forwarding` 统计 SFU 从转发到暂停的次数。
+视频恢复指标的采样粒度约为一秒。音频窗口按收到的 RTP 负载统计。实验覆盖本机单向容量变化与排队溢出。
 
 `qos_probe_result` 的 `reason` 给出探测中止的分支。`evidence_packets` 和 `evidence_lost_packets`
 记录该判定所用的包数。跨度判定同时记录 `send_span_ms` 和 `receive_span_ms`。

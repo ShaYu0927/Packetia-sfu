@@ -92,6 +92,9 @@ UdpSendQueue::UdpSendQueue(std::shared_ptr<TaskScheduler> executor, std::weak_pt
             if (datagram.valid && !datagram.valid())
             { accounting.reason = monitoring::SendDropReason::Invalidated; return; }
 
+            if (datagram.trace)
+                media_latency::Observe(media_latency::Stage::UdpQueue, datagram.enqueued_ns, media_latency::NowNs());
+            media_latency::SendScope scope(datagram.trace);
             const auto result = options.send ? options.send(datagram.remote, datagram.payload.Data(), datagram.payload.Size()) :
                 server->TrySendTo(datagram.remote, datagram.payload.Data(), datagram.payload.Size());
             switch (result)
@@ -151,8 +154,10 @@ DatagramSendResult UdpSendQueue::Send(const SocketAddr& remote, const uint8_t* d
         { counters_->Reject(&Stats::rejected_full); return DatagramSendResult::NotWritable; }
         const auto bytes = payload.StorageSize();
         auto accounting = std::make_shared<Accounting>(counters_, bytes, size, clock_());
+        const auto trace = media_latency::CurrentSend();
         const auto result = queue_->Send({remote, std::move(payload), std::move(transport),
-                                          std::move(valid), std::move(on_sent), accounting}, bytes);
+                                          std::move(valid), std::move(on_sent), accounting, trace,
+                                          trace ? media_latency::NowNs() : 0}, bytes);
         switch (result)
         {
         case utils::ChannelResult::Accepted: accounting->Accept(); return DatagramSendResult::Ok;

@@ -1,7 +1,6 @@
 #include "DownlinkTrackManager.h"
-#include "SfuEndpoint.h"
 #include "MediaStreamRegistry.h"
-#include "MediaStreamAffinity.h"
+#include "SfuEndpoint.h"
 #include "WebRtcMediaTransport.h"
 
 #include <algorithm>
@@ -14,8 +13,7 @@ namespace
 {
 uint64_t NowMs()
 {
-    return std::chrono::duration_cast<std::chrono::milliseconds>(
-        std::chrono::steady_clock::now().time_since_epoch()).count();
+    return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
 }
 
 bool IsPadding(const uint8_t* data, size_t size)
@@ -30,8 +28,7 @@ bool IsPadding(const uint8_t* data, size_t size)
     }
     return header < size && data[size - 1] && size - header == data[size - 1];
 }
-// 每个发送轨道的出口闸门，覆盖普通 RTP、缓存重传及发送器产生的 RTCP。
-// 不关闭多个轨道共用的底层连接，也不接管底层接收入口。
+
 class ConsumerTransport final : public IMediaTransport
 {
 public:
@@ -52,8 +49,7 @@ public:
         return transport_->SendWithValidity(type, data, size, retransmit,
             Validity(type, !retransmit && IsPadding(data, size)));
     }
-    SendResult SendRtpWithCompletion(const uint8_t* data, size_t size, bool retransmit,
-                                     std::function<void()> on_sent) override
+    SendResult SendRtpWithCompletion(const uint8_t* data, size_t size, bool retransmit, std::function<void()> on_sent) override
     {
         const auto route = route_.lock();
         if (!route || route->Closed()) return SendResult::Closed;
@@ -64,19 +60,31 @@ public:
         return transport_->SendWithValidity(MediaPacketType::Rtp, data, size, retransmit,
             Validity(MediaPacketType::Rtp, !retransmit && IsPadding(data, size)), std::move(on_sent));
     }
+    SendResult SendProbeRtp(const uint8_t* data, size_t size, RtpProbePacing probe,
+                            std::function<bool()> valid, std::function<void()> on_sent) override
+    {
+        const auto route = route_.lock();
+        if (!route || route->Closed()) return SendResult::Closed;
+        if (!route->CanDeliver() || probe.cluster_id < 0 || route->probe_cluster_id.load() != probe.cluster_id)
+            return SendResult::NotWritable;
+        return transport_->SendProbeRtp(data, size, probe,
+            Validity(MediaPacketType::Rtp, true, probe.cluster_id, std::move(valid)), std::move(on_sent));
+    }
     void SetPacketSink(std::weak_ptr<IMediaPacketSink>) override {}
     void Close() override { if (const auto route = route_.lock()) route->Close(); }
     std::shared_ptr<media::SendSideController> GetSendSideController() override
     { return transport_->GetSendSideController(); }
 private:
-    std::function<bool()> Validity(MediaPacketType type, bool padding) const
+    std::function<bool()> Validity(MediaPacketType type, bool padding, int probe_cluster_id = -1,
+                                   std::function<bool()> valid = {}) const
     {
         const auto route = route_.lock();
-        const int cluster = padding && route ? route->probe_cluster_id.load() : -1;
+        const int cluster = probe_cluster_id >= 0 ? probe_cluster_id :
+            padding && route ? route->probe_cluster_id.load() : -1;
         const std::weak_ptr<SendSideController> controller = transport_->GetSendSideController();
-        return [weak = route_, controller, type, cluster] {
+        return [weak = route_, controller, type, cluster, valid = std::move(valid)] {
             const auto route = weak.lock();
-            if (!route || !route->CanDeliver()) return false;
+            if (!route || !route->CanDeliver() || (valid && !valid())) return false;
             if (cluster >= 0)
             {
                 const auto current = controller.lock();
@@ -264,6 +272,8 @@ void DownlinkTrackManager::Deliver(const std::shared_ptr<Subscription>& route, c
             route->sender->BeginDiscontinuity();
             route->bandwidth_state.store(DownlinkBandwidthState::Forwarding);
             TraceState(*route, state, "complete_keyframe", now_ms);
+            // Buffered fragments have independent ingress times.
+            media_latency::PacketScope recovery_scope({});
             for (const auto& part : recovery)
             {
                 if (!route->sender->InputRtpPacket(part.data(), part.size()))
@@ -350,21 +360,45 @@ void DownlinkTrackManager::Tick(uint64_t now_ms, bool force)
     for (const auto& entry : subscriptions_)
         if (!entry.second->Closed()) entry.second->sender->Tick(now_ms);
 
-    std::vector<std::shared_ptr<SendSideController>> controllers;
-    controllers.reserve(transports_.size());
-    for (const auto& entry : transports_)
-        if (entry.second.controller) controllers.push_back(entry.second.controller);
-    for (const auto& controller : controllers) controller->OnProcessInterval(now_ms);
-    for (auto& entry : transports_)
+    struct TransportBudget
     {
-        auto& group = entry.second;
-        if (!group.controller) continue;
-        const auto budget = group.controller->GetBandwidthBudget();
+        uint64_t transport_id;
+        std::shared_ptr<SendSideController> controller;
+        DownlinkBandwidthBudget budget;
+    };
+    std::vector<TransportBudget> budgets;
+    budgets.reserve(transports_.size());
+    for (const auto& entry : transports_)
+        if (entry.second.controller) budgets.push_back({entry.first, entry.second.controller, {}});
+
+    bool refresh_budgets = false;
+    for (auto& entry : budgets)
+    {
+        if (const auto budget = entry.controller->ProcessIntervalAndGetBudget(now_ms))
+            entry.budget = *budget;
+        else
+            refresh_budgets = true;
+    }
+    // Timeout callbacks can change subscriptions or reset a controller's path.
+    if (refresh_budgets)
+    {
+        budgets.clear();
+        for (const auto& entry : transports_)
+            if (const auto& controller = entry.second.controller)
+                budgets.push_back({entry.first, controller, controller->GetBandwidthBudget()});
+    }
+
+    for (const auto& entry : budgets)
+    {
+        const auto transport = transports_.find(entry.transport_id);
+        if (transport == transports_.end() || transport->second.controller != entry.controller) continue;
+        auto& group = transport->second;
+        const auto& budget = entry.budget;
         std::vector<DownlinkDemand> demands;
         for (const auto& subscription : subscriptions_)
         {
             const auto& route = subscription.second;
-            if (route->transport_id != entry.first) continue;
+            if (route->transport_id != entry.transport_id) continue;
             if (group.path_epoch && group.path_epoch != budget.path_epoch && !route->audio)
             {
                 route->sender->BeginDiscontinuity();
@@ -393,7 +427,7 @@ void DownlinkTrackManager::Tick(uint64_t now_ms, bool force)
         {
             const auto& route = subscriptions_.at(allocation.id);
             if (trace_sample)
-                WriteQosEvent("qos_allocation", {{"transport_id", entry.first}, {"monotonic_ms", now_ms},
+                WriteQosEvent("qos_allocation", {{"transport_id", entry.transport_id}, {"monotonic_ms", now_ms},
                     {"path_epoch", budget.path_epoch}, {"subscription_id", allocation.id},
                     {"source_track_id", route->source_track_id}, {"sender_ssrc", route->sender->GetSsrc()},
                     {"kind", route->audio ? "audio" : "video"}, {"eligible", route->CanDeliver()},
@@ -432,7 +466,7 @@ void DownlinkTrackManager::Tick(uint64_t now_ms, bool force)
             if (group.trace.SampleDue(now_ms))
                 if (const auto adapter = std::dynamic_pointer_cast<transport::WebRtcMediaTransport>(group.transport.lock()))
                     queue = adapter->GetPacerStats();
-            group.trace.Observe(entry.first, group.controller->GetDiagnostics(now_ms), queue ? &*queue : nullptr);
+            group.trace.Observe(entry.transport_id, group.controller->GetDiagnostics(now_ms), queue ? &*queue : nullptr);
         }
     }
 }
@@ -445,103 +479,116 @@ void DownlinkTrackManager::Probe(TransportGroup& group, const DownlinkBandwidthB
         FinishProbe(group, now_ms, ProbeEventType::Aborted);
         return;
     }
-    if (group.probe_started_ms && now_ms >= *group.probe_started_ms &&
-        now_ms - *group.probe_started_ms < group.probe_plan->duration_ms &&
-        !group.controller->IsProbeActive(group.probe_plan->cluster_id, now_ms))
-        FinishProbe(group, now_ms, ProbeEventType::Aborted);
-    if (group.probe_started_ms && (now_ms < *group.probe_started_ms ||
-        now_ms - *group.probe_started_ms >= group.probe_plan->duration_ms))
+    if (group.probe_started_ms)
     {
-        const auto type = now_ms < *group.probe_started_ms ? ProbeEventType::Aborted : ProbeEventType::Finished;
-        FinishProbe(group, now_ms, type);
+        const auto started_ms = *group.probe_started_ms;
+        if (now_ms < started_ms)
+            FinishProbe(group, now_ms, ProbeEventType::Aborted);
+        else if (now_ms - started_ms >= group.probe_plan->duration_ms)
+            FinishProbe(group, now_ms, ProbeEventType::Finished);
+        else if (!group.controller->IsProbeActive(group.probe_plan->cluster_id, now_ms))
+            FinishProbe(group, now_ms, ProbeEventType::Aborted);
     }
-    if (!group.probe_started_ms)
+    if (!group.probe_started_ms && !TryStartProbe(group, budget, demands, now_ms)) 
+        return;
+    SendProbePadding(group, now_ms);
+}
+
+bool DownlinkTrackManager::TryStartProbe(TransportGroup& group, const DownlinkBandwidthBudget& budget,
+    const std::vector<DownlinkDemand>& demands, uint64_t now_ms)
+{
+    const DownlinkDemand* candidate = nullptr;
+    uint64_t active_bps = 0;
+    for (const auto& demand : demands)
     {
-        const DownlinkDemand* candidate = nullptr;
-        uint64_t active_bps = 0;
-        for (const auto& demand : demands)
-        {
-            const auto& route = subscriptions_.at(demand.id);
-            if (demand.eligible && route->bandwidth_state.load() != DownlinkBandwidthState::Paused)
-                active_bps += demand.required_bps;
-        }
-        uint64_t required_budget_bps = 0;
-        for (const auto& demand : demands)
-        {
-            const auto& route = subscriptions_.at(demand.id);
-            if (!demand.eligible || route->bandwidth_state.load() != DownlinkBandwidthState::Paused ||
-                !route->bandwidth_policy.enabled || !parameters_.at(demand.id).config.transport_cc_extension_id) continue;
-            const auto required = group.allocator.RequiredBudgetToResume(active_bps, demand.required_bps);
-            if (!required || *required > budget.max_bps) continue;
-            if (!candidate || demand.priority > candidate->priority ||
-                (demand.priority == candidate->priority && demand.id < candidate->id))
-            {
-                candidate = &demand;
-                required_budget_bps = *required;
-            }
-        }
-        if (!candidate) return;
-        const auto decision = group.controller->GetProbeDecision(
-            {now_ms, budget.path_epoch, active_bps, candidate->required_bps, required_budget_bps});
-        if (QosTraceEnabled() && (!group.last_probe_reason || *group.last_probe_reason != decision.reason))
-        {
-            WriteQosEvent("qos_probe_decision", {{"transport_id", subscriptions_.at(candidate->id)->transport_id},
-                {"subscription_id", candidate->id}, {"monotonic_ms", now_ms}, {"path_epoch", budget.path_epoch},
-                {"reason", ToString(decision.reason)}, {"active_bps", active_bps},
-                {"candidate_bps", candidate->required_bps}, {"required_budget_bps", required_budget_bps},
-                {"target_bps", budget.target_bps}, {"max_bps", budget.max_bps}});
-            group.last_probe_reason = decision.reason;
-        }
-        ProbePlan plan;
-        if (decision.handled)
-        {
-            if (!decision.plan) return;
-            plan = *decision.plan;
-        }
-        else
-        {
-            // Compatibility policy for injected controllers that leave planning unhandled.
-            if (group.last_probe_ms && (now_ms < *group.last_probe_ms || now_ms - *group.last_probe_ms < 3000)) return;
-            const uint64_t ceiling = std::min<uint64_t>(budget.max_bps, budget.target_bps ?
-                std::max<uint64_t>(uint64_t(budget.target_bps) * 3 / 2, uint64_t(budget.target_bps) + 64000) : budget.start_bps);
-            const auto total = std::min<uint64_t>(ceiling, (active_bps + candidate->required_bps) * 150 / 100);
-            if (total <= active_bps) return;
-            plan = {static_cast<uint32_t>(total - active_bps), 500, 128 * 1024};
-        }
-        // Bound execution independently of the selected planning algorithm.
-        if (!plan.bitrate_bps || !plan.duration_ms || plan.max_bytes < 300 || active_bps >= budget.max_bps) return;
-        plan.bitrate_bps = static_cast<uint32_t>(std::min<uint64_t>(plan.bitrate_bps, budget.max_bps - active_bps));
-        plan.duration_ms = std::min<uint32_t>(plan.duration_ms, 500);
-        plan.max_bytes = std::min<uint64_t>(plan.max_bytes, 128 * 1024);
-        plan.generation = budget.probe_generation;
-        plan.pacing_bitrate_bps = static_cast<uint32_t>(active_bps + plan.bitrate_bps);
-        group.probe_plan = group.controller->StartProbe(plan, now_ms, budget.path_epoch);
-        if (!group.probe_plan) return;
-        group.probe_started_ms = group.last_probe_ms = now_ms;
-        group.probe_track = candidate->id;
-        group.probe_bytes = 0;
-        if (QosTraceEnabled())
-            WriteQosEvent("qos_probe_started", {{"transport_id", subscriptions_.at(candidate->id)->transport_id},
-                {"subscription_id", candidate->id}, {"monotonic_ms", now_ms}, {"path_epoch", budget.path_epoch},
-                {"cluster_id", group.probe_plan->cluster_id}, {"generation", group.probe_plan->generation},
-                {"padding_bps", group.probe_plan->bitrate_bps}, {"total_pacing_bps", group.probe_plan->pacing_bitrate_bps},
-                {"duration_ms", group.probe_plan->duration_ms}, {"max_bytes", group.probe_plan->max_bytes}});
-        subscriptions_.at(group.probe_track)->probe_cluster_id.store(group.probe_plan->cluster_id);
+        const auto& route = subscriptions_.at(demand.id);
+        if (demand.eligible && route->bandwidth_state.load() != DownlinkBandwidthState::Paused)
+            active_bps += demand.required_bps;
     }
+    uint64_t required_budget_bps = 0;
+    for (const auto& demand : demands)
+    {
+        const auto& route = subscriptions_.at(demand.id);
+        if (!demand.eligible || route->bandwidth_state.load() != DownlinkBandwidthState::Paused ||
+            !route->bandwidth_policy.enabled || !parameters_.at(demand.id).config.transport_cc_extension_id) continue;
+        const auto required = group.allocator.RequiredBudgetToResume(active_bps, demand.required_bps);
+        if (!required || *required > budget.max_bps) continue;
+        if (!candidate || demand.priority > candidate->priority || (demand.priority == candidate->priority && demand.id < candidate->id))
+        {
+            candidate = &demand;
+            required_budget_bps = *required;
+        }
+    }
+    if (!candidate) return false;
+    const auto decision = group.controller->GetProbeDecision({now_ms, budget.path_epoch, active_bps, candidate->required_bps, required_budget_bps});
+    if (QosTraceEnabled() && (!group.last_probe_reason || *group.last_probe_reason != decision.reason))
+    {
+        WriteQosEvent("qos_probe_decision", {{"transport_id", subscriptions_.at(candidate->id)->transport_id},
+            {"subscription_id", candidate->id}, {"monotonic_ms", now_ms}, {"path_epoch", budget.path_epoch},
+            {"reason", ToString(decision.reason)}, {"active_bps", active_bps},
+            {"candidate_bps", candidate->required_bps}, {"required_budget_bps", required_budget_bps},
+            {"target_bps", budget.target_bps}, {"max_bps", budget.max_bps}});
+        group.last_probe_reason = decision.reason;
+    }
+    ProbePlan plan;
+    if (decision.handled)
+    {
+        if (!decision.plan) return false;
+        plan = *decision.plan;
+    }
+    else
+    {
+        // Compatibility policy for injected controllers that leave planning unhandled.
+        if (group.last_probe_ms && (now_ms < *group.last_probe_ms || now_ms - *group.last_probe_ms < 3000)) return false;
+        const uint64_t ceiling = std::min<uint64_t>(budget.max_bps, budget.target_bps ?
+            std::max<uint64_t>(uint64_t(budget.target_bps) * 3 / 2, uint64_t(budget.target_bps) + 64000) : budget.start_bps);
+        const auto total = std::min<uint64_t>(ceiling, (active_bps + candidate->required_bps) * 150 / 100);
+        if (total <= active_bps) return false;
+        plan = {static_cast<uint32_t>(total - active_bps), 500, 128 * 1024};
+    }
+    // Bound execution independently of the selected planning algorithm.
+    if (!plan.bitrate_bps || !plan.duration_ms || plan.max_bytes < 300 || active_bps >= budget.max_bps) 
+        return false;
+    plan.bitrate_bps = static_cast<uint32_t>(std::min<uint64_t>(plan.bitrate_bps, budget.max_bps - active_bps));
+    plan.duration_ms = std::min<uint32_t>(plan.duration_ms, 500);
+    plan.max_bytes = std::min<uint64_t>(plan.max_bytes, 128 * 1024);
+    plan.generation = budget.probe_generation;
+    plan.pacing_bitrate_bps = static_cast<uint32_t>(active_bps + plan.bitrate_bps);
+    group.probe_plan = group.controller->StartProbe(plan, now_ms, budget.path_epoch);
+    if (!group.probe_plan) return false;
+    group.probe_started_ms = group.last_probe_ms = now_ms;
+    group.probe_track = candidate->id;
+    group.probe_bytes = 0;
+    if (QosTraceEnabled())
+        WriteQosEvent("qos_probe_started", {{"transport_id", subscriptions_.at(candidate->id)->transport_id},
+            {"subscription_id", candidate->id}, {"monotonic_ms", now_ms}, {"path_epoch", budget.path_epoch},
+            {"cluster_id", group.probe_plan->cluster_id}, {"generation", group.probe_plan->generation},
+            {"padding_bps", group.probe_plan->bitrate_bps}, {"total_pacing_bps", group.probe_plan->pacing_bitrate_bps},
+            {"duration_ms", group.probe_plan->duration_ms}, {"max_bytes", group.probe_plan->max_bytes}});
+    subscriptions_.at(group.probe_track)->probe_cluster_id.store(group.probe_plan->cluster_id);
+    return true;
+}
+
+void DownlinkTrackManager::SendProbePadding(TransportGroup& group, uint64_t now_ms)
+{
     const auto it = subscriptions_.find(group.probe_track);
     if (it == subscriptions_.end() || !it->second->CanDeliver() ||
         it->second->bandwidth_state.load() != DownlinkBandwidthState::Paused ||
         !it->second->bandwidth_policy.enabled)
-    { FinishProbe(group, now_ms, ProbeEventType::Aborted); return; }
+    { 
+        FinishProbe(group, now_ms, ProbeEventType::Aborted); 
+        return; 
+    }
     const uint64_t elapsed = now_ms - *group.probe_started_ms + 20;
-    const auto allowance = std::min<uint64_t>(group.probe_plan->max_bytes,
-        uint64_t(group.probe_plan->bitrate_bps) * elapsed / 8000);
+    const auto allowance = std::min<uint64_t>(group.probe_plan->max_bytes, uint64_t(group.probe_plan->bitrate_bps) * elapsed / 8000);
     const auto& route = it->second;
-    // Bound bursts when the worker tick is delayed. Failed sends consume no credit.
-    for (size_t sent = 0; sent < 16384 && group.probe_bytes + 300 <= allowance; sent += 300)
+    constexpr uint64_t accounted_packet_bytes = 300;
+    const double interval_ms = accounted_packet_bytes * 8000.0 / group.probe_plan->bitrate_bps;
+    // Bound admission when the worker tick is delayed. The pacer spaces the packets.
+    for (size_t sent = 0; sent < 16384 && group.probe_bytes + accounted_packet_bytes <= allowance; sent += accounted_packet_bytes)
     {
-        if (!route->sender->SendPadding(240, group.probe_plan->cluster_id)) break;
-        group.probe_bytes += 300; // Includes a conservative header/crypto allowance.
+        if (!route->sender->SendPadding(240, group.probe_plan->cluster_id, interval_ms)) break;
+        group.probe_bytes += accounted_packet_bytes; // Includes a conservative header/crypto allowance.
     }
     // Keep queued padding valid until the execution deadline, even when admission
     // has exhausted the byte budget. Admission is not a socket-send completion.

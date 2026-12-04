@@ -57,6 +57,7 @@ struct ControlApp::Impl
 #ifdef PACKETIA_AGENT_RPC
                 agent_options.worker = service::ai::MakeGrpcAgentWorkerClient(
                     config.at("voice_agent_worker_address").get<std::string>());
+                agent_options.offer_audio_token = true;
 #else
                 throw std::runtime_error("voice_agent_worker_address requires PACKETIA_WITH_GRPC");
 #endif

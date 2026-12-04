@@ -113,7 +113,8 @@ SendResult WebRtcMediaTransport::SendRtpWithCompletion(const uint8_t* data, size
 
 SendResult WebRtcMediaTransport::SendWithCompletion(MediaPacketType type, const uint8_t* data,
                                                      size_t size, std::function<void()> on_sent,
-                                                     std::function<bool()> valid)
+                                                     std::function<bool()> valid,
+                                                     std::optional<RtpProbePacing> probe)
 {
     const auto epoch = path_epoch_.load(std::memory_order_acquire);
     if (IsClosed()) return SendResult::Closed;
@@ -131,7 +132,8 @@ SendResult WebRtcMediaTransport::SendWithCompletion(MediaPacketType type, const 
         {
             const auto ssrc = (uint32_t{data[8]} << 24) | (uint32_t{data[9]} << 16) |
                 (uint32_t{data[10]} << 8) | data[11];
-            priority = audio_ssrcs_.count(ssrc) ? PacedSendQueue::Priority::Audio : PacedSendQueue::Priority::Media;
+            if (probe) priority = PacedSendQueue::Priority::Probe;
+            else priority = audio_ssrcs_.count(ssrc) ? PacedSendQueue::Priority::Audio : PacedSendQueue::Priority::Media;
         }
     }
     if (!pacer) return SendResult::NotWritable;
@@ -139,7 +141,7 @@ SendResult WebRtcMediaTransport::SendWithCompletion(MediaPacketType type, const 
         const auto current = weak.lock();
         return current && !current->closed_ && current->path_epoch_.load(std::memory_order_acquire) == epoch &&
             (!valid || valid());
-    }, std::move(on_sent));
+    }, std::move(on_sent), probe);
     switch (result)
     {
         case PacedSendQueue::Result::Accepted: return SendResult::Ok;
@@ -154,6 +156,13 @@ SendResult WebRtcMediaTransport::SendWithValidity(MediaPacketType type, const ui
 {
     if (valid && !valid()) return SendResult::NotWritable;
     return SendWithCompletion(type, data, size, std::move(on_sent), std::move(valid));
+}
+
+SendResult WebRtcMediaTransport::SendProbeRtp(const uint8_t* data, size_t size, RtpProbePacing probe,
+                                            std::function<bool()> valid, std::function<void()> on_sent)
+{
+    if (valid && !valid()) return SendResult::NotWritable;
+    return SendWithCompletion(MediaPacketType::Rtp, data, size, std::move(on_sent), std::move(valid), probe);
 }
 
 PacedSendQueue::Stats WebRtcMediaTransport::GetPacerStats() const

@@ -49,6 +49,7 @@ public:
         std::size_t max_sessions = 128;
         std::size_t max_pending = 128;
         std::shared_ptr<AgentWorker> worker;
+        bool offer_audio_token = false;
     };
 
     explicit VoiceAgentService(std::shared_ptr<meeting::MeetingModule> meetings,

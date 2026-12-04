@@ -12,6 +12,7 @@ struct AgentWorkerJob
     std::string agent_id;
     std::string signaling_url;
     std::string join_token;
+    std::string audio_join_token;
 };
 
 struct AgentWorkerEvent
