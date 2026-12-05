@@ -1,7 +1,6 @@
 #include "PacketGroupObserver.h"
 
 #include <algorithm>
-#include <cmath>
 
 namespace media
 {
@@ -82,14 +81,7 @@ void PacketGroupObserver::Reset()
 void PacketGroupObserver::ResetTrend()
 {
     previous_group_.reset();
-    trend_sample_count_ = next_trend_sample_ = 0;
-    trend_origin_ms_ = 0;
-    num_deltas_ = 0;
-    accumulated_delay_ms_ = smoothed_delay_ms_ = previous_slope_ = 0;
-    threshold_ = 12.5;
-    overuse_duration_ms_ = 0;
-    overuse_count_ = 0;
-    trend_usage_ = BandwidthUsage::kNormal;
+    trend_estimator_.Reset();
 }
 
 std::optional<PacketGroup> PacketGroupObserver::AddPacketToGroup(const PacketFeedback& packet)
@@ -156,19 +148,23 @@ std::optional<PacketGroup> PacketGroupObserver::AddPacketToGroup(const PacketFee
     return completed;
 }
 
-void PacketGroupObserver::ObserveCompletedGroup(const PacketGroup& group,
-                                               PacketGroupObservation& result)
+// Calculate group deltas, then delegate smoothing, regression and detection
+// to the vendored WebRTC trendline estimator. See docs/webrtc-trendline.md.
+void PacketGroupObserver::ObserveCompletedGroup(const PacketGroup& group, PacketGroupObservation& result)
 {
+    // 1. 没有成功接收的包或有效时间，就无法计算组间延迟变化。
     if (!group.received_packets || !group.last_received_send_time_ms || !group.last_receive_time_ms)
         return;
 
+    // The first valid group establishes a baseline for subsequent group deltas.
     if (!previous_group_)
     {
         previous_group_ = group;
-        trend_origin_ms_ = *group.last_receive_time_ms;
         return;
     }
 
+    // 2. 使用各组已接收包的最晚发送时间、最晚接收时间作为组的代表时间。
+    // 两个最晚时间不一定属于同一个包，因此这里比较的是组级间隔。
     const uint64_t send_ms = *group.last_received_send_time_ms;
     const uint64_t receive_ms = *group.last_receive_time_ms;
     const uint64_t previous_send_ms = *previous_group_->last_received_send_time_ms;
@@ -179,11 +175,11 @@ void PacketGroupObserver::ObserveCompletedGroup(const PacketGroup& group,
 
     const uint64_t send_delta_ms = send_ms - previous_send_ms;
     const uint64_t receive_delta_ms = receive_ms - previous_receive_ms;
+    // 间隔过大视为观测中断，旧的累计值、窗口和检测状态不能继续沿用。
     if (send_delta_ms > kMaxTrendGapMs || receive_delta_ms > kMaxTrendGapMs)
     {
         ResetTrend();
         previous_group_ = group;
-        trend_origin_ms_ = receive_ms;
         // 同一批反馈前面的旧窗口结果也不能跨越中断继续使用。
         result.usage.reset();
         result.delay_trend_ms.reset();
@@ -192,65 +188,13 @@ void PacketGroupObserver::ObserveCompletedGroup(const PacketGroup& group,
     }
     previous_group_ = group;
 
-    accumulated_delay_ms_ += static_cast<double>(receive_delta_ms) - static_cast<double>(send_delta_ms);
-    smoothed_delay_ms_ = 0.9 * smoothed_delay_ms_ + 0.1 * accumulated_delay_ms_;
-    trend_history_[next_trend_sample_] = {
-        static_cast<double>(receive_ms - trend_origin_ms_), smoothed_delay_ms_};
-    next_trend_sample_ = (next_trend_sample_ + 1) % kTrendWindowSize;
-    trend_sample_count_ = std::min(trend_sample_count_ + 1, kTrendWindowSize);
-    num_deltas_ = std::min(num_deltas_ + 1, 60U);
-    if (trend_sample_count_ < kTrendWindowSize)
-        return;
-
-    double mean_time = 0;
-    double mean_delay = 0;
-    for (const auto& sample : trend_history_)
-    {
-        mean_time += sample.arrival_time_ms;
-        mean_delay += sample.smoothed_delay_ms;
-    }
-    mean_time /= kTrendWindowSize;
-    mean_delay /= kTrendWindowSize;
-    double covariance = 0;
-    double variance = 0;
-    for (const auto& sample : trend_history_)
-    {
-        const double time = sample.arrival_time_ms - mean_time;
-        covariance += time * (sample.smoothed_delay_ms - mean_delay);
-        variance += time * time;
-    }
-    if (variance <= 0)
-        return;
-    const double slope = covariance / variance;
-    const double modified_trend = num_deltas_ * 4.0 * slope;
-    if (modified_trend > threshold_)
-    {
-        overuse_duration_ms_ = overuse_count_ == 0 ? send_delta_ms * 0.5 :
-            std::min(overuse_duration_ms_ + send_delta_ms, 2000.0);
-        overuse_count_ = std::min(overuse_count_ + 1, 2U);
-        if (overuse_duration_ms_ > 10.0 && overuse_count_ > 1 && slope >= previous_slope_)
-            trend_usage_ = BandwidthUsage::kOverUsing;
-    }
-    else
-    {
-        overuse_duration_ms_ = 0;
-        overuse_count_ = 0;
-        trend_usage_ = modified_trend < -threshold_ ?
-            BandwidthUsage::kUnderUsing : BandwidthUsage::kNormal;
-    }
-    previous_slope_ = slope;
-
-    // 小幅噪声参与阈值自适应，突发大尖峰不用于抬高阈值。
-    const double magnitude = std::abs(modified_trend);
-    if (magnitude <= threshold_ + 15.0)
-    {
-        const double gain = magnitude < threshold_ ? 0.039 : 0.0087;
-        threshold_ = std::clamp(threshold_ + gain * (magnitude - threshold_) *
-            std::min<uint64_t>(receive_delta_ms, 100), 6.0, 600.0);
-    }
-    result.usage = trend_usage_;
-    result.delay_trend_ms = smoothed_delay_ms_;
-    result.delay_trend_slope = slope;
+    // Pass raw group intervals exactly once. The estimator owns accumulation,
+    // EWMA smoothing, the regression window and adaptive overuse detection.
+    const auto observation = trend_estimator_.Update(receive_delta_ms, send_delta_ms, receive_ms);
+    if (!observation) return;
+    result.usage = observation->usage;
+    result.delay_trend_ms = observation->smoothed_delay_ms;
+    result.delay_trend_slope = observation->slope;
 }
 
 }

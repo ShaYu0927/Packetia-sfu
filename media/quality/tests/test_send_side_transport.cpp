@@ -71,14 +71,15 @@ uint16_t TransportSequence(const std::vector<uint8_t>& packet)
 
 // Small-delta TWCC with one-bit status vectors. media_ssrc deliberately zero:
 // transport feedback belongs to the connection, not a particular audio/video SSRC.
-std::vector<uint8_t> Twcc(uint16_t base, const std::vector<bool>& received)
+std::vector<uint8_t> Twcc(uint16_t base, const std::vector<bool>& received,
+                          uint8_t reference_ticks = 1, uint8_t first_delta = 40)
 {
     std::vector<uint8_t> packet(20, 0);
     packet[0] = 0x8f;
     packet[1] = 205;
     utils::Utils::WriteUint16BE(packet.data() + 12, base);
     utils::Utils::WriteUint16BE(packet.data() + 14, static_cast<uint16_t>(received.size()));
-    packet[18] = 1;
+    packet[18] = reference_ticks;
     for (size_t offset = 0; offset < received.size(); offset += 14)
     {
         uint16_t chunk = 0x8000;
@@ -87,7 +88,13 @@ std::vector<uint8_t> Twcc(uint16_t base, const std::vector<bool>& received)
         packet.push_back(static_cast<uint8_t>(chunk >> 8));
         packet.push_back(static_cast<uint8_t>(chunk));
     }
-    for (bool got : received) if (got) packet.push_back(40);
+    bool first_received = true;
+    for (bool got : received)
+    {
+        if (!got) continue;
+        packet.push_back(first_received ? first_delta : 40);
+        first_received = false;
+    }
     while (packet.size() % 4) packet.push_back(0);
     utils::Utils::WriteUint16BE(packet.data() + 2, static_cast<uint16_t>(packet.size() / 4 - 1));
     return packet;
@@ -437,4 +444,140 @@ TEST(SendSideTransportTest, ConcurrentAudioVideoHistoryAcceptsTransportWideFeedb
     EXPECT_TRUE(controller.OnRtcpPacket(feedback.data(), feedback.size(), 3100));
     EXPECT_TRUE(controller.GetNetworkState().HasUpdates());
     EXPECT_DOUBLE_EQ(controller.GetNetworkState().target_rate.estimate.loss_rate, 0.0);
+}
+
+TEST(SendSideTransportDiagnostics, ReportsMatchedLostAndRepeatedTwccWithoutDoubleCounting)
+{
+    media::SendSideController controller;
+    for (int i = 0; i < 2; ++i)
+    {
+        media::PacketSendInfo packet;
+        packet.transport_sequence = i; packet.send_time_ms = 1000 + i * 10; packet.size_bytes = 1200;
+        controller.OnPacketSent(packet);
+    }
+    const auto feedback = Twcc(0, {true, false});
+    ASSERT_TRUE(controller.OnRtcpPacket(feedback.data(), feedback.size(), 1100));
+    ASSERT_TRUE(controller.OnRtcpPacket(feedback.data(), feedback.size(), 1200));
+    const auto diagnostic = controller.GetDiagnostics(1200);
+    EXPECT_EQ(diagnostic.twcc_reports_total, 2U);
+    EXPECT_EQ(diagnostic.matched_feedback_packets_total, 2U);
+    EXPECT_EQ(diagnostic.received_feedback_packets_total, 1U);
+    EXPECT_EQ(diagnostic.unmatched_twcc_packets_total, 2U);
+    EXPECT_STREQ(diagnostic.controller.feedback_source, "twcc");
+    EXPECT_DOUBLE_EQ(*diagnostic.controller.loss_rate, 0.5);
+}
+
+TEST(SendSideTransportDiagnostics, LateProbeReceiptRepairsClusterWithoutAddingAnotherBweSample)
+{
+    media::SendSideController controller;
+    const auto epoch = controller.PathEpoch();
+    media::ProbePlan requested{200000, 140, 13 * 300};
+    requested.generation = controller.GetBandwidthBudget().probe_generation;
+    const auto plan = controller.StartProbe(requested, 1000, epoch);
+    ASSERT_TRUE(plan);
+
+    for (int i = 0; i < 13; ++i)
+    {
+        media::PacketSendInfo packet;
+        packet.transport_sequence = i;
+        packet.send_time_ms = 1000 + i * 10;
+        packet.size_bytes = 264;
+        packet.is_probe = true;
+        packet.probe_cluster_id = plan->cluster_id;
+        ASSERT_TRUE(controller.OnPacketSentForPath(packet, epoch));
+    }
+
+    int updates = 0;
+    controller.SetUpdateCallback([&](const auto&) { ++updates; });
+    const auto send_feedback = [&](uint16_t base, const std::vector<bool>& received, uint64_t at_ms) {
+        const auto feedback = Twcc(base, received);
+        ASSERT_TRUE(controller.OnRtcpPacket(feedback.data(), feedback.size(), at_ms));
+    };
+    send_feedback(0, {false}, 1060);
+    send_feedback(0, {false}, 1070);
+    auto diagnostics = controller.GetDiagnostics(1070);
+    EXPECT_EQ(updates, 1);
+    EXPECT_EQ(diagnostics.matched_feedback_packets_total, 1U);
+    EXPECT_EQ(diagnostics.unmatched_twcc_packets_total, 0U);
+    EXPECT_EQ(diagnostics.controller.twcc_time_ms, 1060U);
+
+    send_feedback(0, {true}, 1080);
+    diagnostics = controller.GetDiagnostics(1080);
+    EXPECT_EQ(updates, 1);
+    EXPECT_EQ(diagnostics.matched_feedback_packets_total, 1U);
+    EXPECT_EQ(diagnostics.received_feedback_packets_total, 1U);
+    EXPECT_EQ(diagnostics.corrected_probe_packets_total, 1U);
+    EXPECT_EQ(diagnostics.controller.twcc_time_ms, 1060U);
+    EXPECT_DOUBLE_EQ(diagnostics.controller.loss_rate.value_or(-1), 1.0);
+    send_feedback(0, {true}, 1090);
+    EXPECT_EQ(controller.GetDiagnostics(1090).unmatched_twcc_packets_total, 1U);
+
+    send_feedback(1, std::vector<bool>(12, true), 1140);
+    controller.OnProbeEvent({media::ProbeEventType::Finished, *plan, epoch, 1140, 13 * 300});
+    const auto result = controller.LastProbeResult();
+    ASSERT_TRUE(result);
+    EXPECT_EQ(result->outcome, media::ProbeOutcome::Succeeded);
+    EXPECT_EQ(result->evidence.lost, 0U);
+}
+
+TEST(SendSideTransportDiagnostics, CorrectionOnlyFeedbackCanCompleteAFinishedProbe)
+{
+    media::NetworkControllerConfig config;
+    config.bitrate = {80000, 100000, 2000000};
+    media::SendSideController controller(config);
+    const auto epoch = controller.PathEpoch();
+    media::ProbePlan requested{200000, 300, 22 * 300};
+    requested.generation = controller.GetBandwidthBudget().probe_generation;
+    const auto plan = controller.StartProbe(requested, 1000, epoch);
+    ASSERT_TRUE(plan);
+
+    for (int i = 0; i < 22; ++i)
+    {
+        media::PacketSendInfo packet;
+        packet.transport_sequence = i;
+        packet.send_time_ms = 1000 + i * 10;
+        packet.size_bytes = 264;
+        packet.is_probe = true;
+        packet.probe_cluster_id = plan->cluster_id;
+        ASSERT_TRUE(controller.OnPacketSentForPath(packet, epoch));
+    }
+
+    std::vector<bool> received(22, true);
+    received.back() = false;
+    const auto initial_feedback = Twcc(0, received);
+    ASSERT_TRUE(controller.OnRtcpPacket(initial_feedback.data(), initial_feedback.size(), 1250));
+    controller.OnProbeEvent({media::ProbeEventType::Finished, *plan, epoch, 1300, 22 * 300});
+    ASSERT_FALSE(controller.LastProbeResult());
+    const auto previous_budget = controller.GetBandwidthBudget();
+
+    // First report starts at 74 ms. The late last packet arrived 210 ms later.
+    const auto correction = Twcc(21, {true}, 4, 112);
+    ASSERT_TRUE(controller.OnRtcpPacket(correction.data(), correction.size(), 1310));
+    const auto result = controller.LastProbeResult();
+    ASSERT_TRUE(result);
+    EXPECT_EQ(result->outcome, media::ProbeOutcome::Succeeded);
+    EXPECT_EQ(result->evidence.receive_span_ms, 210U);
+    const auto budget = controller.GetBandwidthBudget();
+    EXPECT_TRUE(budget.estimate_valid);
+    EXPECT_GT(budget.target_bps, previous_budget.target_bps);
+    EXPECT_EQ(budget.measured_at_ms, 1250U);
+    const auto diagnostics = controller.GetDiagnostics(1310);
+    EXPECT_EQ(diagnostics.controller.twcc_time_ms, 1250U);
+    EXPECT_DOUBLE_EQ(diagnostics.controller.loss_rate.value_or(-1), 1.0 / 22.0);
+}
+
+TEST(SendSideTransportDiagnostics, RrOnlySenderCountsActualCompletionsWithoutInventingTwcc)
+{
+    auto transport = std::make_shared<FeedbackTransport>();
+    auto controller = transport->GetSendSideController();
+    rtsp::RtpSenderTrack sender(TrackConfig(22, 0), transport);
+    const auto packet = Rtp();
+    ASSERT_TRUE(sender.InputRtpPacket(packet.data(), packet.size()));
+    EXPECT_EQ(controller->GetDiagnostics(1000).sent_packets_total, 1U);
+    EXPECT_EQ(controller->GetDiagnostics(1000).sent_rtp_bytes_total, transport->packets.front().size());
+    EXPECT_EQ(controller->SequenceAllocator()->PeekNextExtendedSequence(), 0);
+    const auto feedback = Twcc(0, {true});
+    ASSERT_TRUE(controller->OnRtcpPacket(feedback.data(), feedback.size(), 1100));
+    EXPECT_EQ(controller->GetDiagnostics(1100).matched_feedback_packets_total, 0U);
+    EXPECT_FALSE(controller->GetDiagnostics(1100).controller.feedback_valid);
 }

@@ -66,7 +66,8 @@ struct Subscription
     std::shared_ptr<SourceBitrateEstimator> source_bitrate;
     DownlinkSubscriptionPolicy bandwidth_policy;
     std::atomic<DownlinkBandwidthState> bandwidth_state{DownlinkBandwidthState::Forwarding};
-    std::atomic<bool> probe_allowed{false};
+    // Captured by queued padding; a newer cluster cannot revive an old packet.
+    std::atomic<int> probe_cluster_id{-1};
     uint64_t transport_id = 0;
     CodecId codec = CodecId::Unknown;
     bool audio = false;
@@ -99,10 +100,11 @@ struct Subscription
 };
 
 // 订阅者连接协商出的下行参数，在创建转发关系前配置。
+// 连接由会话拥有；闲置的协商信息不能延长连接寿命。
 struct SubscriptionParameters
 {
     rtsp::RtpSenderTrackConfig config;
-    std::shared_ptr<IMediaTransport> transport;
+    std::weak_ptr<IMediaTransport> transport;
     CodecId codec = CodecId::Unknown;
 };
 

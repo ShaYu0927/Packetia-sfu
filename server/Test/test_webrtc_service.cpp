@@ -1612,6 +1612,8 @@ void RunRoomOwners()
 void RunBackendControls()
 {
     const auto baseline = utils::EndpointManager::Instance().Size();
+    auto& streams = media::MediaStreamRegistry::Instance();
+    const auto streamBaseline = streams.Size();
     EventLoop loop(3);
     Require(loop.Start(), "control loop did not start");
     config::AppConfig config;
@@ -1630,7 +1632,8 @@ void RunBackendControls()
     };
     const auto joined = join(member, "member", "epoch-one");
     Require(joined.value("type", "") == "joined", "assigned join failed");
-    Require(join(peer, "peer", "epoch-one").value("type", "") == "joined", "assigned peer join failed");
+    const auto peerJoined = join(peer, "peer", "epoch-one");
+    Require(peerJoined.value("type", "") == "joined", "assigned peer join failed");
     Require(service->ControlRoom("backend", "epoch-wrong", {{"type", "end_room"}}).value("code", "") == "stale_assignment",
         "wrong epoch ended active room");
     Require(service->ControlRoom("backend", "epoch-one", {{"type", "reclaim_room"}}).at("released") == false,
@@ -1643,12 +1646,42 @@ void RunBackendControls()
         {"participant_id", joined.at("participant_id")}, {"name", "backend name"}, {"permissions", {{"can_publish", false}}}});
     Require(updated.at("media_stopped") == true && !utils::EndpointManager::Instance().Find(publication.at("session_id").get<uint64_t>()),
         "backend revoke retained media");
+    // End a room with a live publisher and a disconnected subscriber. Keep
+    // endpoint references to verify logical shutdown independently of destruction.
+    const auto peerPublication = peer.Request({{"type", "publish"}, {"sdp", Offer()}});
+    CheckAnswer(peerPublication, config.udp_port);
+    auto browser = ParseDescription({{"sdp", Offer()}}, sdp::SdpType::Offer);
+    Json bindings = Json::array();
+    for (auto& media : browser.medias)
+    {
+        media.direction = sdp::MediaDirection::RecvOnly;
+        media.ssrcs.clear(); media.ssrcGroups.clear();
+        bindings.push_back({{"track_id", peerJoined.at("participant_id").get<std::string>() + ":" + media.mid}, {"mid", media.mid}});
+    }
+    const auto subscription = member.Request({{"type", "subscribe"}, {"sdp", sdp::Sdp::Serialize(browser)}, {"tracks", bindings}});
+    Require(subscription.value("type", "") == "answer", subscription.dump().c_str());
+    const auto source = std::dynamic_pointer_cast<media::SfuEndpoint>(utils::EndpointManager::Instance().Find(peerPublication.at("session_id").get<uint64_t>()));
+    const auto destination = std::dynamic_pointer_cast<media::SfuEndpoint>(utils::EndpointManager::Instance().Find(subscription.at("session_id").get<uint64_t>()));
+    Require(source && destination && destination->SubscriptionCount() == 2, "backend cleanup routes missing");
     member.Close();
     const auto deadline = std::chrono::steady_clock::now() + 2s;
     while (!service->GetStats().reconnecting_participants && std::chrono::steady_clock::now() < deadline) std::this_thread::sleep_for(10ms);
+    Require(service->GetStats().reconnecting_participants == 1 && destination->SubscriptionCount() == 2,
+        "temporary signaling close released subscriber resources");
     Require(service->ControlRoom("backend", "epoch-one", {{"type", "reclaim_room"}}).at("released") == false,
         "reclaimed room during recovery grace");
     Require(service->ControlRoom("backend", "epoch-one", {{"type", "end_room"}}).at("released") == true, "backend end failed");
+    Require(source->GetState() == utils::EndpointBase::State::kStopped &&
+        destination->GetState() == utils::EndpointBase::State::kStopped, "room end left an endpoint running");
+    Require(source->PublishedTrackCount() == 0 && destination->SubscriptionCount() == 0,
+        "room end retained media tracks");
+    Require(utils::EndpointManager::Instance().Size() == baseline && streams.Size() == streamBaseline,
+        "room end retained registered media resources");
+    // Coordinator metrics arrive asynchronously from the room owner.
+    const auto releasedDeadline = std::chrono::steady_clock::now() + 2s;
+    while (service->GetStats().reconnecting_participants && std::chrono::steady_clock::now() < releasedDeadline)
+        std::this_thread::sleep_for(10ms);
+    Require(service->GetStats().reconnecting_participants == 0, "room end retained a reconnecting member");
     Require(peer.Receive().value("type", "") == "removed", "end omitted terminal notification");
     Require(stale.Request({{"type", "resume"}, {"room_id", "backend"}, {"token", token("member", "epoch-one")},
         {"participant_id", joined.at("participant_id")}, {"resume_token", joined.at("resume_token")}}).value("type", "") == "error",
@@ -1774,6 +1807,118 @@ void RunAuthorization()
     Require(otherRoom.Request({{"type", "leave"}}).value("type", "") == "closed", "other-room leave failed");
     WaitForEndpoints(baseline);
     service->Stop();
+    loop.Stop();
+}
+
+void RunTransportCcNegotiation()
+{
+    const auto baseline = utils::EndpointManager::Instance().Size();
+    EventLoop loop(2);
+    Require(loop.Start(), "event loop did not start");
+    config::AppConfig config;
+    config.listen_ip = config.webrtc.public_ip = "127.0.0.1";
+    config.udp_port = AvailablePort(SOCK_DGRAM);
+    config.websocket_port = AvailablePort(SOCK_STREAM);
+    config.webrtc.enabled = true;
+    config.webrtc.api_keys = {{kApiKey, kApiSecret}};
+    auto service = std::make_shared<server::WebRtcService>(&loop, config, nullptr);
+    Require(service->Start(), "TWCC room service did not start");
+    Client publisher(config.websocket_port), viewer(config.websocket_port);
+    const auto joined = Join(publisher, "twcc-publisher", "twcc");
+    Join(viewer, "twcc-viewer", "twcc", false, true);
+    // The source has no TWCC: downstream capabilities must not depend on it.
+    const auto publication = publisher.Request({{"type", "publish"}, {"sdp", Offer()}});
+    CheckAnswer(publication, config.udp_port);
+    constexpr const char* uri = "http://www.ietf.org/id/draft-holmer-rmcat-transport-wide-cc-extensions-01";
+    for (int scenario = 0; scenario < 4; ++scenario)
+    {
+        const bool extension = scenario == 0 || scenario == 2;
+        const bool feedback = scenario == 0 || scenario == 1;
+        auto offer = ParseDescription({{"sdp", Offer()}}, sdp::SdpType::Offer);
+        Json bindings = Json::array();
+        for (auto& media : offer.medias)
+        {
+            media.direction = sdp::MediaDirection::RecvOnly;
+            media.ssrcs.clear(); media.ssrcGroups.clear();
+            media.headerExtensions = {{7, "urn:ietf:params:rtp-hdrext:sdes:mid", sdp::MediaDirection::RecvOnly, {}}};
+            if (extension) media.headerExtensions.push_back({5, uri, sdp::MediaDirection::RecvOnly, {}});
+            auto codec = media.codecs.front();
+            codec.payloadType = media.media == "video" ? 120 : 112;
+            if (feedback) codec.rtcpFeedback.emplace_back("transport-cc");
+            sdp::Sdp::SetCodecs(media, {codec});
+            bindings.push_back({{"track_id", joined.at("participant_id").get<std::string>() + ":" + media.mid},
+                {"mid", media.mid}});
+        }
+        const auto reply = viewer.Request({{"type", "subscribe"}, {"sdp", sdp::Sdp::Serialize(offer)}, {"tracks", bindings}});
+        Require(reply.value("type", "") == "answer", reply.dump().c_str());
+        const auto answer = ParseDescription(reply, sdp::SdpType::Answer);
+        for (const auto& media : answer.medias)
+        {
+            Require(media.port && media.direction == sdp::MediaDirection::SendOnly, "TWCC media was rejected");
+            const auto mid = std::find_if(media.headerExtensions.begin(), media.headerExtensions.end(),
+                [](const auto& item) { return item.uri == "urn:ietf:params:rtp-hdrext:sdes:mid"; });
+            Require(mid != media.headerExtensions.end() && mid->id == 7, "answer did not preserve the viewer MID ID");
+            const auto cc = std::find_if(media.headerExtensions.begin(), media.headerExtensions.end(),
+                [&](const auto& item) { return item.uri == uri; });
+            Require((cc != media.headerExtensions.end()) == extension, "answer invented or lost the TWCC extension");
+            if (extension) Require(cc->id == 5 && cc->direction == sdp::MediaDirection::SendOnly,
+                "answer did not preserve the viewer TWCC ID and direction");
+            const auto& selected = media.codecs.front().rtcpFeedback;
+            const bool has_feedback = std::any_of(selected.begin(), selected.end(),
+                [](const auto& item) { return item.type == "transport-cc"; });
+            Require(has_feedback == (extension && feedback), "TWCC feedback requires both negotiated capabilities");
+        }
+        Require(viewer.Request({{"type", "unsubscribe"}, {"session_id", reply.at("session_id")}})
+            .value("type", "") == "unsubscribed", "could not replace TWCC subscription");
+    }
+    Require(publisher.Request({{"type", "unpublish"}, {"session_id", publication.at("session_id")}})
+        .value("type", "") == "unpublished", "could not replace TWCC publication");
+    // Exercise the actual publish entry point for both bundled audio and video.
+    // The last two offers use an unsupported two-byte ID or the wrong direction.
+    for (int scenario = 0; scenario < 6; ++scenario)
+    {
+        const bool extension = scenario == 0 || scenario == 2 || scenario >= 4;
+        const bool feedback = scenario == 0 || scenario == 1 || scenario >= 4;
+        const bool accepted_extension = extension && scenario < 4;
+        auto offer = ParseDescription({{"sdp", Offer()}}, sdp::SdpType::Offer);
+        for (auto& media : offer.medias)
+        {
+            media.direction = sdp::MediaDirection::SendOnly;
+            media.headerExtensions = {{7, "urn:ietf:params:rtp-hdrext:sdes:mid", sdp::MediaDirection::SendOnly, {}}};
+            if (extension) media.headerExtensions.push_back({scenario == 4 ? 20 : 5, uri,
+                scenario == 5 ? sdp::MediaDirection::RecvOnly : sdp::MediaDirection::SendOnly, {}});
+            auto codec = media.codecs.front();
+            codec.payloadType = media.media == "video" ? 120 : 112;
+            if (feedback) codec.rtcpFeedback.emplace_back("transport-cc");
+            sdp::Sdp::SetCodecs(media, {codec});
+        }
+        const auto reply = publisher.Request({{"type", "publish"}, {"sdp", sdp::Sdp::Serialize(offer)}});
+        Require(reply.value("type", "") == "answer", reply.dump().c_str());
+        const auto answer = ParseDescription(reply, sdp::SdpType::Answer);
+        Require(answer.medias.size() == 2, "publish answer lost audio or video");
+        for (const auto& media : answer.medias)
+        {
+            Require(media.port && media.direction == sdp::MediaDirection::RecvOnly, "TWCC publication was rejected");
+            Require(media.codecs.size() == 1 && media.codecs.front().payloadType == (media.media == "video" ? 120 : 112),
+                "publish answer did not preserve the offered payload type");
+            const auto mid = std::find_if(media.headerExtensions.begin(), media.headerExtensions.end(),
+                [](const auto& item) { return item.uri == "urn:ietf:params:rtp-hdrext:sdes:mid"; });
+            Require(mid != media.headerExtensions.end() && mid->id == 7, "publish answer lost the offered MID ID");
+            const auto cc = std::find_if(media.headerExtensions.begin(), media.headerExtensions.end(),
+                [&](const auto& item) { return item.uri == uri; });
+            Require((cc != media.headerExtensions.end()) == accepted_extension, "publish answer invented or lost the TWCC extension");
+            if (accepted_extension) Require(cc->id == 5 && cc->direction == sdp::MediaDirection::RecvOnly,
+                "publish answer did not preserve the TWCC ID and reverse its direction");
+            const auto& selected = media.codecs.front().rtcpFeedback;
+            const bool has_feedback = std::any_of(selected.begin(), selected.end(),
+                [](const auto& item) { return item.type == "transport-cc"; });
+            Require(has_feedback == (accepted_extension && feedback), "publish TWCC feedback requires both negotiated capabilities");
+        }
+        Require(publisher.Request({{"type", "unpublish"}, {"session_id", reply.at("session_id")}})
+            .value("type", "") == "unpublished", "could not replace TWCC publication");
+    }
+    service->Stop();
+    WaitForEndpoints(baseline);
     loop.Stop();
 }
 
@@ -1912,6 +2057,8 @@ int main(int argc, char** argv)
     std::signal(SIGPIPE, SIG_IGN);
     try
     {
+        if (argc == 2 && std::string(argv[1]) == "--twcc")
+        { RunTransportCcNegotiation(); std::cout << "PASS upstream/downstream TWCC negotiation and RR compatibility\n"; return 0; }
         if (argc == 2 && std::string(argv[1]) == "--members")
         {
             RunMembers();

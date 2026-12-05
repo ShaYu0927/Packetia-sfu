@@ -18,6 +18,7 @@
 #include "RtpTrackBinding.h"
 #include "MediaEndpointIngress.h"
 #include "WebRtcMediaTransport.h"
+#include "QosTrace.h"
 #include "UdpServer.h"
 #include "WebRtcCodec.h"
 #include "WebRtcUdpMux.h"
@@ -57,7 +58,11 @@ std::vector<WebRtcMediaDescription> Capabilities()
     video.rtcpMux = audio.rtcpMux = true;
     sdp::Sdp::SetCodecs(video, {sdp::SdpCodec::H264(96)});
     sdp::Sdp::SetCodecs(audio, {sdp::SdpCodec::Opus(111)});
+    video.rtcpFeedback.emplace_back(RtcpFeedbackType::TRANSPORT_CC);
+    audio.rtcpFeedback = video.rtcpFeedback;
     video.headerExtensions.push_back({1, RtpHeaderExtensionUri::SDES_MID, MediaDirection::RecvOnly, {}});
+    // Capability IDs are placeholders; the answer preserves the offered IDs.
+    video.headerExtensions.push_back({2, RtpHeaderExtensionUri::TRANSPORT_CC, MediaDirection::RecvOnly, {}});
     audio.headerExtensions = video.headerExtensions;
     return {std::move(video), std::move(audio)};
 }
@@ -75,8 +80,6 @@ void CopyPrimarySources(const WebRtcMediaDescription& remote, WebRtcMediaDescrip
 }
 struct RoomSignalHandler::Membership
 {
-    // 已验签的身份和授权快照属于本次信令绑定；媒体包不携带 JWT。
-    // 后续业务动作仍分别检查该快照对应的权限。
     auth::AuthContext caller;
     std::shared_ptr<room::Room> room;
     std::shared_ptr<room::Participant> participant;
@@ -365,7 +368,12 @@ Json RoomSignalHandler::HandleSubscribe(const std::string& connection, const Sig
         subscription.media.ssrcs.clear();
         subscription.media.ssrcGroups.clear();
         subscription.media.msids = {"packetia " + trackId};
-        for (auto& extension : subscription.media.headerExtensions) extension.direction = MediaDirection::SendOnly;
+        // Downstream feedback is negotiated independently of the publisher.
+        // These IDs are capability placeholders; the answer uses the viewer's IDs.
+        subscription.media.headerExtensions = {
+            {1, RtpHeaderExtensionUri::SDES_MID, MediaDirection::SendOnly, {}},
+            {2, RtpHeaderExtensionUri::TRANSPORT_CC, MediaDirection::SendOnly, {}}};
+        subscription.media.rtcpFeedback.emplace_back(RtcpFeedbackType::TRANSPORT_CC);
         uint32_t ssrc = 0;
         do
         {
@@ -639,9 +647,18 @@ Json RoomSignalHandler::CreateSession(const std::string& connection, const std::
                 sender.local_ssrc = media->ssrcs.front().ssrc;
                 sender.payload_type = static_cast<uint8_t>(media->codecs.front().payloadType);
                 sender.sample_rate = media->codecs.front().clockRate;
+                const bool transport_cc = std::any_of(media->codecs.front().rtcpFeedback.begin(),
+                    media->codecs.front().rtcpFeedback.end(), [](const auto& feedback) {
+                        return feedback.type == RtcpFeedbackType::TRANSPORT_CC && feedback.parameter.empty();
+                    });
                 for (const auto& extension : media->headerExtensions)
+                {
                     if (extension.uri == RtpHeaderExtensionUri::SDES_MID)
                     { sender.mid_extension_id = static_cast<uint8_t>(extension.id); sender.mid = media->mid; }
+                    // Enable packet numbering only when both extension and feedback were agreed.
+                    if (transport_cc && extension.uri == RtpHeaderExtensionUri::TRANSPORT_CC)
+                        sender.transport_cc_extension_id = static_cast<uint8_t>(extension.id);
+                }
                 const auto codec = media->media == "video" ? CodecId::H264 : CodecId::OPUS;
                 session.room_subscriptions.push_back(subscription.track_id);
                 if (!session.endpoint->ConfigureSubscription(subscription.track_id, sender, session.transport, codec) ||
@@ -650,6 +667,14 @@ Json RoomSignalHandler::CreateSession(const std::string& connection, const std::
             }
         }
     }
+    if (media::QosTraceEnabled())
+    {
+        const auto owner = memberships_.find(connection);
+        media::WriteQosEvent("qos_session", {{"transport_id", session.id},
+            {"role", session.subscriber ? "subscribe" : "publish"},
+            {"room_id", owner != memberships_.end() ? owner->second->room->Id() : std::string{}},
+            {"participant_id", owner != memberships_.end() ? owner->second->participant->Id() : std::string{}}});
+    }
     return Json{{"type", "answer"}, {"session_id", session.id}, {"sdp", sdp::Sdp::Serialize(answer)}};
 }
 
@@ -657,7 +682,11 @@ Json RoomSignalHandler::CreateSession(const std::string& connection, const std::
 void RoomSignalHandler::OnSignalingClosed(const std::string& connection)
 {
     const auto found = memberships_.find(connection);
-    if (!started_ || found == memberships_.end()) { RemoveSession(connection); return; }
+    if (!started_ || found == memberships_.end())
+    {
+        RemoveSession(connection);
+        return;
+    }
     auto& member = *found->second;
     if (!member.participant->UnbindSignaling(member.binding)) return;
     member.reconnect_deadline_ms = Timestamp::NowMs() + config_.webrtc.reconnect_timeout_ms;
@@ -665,6 +694,8 @@ void RoomSignalHandler::OnSignalingClosed(const std::string& connection)
     member.room->NotifyParticipantChanged(member.participant->Id());
     const auto session = sessions_.find(connection);
     if (session != sessions_.end())
+    {
+
         for (const auto& media : {session->second.publish, session->second.subscribe})
         {
             if (!media) continue;
@@ -672,6 +703,7 @@ void RoomSignalHandler::OnSignalingClosed(const std::string& connection)
             media->pending_offer_id.clear();
             media->negotiation_deadline_ms = 0;
         }
+    }
 }
 
 Json RoomSignalHandler::ResumeRoom(const std::string& connection, const std::string& roomId,
@@ -1087,8 +1119,10 @@ void RoomSignalHandler::LeaveRoom(const std::string& connection)
 void RoomSignalHandler::RemoveSession(const std::string& connection)
 {
     const auto key = connection;
-    LeaveRoom(key);
+    // 业务身份结束前先关闭媒体入口与发送队列；仍在房间中时撤销精确的
+    // 发布/订阅绑定，最后再移除成员。临时信令断开不走这条路径。
     RemoveMediaSession(key);
+    LeaveRoom(key);
 }
 
 void RoomSignalHandler::RemoveMediaSession(const std::string& connection, std::optional<bool> subscriber)
@@ -1107,6 +1141,10 @@ void RoomSignalHandler::RemoveMediaSession(const std::string& connection, std::o
     if (found->second.Empty()) sessions_.erase(found);
     if (!session) return;
     if (session->capacity_reserved) capacity_->ReleaseMedia();
+    // 先关发送闸门和 Pacer，再关闭 ICE/DTLS/SRTP，避免拆轨道期间继续出包。
+    // Close 的异步 stop 只是兜底；此处已在 owner 上，必须同步完成协议关闭。
+    if (session->transport) session->transport->Close();
+    if (session->rtc) session->rtc->stop();
     const auto member = memberships_.find(connection);
     if (member != memberships_.end() && session->room_binding)
     {
@@ -1115,8 +1153,6 @@ void RoomSignalHandler::RemoveMediaSession(const std::string& connection, std::o
             member->second->room->UnsubscribeTrack(member->second->participant->Id(), track);
         member->second->participant->UnbindMediaSession(session->room_binding);
     }
-    if (session->rtc) session->rtc->stop();
-    if (session->transport) session->transport->Close();
     if (mux_) mux_->Unregister(session->ufrag);
     if (session->endpoint_registered) utils::EndpointManager::Instance().Remove(session->id);
     if (session->endpoint) session->endpoint->Stop();

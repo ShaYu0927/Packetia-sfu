@@ -36,6 +36,7 @@ void TransportBweController::Reset()
 
 BweResult TransportBweController::OnTransportFeedback(const media::TransportFeedback& feedback)
 {
+    /* 分组观察算法 */
     group_observation_ = group_observer_->OnFeedback(feedback,
         {feedback.feedback_time_ms, bitrate_controller_.target_bitrate_bps(), rtt_ms_});
     trend_detector_.SetNetworkEstimate(bitrate_controller_.target_bitrate_bps(), rtt_ms_);
@@ -54,6 +55,7 @@ BweResult TransportBweController::OnTransportFeedback(const media::TransportFeed
         }
     }
 
+    /* 时延排序 */
     std::sort(received_packets.begin(), received_packets.end(),
               [](const media::PacketFeedback* lhs, const media::PacketFeedback* rhs) {
                   const auto& left = lhs->sent_packet;
@@ -99,6 +101,18 @@ BweResult TransportBweController::OnTransportFeedback(const media::TransportFeed
     result.delay_trend_ms = group_observation_.delay_trend_ms && std::isfinite(*group_observation_.delay_trend_ms) ?
         *group_observation_.delay_trend_ms : trend_detector_.effective_trend_ms();
     last_delay_trend_ms_ = result.delay_trend_ms;
+    NotifyBweResult(result);
+    return result;
+}
+
+BweResult TransportBweController::ApplyProbeEstimate(BweResult result, uint32_t capacity_bps)
+{
+    if (!capacity_bps || result.usage != BandwidthUsage::kNormal ||
+        !std::isfinite(result.loss_rate) || result.loss_rate > 0.05) return result;
+    bitrate_controller_.ApplyProbeEstimate(capacity_bps);
+    result.target_bitrate_bps = bitrate_controller_.target_bitrate_bps();
+    result.estimate_valid = true;
+    result.rc_state = RateControlState::kHold;
     NotifyBweResult(result);
     return result;
 }

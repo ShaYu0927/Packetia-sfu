@@ -1,10 +1,32 @@
 #include "WebRtcMediaTransport.h"
+#include <charconv>
+#include <chrono>
+#include <cstdlib>
+#include <string_view>
 
 namespace media::transport
 {
+namespace
+{
+NetworkControllerConfig WebRtcNetworkControllerConfig()
+{
+    NetworkControllerConfig config;
+    if (const auto* value = std::getenv("PACKETIA_QOS_PROBE_MAX_TOTAL_BPS"))
+    {
+        const std::string_view text(value);
+        uint32_t cap_bps = 0;
+        const auto end = text.data() + text.size();
+        const auto parsed = std::from_chars(text.data(), end, cap_bps);
+        if (parsed.ec == std::errc{} && parsed.ptr == end && cap_bps)
+            config.probe_controller_factory = [cap_bps] { return std::make_unique<ProbeController>(cap_bps); };
+    }
+    return config;
+}
+}
+
 WebRtcMediaTransport::WebRtcMediaTransport(uint64_t id, Dispatch dispatch, PacedSendQueue::Schedule schedule)
     : id_(id), dispatch_(std::move(dispatch)), schedule_(std::move(schedule)),
-      controller_(std::make_shared<media::SendSideController>())
+      controller_(std::make_shared<media::SendSideController>(WebRtcNetworkControllerConfig()))
 {
     controller_->SetNetworkAvailable(false);
 }
@@ -32,10 +54,9 @@ bool WebRtcMediaTransport::BindSession(const std::shared_ptr<protocol::webrtc::W
             session->SendRtcp(std::move(packet.bytes));
         else session->SendRtpWithCompletion(std::move(packet.bytes), std::move(packet.valid), std::move(packet.on_sent));
     }, [controller = controller_] {
-        const auto budget = controller->GetBandwidthBudget();
-        if (!budget.network_available) return uint32_t{0};
-        const auto update = controller->GetNetworkState();
-        return update.has_pacer_config ? update.pacer_config.pacing_bitrate_bps : budget.start_bps;
+        const auto now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count();
+        return controller->GetPacingRate(static_cast<uint64_t>(now_ms));
     });
     session_ = session;
     return true;

@@ -17,12 +17,11 @@ void PacketHistory::AddPacket(const PacketSendInfo& packet)
     }
 
     const int64_t key = packet.transport_sequence;
-    if (packets_.find(key) == packets_.end())
-    {
+    const auto [it, inserted] = packets_.try_emplace(key, Entry{packet});
+    if (inserted)
         order_.push_back(key);
-    }
-
-    packets_[key] = packet;
+    else
+        it->second.packet = packet;
     latest_sequence_ = std::max(latest_sequence_, key);
 
     while (order_.size() > max_packets_)
@@ -41,7 +40,7 @@ bool PacketHistory::GetPacket(int64_t transport_sequence, PacketSendInfo& packet
         return false;
     }
 
-    packet = it->second;
+    packet = it->second.packet;
     return true;
 }
 
@@ -53,6 +52,20 @@ bool PacketHistory::GetPacketByWireSequence(uint16_t sequence, PacketSendInfo& p
     if (delta > 32767) delta -= 65536;
     if (delta < -32768) delta += 65536;
     return GetPacket(latest_sequence_ + delta, packet);
+}
+
+bool PacketHistory::MarkReportedMissing(int64_t transport_sequence)
+{
+    const auto it = packets_.find(transport_sequence);
+    if (it == packets_.end() || it->second.reported_missing) return false;
+    it->second.reported_missing = true;
+    return true;
+}
+
+bool PacketHistory::WasReportedMissing(int64_t transport_sequence) const
+{
+    const auto it = packets_.find(transport_sequence);
+    return it != packets_.end() && it->second.reported_missing;
 }
 
 void PacketHistory::RemovePacket(int64_t transport_sequence)
@@ -71,7 +84,7 @@ void PacketHistory::RemoveExpired(uint64_t now_ms, uint64_t max_age_ms)
 {
     for (auto it = packets_.begin(); it != packets_.end();)
     {
-        const auto sent_at = it->second.send_time_ms;
+        const auto sent_at = it->second.packet.send_time_ms;
         if (now_ms >= sent_at && now_ms - sent_at >= max_age_ms)
             it = packets_.erase(it);
         else

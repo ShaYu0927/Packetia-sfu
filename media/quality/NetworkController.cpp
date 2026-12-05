@@ -1,5 +1,6 @@
 #include "NetworkController.h"
 #include <algorithm>
+#include <cmath>
 #include <stdexcept>
 
 namespace media
@@ -79,6 +80,8 @@ void NetworkController::RemoveObserver(const std::shared_ptr<INetworkControlObse
 
 NetworkQualityLevel NetworkController::EstimateQuality(const WeakNetFeedback& feedback) const
 {
+    // Invalid loss must not be interpreted as an Excellent sample.
+    if (!std::isfinite(feedback.loss_rate)) return NetworkQualityLevel::Bad;
     if (feedback.loss_rate >= 0.20 || feedback.rtt_ms >= 500)
     {
         return NetworkQualityLevel::Bad;
@@ -108,6 +111,7 @@ NetworkControlUpdate NetworkController::BuildUpdate(const BweResult* bwe, const 
     }
     else
     {
+        // Basic RR fallback, independent of the TWCC delay-based estimator.
         switch (quality)
         {
         case NetworkQualityLevel::Excellent:

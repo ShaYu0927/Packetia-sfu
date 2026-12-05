@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import secrets
+import select
 import socket
 import struct
 import subprocess
@@ -37,7 +38,8 @@ def post(base, path, body, token='', expected=200):
         response = error
     with response:
         value = json.load(response)
-        check(response.status == expected, f'{path}: HTTP {response.status}, expected {expected}: {value}')
+        if expected is not None:
+            check(response.status == expected, f'{path}: HTTP {response.status}, expected {expected}: {value}')
         return value
 
 
@@ -135,12 +137,14 @@ class WebSocket:
 
 
 class Process:
-    def __init__(self, binary, name, config, directory, env):
+    def __init__(self, binary, name, config, directory, env, *, worker_address=None):
         path = directory / (name + '.json')
         path.write_text(json.dumps(config))
         self.log_path = directory / (name + '.log')
+        self.node_id = config.get('node_id', '')
+        self.service = 'agent-worker' if worker_address else ('sfu' if self.node_id else 'control')
         self.log = self.log_path.open('wb')
-        self.process = subprocess.Popen([str(Path(binary).resolve()), str(path)], env=env,
+        self.process = subprocess.Popen([str(Path(binary).resolve()), worker_address or str(path)], env=env,
             stdout=self.log, stderr=subprocess.STDOUT, cwd=directory)
         try:
             self.wait_ready()
@@ -161,6 +165,18 @@ class Process:
             check(self.process.poll() is None and time.monotonic() < deadline,
                 'process startup failed: ' + self.log_path.read_text(errors='replace')[-5000:])
             time.sleep(.05)
+        records = []
+        for line in self.log_path.read_text(errors='replace').splitlines():
+            try:
+                record = json.loads(line)
+            except ValueError:
+                continue  # Third-party libraries may write their own stderr diagnostics.
+            if isinstance(record, dict) and record.get('event') == 'process_ready':
+                records.append(record)
+        check(len(records) == 1, 'missing structured readiness event')
+        ready = records[0]
+        check(ready['service'] == self.service and ready['node_id'] == self.node_id,
+            'incorrect process log identity')
 
     def stop(self):
         if self.process.poll() is None:
@@ -175,21 +191,77 @@ class Process:
         check(self.process.returncode == 0, f'process exited with {self.process.returncode}')
 
 
-def run(control, sfu):
+class BrowserMedia:
+    """Drive real browser media while this process controls the cluster outage."""
+    def __init__(self, node, directory, env):
+        root = Path(__file__).resolve().parents[1]
+        self.log = (directory / 'browser.log').open('wb')
+        try:
+            browser_env = {key: value for key, value in env.items()
+                if key not in ('PACKETIA_JWT_SECRET', 'PACKETIA_NODE_SECRETS', 'PACKETIA_NODE_SECRET',
+                    'PACKETIA_AGENT_RPC_TOKEN')}
+            self.process = subprocess.Popen([node, str(root / 'examples/webrtc-room/check-cluster-outage.mjs')],
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=self.log, env=browser_env)
+        except BaseException:
+            self.log.close()
+            raise
+
+    def request(self, kind, **body):
+        self.process.stdin.write((json.dumps(dict(body, type=kind)) + '\n').encode())
+        self.process.stdin.flush()
+        readable, _, _ = select.select([self.process.stdout], [], [], 60)
+        check(readable, 'browser command timed out')
+        line = self.process.stdout.readline()
+        check(line, 'browser worker exited unexpectedly')
+        reply = json.loads(line)
+        check('error' not in reply, 'browser: ' + reply.get('error', ''))
+        return reply['result']
+
+    def stop(self):
+        try:
+            if self.process.poll() is None:
+                try:
+                    self.process.stdin.write(b'{"type":"stop"}\n')
+                    self.process.stdin.flush()
+                except BrokenPipeError:
+                    pass
+                try:
+                    self.process.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    self.process.kill()
+                    self.process.wait()
+                    raise AssertionError('browser shutdown timed out')
+            check(self.process.returncode == 0, 'browser worker failed')
+        finally:
+            self.process.stdin.close()
+            self.process.stdout.close()
+            self.log.close()
+
+
+def run(control, sfu, media_node=None, media_report=None, agent_worker=None):
     processes, clients = [], []
+    browser = None
+    report = {'passed': False, 'source': 'browser-getStats', 'phases': []}
     with tempfile.TemporaryDirectory(prefix='packetia-meeting-') as temporary:
         directory = Path(temporary)
         secret = secrets.token_hex(32)
         credentials = {name: secrets.token_hex(32) for name in ('sfu-a', 'sfu-b')}
         env = dict(os.environ, PACKETIA_JWT_ISSUER='test', PACKETIA_JWT_SECRET=secret,
-            PACKETIA_NODE_SECRETS=json.dumps(credentials))
+            PACKETIA_NODE_SECRETS=json.dumps(credentials), PACKETIA_LOG_MODE='console',
+            PACKETIA_LOG_FORMAT='json', PACKETIA_LOG_LEVEL='info')
         public, internal = f'http://127.0.0.1:{port()}', f'http://127.0.0.1:{port()}'
         config = {'listen_ip': '127.0.0.1', 'http_port': urlsplit(public).port,
             'internal_listen_ip': '127.0.0.1', 'internal_http_port': urlsplit(internal).port,
             'account_database': str(directory / 'accounts.db'), 'cluster_database': str(directory / 'rooms.db'),
             'registration_enabled': True}
         try:
-            processes.append(Process(control, 'control', config, directory, env))
+            if agent_worker:
+                worker_address = f'127.0.0.1:{port()}'
+                config['voice_agent_worker_address'] = worker_address
+                env['PACKETIA_AGENT_RPC_TOKEN'] = secrets.token_hex(32)
+                worker = Process(agent_worker, 'agent-worker', {}, directory, env, worker_address=worker_address)
+                processes.append(worker)
+            processes.insert(0, Process(control, 'control', config, directory, env))
             check(get(public, '/readyz')['status'] == 'ok', 'control readyz failed')
             with urllib.request.urlopen(public + '/healthz', timeout=2) as response:
                 health = json.load(response)
@@ -232,10 +304,41 @@ def run(control, sfu):
             a, b = admit(rooms[0]), admit(rooms[1])
             check(a['node_id'] != b['node_id'], 'rooms did not spread across nodes')
             post(public, '/api/v1/room-admissions', {'room_id': rooms[2]}, owner_token, 503)
+            agent_path = '/api/v1/agent-sessions'
+            post(public, agent_path, {'room_id': rooms[2]}, owner_token, 503)
             post(public, '/api/v1/room-members', {'room_id': rooms[0], 'user_id': bob['identity']['user_id'], 'role': 'speaker'}, owner_token)
             bob_admission = admit(rooms[0], bob_token)
             member, joined = connect(bob_admission)
             check(joined['type'] == 'joined', 'member join failed')
+            post(public, agent_path, {'room_id': rooms[0]}, bob_token, 403)
+
+            def start_agent(room):
+                created = post(public, agent_path, {'room_id': room}, owner_token, 201)
+                check(created['state'] == 'starting', 'agent creation did not dispatch the join')
+                session = {'session_id': created['session_id']}
+
+                def running_agent():
+                    current = post(public, agent_path + '/get', session, owner_token)
+                    check(current['state'] != 'failed', f'agent join failed: {current}')
+                    return current if current['state'] == 'running' else None
+
+                return eventually(running_agent)
+
+            def wait_for_agent_removal(agent_session):
+                eventually(lambda: post(public, agent_path + '/get', agent_session, owner_token, expected=None)
+                    .get('error', {}).get('code') == 'agent_not_found')
+
+            agent = start_agent(rooms[0])
+            agent_session = {'session_id': agent['session_id']}
+            agent_member = manage(rooms[0], 'participant', {'participant_id': agent['participant_id']})['participant']
+            check(agent_member['subject_id'] == agent['agent_id'] and
+                not agent_member['permissions']['can_publish'] and not agent_member['permissions']['can_subscribe'],
+                'SFU participant did not have the agent identity and signaling-only grant')
+            check(post(public, agent_path + '/stop', agent_session, owner_token)['state'] == 'stopping',
+                'agent stop did not send leave')
+            eventually(lambda: manage(rooms[0], 'participants')['total'] == 1)
+            wait_for_agent_removal(agent_session)
+            closing_agent = start_agent(rooms[1])
             other, other_joined = connect(b)
             check(other_joined['type'] == 'joined', 'second node join failed')
             roster = manage(rooms[0], 'participants')
@@ -280,29 +383,112 @@ def run(control, sfu):
 
             manage(rooms[1], 'end')
             check(other.reply()['type'] == 'removed', 'end did not notify second node')
+            wait_for_agent_removal({'session_id': closing_agent['session_id']})
             manage(rooms[1], 'end')
             post(public, '/api/v1/room-admissions', {'room_id': rooms[1]}, owner_token, 410)
             c = admit(rooms[2])
             check(c['node_id'] == b['node_id'], 'end did not free node capacity')
+            # Keep a real participant alive throughout the control-plane outage.
+            observer, observer_joined = connect(c)
+            check(observer_joined['type'] == 'joined', 'outage observer join failed')
+            if agent_worker:
+                interrupted_agent = start_agent(rooms[2])
+                interrupted_session = {'session_id': interrupted_agent['session_id']}
+                worker.stop()
+
+                def worker_failure():
+                    current = post(public, agent_path + '/get', interrupted_session, owner_token)
+                    return current.get('error') if current['state'] == 'failed' else None
+
+                check(eventually(worker_failure) == 'agent_worker_unavailable', 'worker exit did not fail the session')
+                post(public, agent_path + '/stop', interrupted_session, owner_token)
+                wait_for_agent_removal(interrupted_session)
+                eventually(lambda: all(member['participant_id'] != interrupted_agent['participant_id']
+                    for member in manage(rooms[2], 'participants')['participants']))
+                print('PASS gRPC worker join, leave, SFU removal and worker shutdown')
+            post(public, '/api/v1/room-members', {'room_id': rooms[2],
+                'user_id': bob['identity']['user_id'], 'role': 'listener'}, owner_token)
+            if media_node:
+                media_owner, media_viewer = account('media-owner'), account('media-viewer')
+                post(public, '/api/v1/room-members', {'room_id': rooms[2],
+                    'user_id': media_owner['identity']['user_id'], 'role': 'speaker'}, owner_token)
+                post(public, '/api/v1/room-members', {'room_id': rooms[2],
+                    'user_id': media_viewer['identity']['user_id'], 'role': 'listener'}, owner_token)
+                browser = BrowserMedia(media_node, directory, env)
+                baseline = browser.request('start', publisher=admit(rooms[2], media_owner['session_token']),
+                    viewer=admit(rooms[2], media_viewer['session_token']))
+                report['phases'].append({'name': 'before-outage', 'states': baseline})
+            # Refresh test credentials after browser startup so lease denial cannot
+            # be confused with JWT expiry on a slow machine.
+            c = admit(rooms[2])
+            waiting_admission = admit(rooms[2], bob_token)
             # 控制面重启保留会议、用户会话与代次；SFU 不需要重建参与者。
             processes[0].stop()
             for node, _ in nodes.values():
                 eventually(lambda node=node: get(node['management_url'], '/readyz', expected=None)['status'] == 'lease_expired', timeout=15)
+                get(node['management_url'], '/readyz', expected=503)
                 check(get(node['management_url'], '/healthz')['status'] == 'ok', 'lease expiry killed SFU liveness')
+            # A valid pre-issued token must not bypass an expired node lease.
+            _, unavailable_join = connect(waiting_admission)
+            check(unavailable_join.get('code') == 'forbidden', 'expired lease admitted a new participant')
+            _, unavailable_resume = connect(c, 'resume', participant_id=observer_joined['participant_id'],
+                resume_token=observer_joined['resume_token'])
+            check(unavailable_resume.get('code') == 'forbidden', 'expired lease admitted a resume')
+            outage_node = nodes[c['node_id']][0]
+            outage_command = dict(node_id=c['node_id'], instance_id=c['instance_id'], room_id=rooms[2],
+                assignment_id=c['assignment_id'], command={'type': 'participants'})
+            post(outage_node['management_url'], '/internal/v1/rooms/command', outage_command,
+                credentials[c['node_id']], 503)
+            roster = observer.request({'type': 'participants'})
+            check(any(item['participant_id'] == observer_joined['participant_id'] for item in roster['participants']),
+                'lease expiry destroyed the existing participant')
+            if browser:
+                progress = browser.request('progress')
+                check([state['participant'] for state in progress['after']] ==
+                    [state['participant'] for state in baseline], 'outage replaced browser participants')
+                report['phases'].append({'name': 'control-stopped-lease-expired', **progress})
             processes[0] = Process(control, 'control-restarted', config, directory, env)
             for node, _ in nodes.values():
                 eventually(lambda node=node: get(node['management_url'], '/readyz', expected=None)['status'] == 'ok')
             check(admit(rooms[2])['assignment_id'] == c['assignment_id'], 'control restart lost assignment')
+            newcomer, newcomer_joined = connect(waiting_admission)
+            check(newcomer_joined['type'] == 'joined', 'lease recovery did not reopen admission')
+            # A fresh socket resumes an existing participant only after renewal.
+            observer.close()
+            def resume_observer():
+                _, reply = connect(c, 'resume', participant_id=observer_joined['participant_id'],
+                    resume_token=observer_joined['resume_token'])
+                return reply if reply['type'] == 'resumed' else None
+            check(eventually(resume_observer)['participant_id'] == observer_joined['participant_id'],
+                'control recovery replaced the existing participant')
+            if browser:
+                progress = browser.request('progress')
+                check([state['participant'] for state in progress['after']] ==
+                    [state['participant'] for state in baseline], 'control restart replaced browser participants')
+                report['phases'].append({'name': 'control-restarted-lease-renewed', **progress})
+                browser.stop()
+                browser = None
             nodes[c['node_id']][1].stop()
             manage(rooms[2], 'participants', expected=503)
             print('PASS two-node meeting management, readiness, lease expiry/recovery, epochs and control restart')
-        except Exception:
+            if media_node:
+                report['passed'] = True
+                print('PASS real browser audio/video continues across control outage and lease expiry')
+        except Exception as error:
+            report['error'] = str(error)
             for process in processes:
                 print(process.log_path.name + ':\n' + process.log_path.read_text(errors='replace')[-2500:])
+            if (directory / 'browser.log').exists():
+                print('browser.log:\n' + (directory / 'browser.log').read_text(errors='replace')[-2500:])
             raise
         finally:
             failed = sys.exc_info()[0] is not None
             cleanup_errors = []
+            if browser:
+                try:
+                    browser.stop()
+                except Exception as error:
+                    cleanup_errors.append(error)
             for client in clients:
                 client.close()
             for process in reversed(processes):
@@ -310,6 +496,13 @@ def run(control, sfu):
                     process.stop()
                 except Exception as error:
                     cleanup_errors.append(error)
+            if media_report:
+                destination = Path(media_report)
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                if cleanup_errors:
+                    report['passed'] = False
+                    report['cleanup_errors'] = [str(error) for error in cleanup_errors]
+                destination.write_text(json.dumps(report, indent=2) + '\n')
             if cleanup_errors and not failed:
                 raise cleanup_errors[0]
 
@@ -318,5 +511,10 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--control', required=True)
     parser.add_argument('--sfu', required=True)
+    parser.add_argument('--agent-worker', help='Use a separate gRPC Agent Worker process')
+    parser.add_argument('--media-node', help='Node.js executable; enable the optional Playwright audio/video check')
+    parser.add_argument('--media-report', help='Write browser counters without credentials or SDP (requires --media-node)')
     args = parser.parse_args()
-    run(args.control, args.sfu)
+    if args.media_report and not args.media_node:
+        parser.error('--media-report requires --media-node')
+    run(args.control, args.sfu, args.media_node, args.media_report, args.agent_worker)

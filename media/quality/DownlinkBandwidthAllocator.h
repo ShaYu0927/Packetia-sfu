@@ -3,6 +3,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -43,6 +44,9 @@ struct DownlinkAllocation
 {
     std::string id;
     bool allowed = true;
+    // Committed demand, excluding the extra headroom required to resume.
+    uint32_t bandwidth_requested_bps = 0;
+    int64_t bandwidth_delta_bps = 0; // Change from this track's previous committed demand.
 };
 
 
@@ -60,6 +64,10 @@ public:
     DownlinkBandwidthAllocator() = default;
     explicit DownlinkBandwidthAllocator(Config config);
     std::vector<DownlinkAllocation> Allocate(const DownlinkBandwidthBudget& budget, const std::vector<DownlinkDemand>& demands, uint64_t now_ms);
+    // Preserve active demand and add one paused video, including allocation headroom.
+    // This query does not change forwarding permissions or hysteresis timers.
+    // Unknown candidate rates and arithmetic overflow return no threshold.
+    std::optional<uint64_t> RequiredBudgetToResume(uint64_t active_bps, uint32_t candidate_bps) const;
     void Remove(const std::string& id) { slots_.erase(id); }
     void Clear() { slots_.clear(); epoch_ = 0; }
 
@@ -69,7 +77,27 @@ private:
         bool allowed = true;
         bool pending = false;
         uint64_t since_ms = 0;
+        uint32_t bandwidth_requested_bps = 0;
     };
+
+    // Single-layer counterpart of LiveKit's provisional allocation state.
+    // Planning does not change Slot::allowed; only Commit changes forwarding permission.
+    struct AllocationPlan
+    {
+        const DownlinkDemand* demand;
+        Slot* slot;
+        bool wanted;
+        uint64_t reserved_bps = 0;
+        bool resume_ready = false;
+    };
+
+    bool IsBudgetValid(const DownlinkBandwidthBudget& budget, uint64_t now_ms) const;
+    uint64_t ResumeCostBps(uint32_t required_bps) const;
+    std::vector<AllocationPlan> Prepare(const std::vector<DownlinkDemand>& demands, bool reset_pending);
+    std::vector<AllocationPlan*> ProvisionalAllocate(std::vector<AllocationPlan>& plans, uint64_t usable_bps) const;
+    std::vector<DownlinkAllocation> Commit(std::vector<AllocationPlan>& plans,
+        const std::vector<AllocationPlan*>& videos, uint64_t usable_bps, bool valid, uint64_t now_ms);
+
     Config config_;
     uint64_t epoch_ = 0;
     std::unordered_map<std::string, Slot> slots_;

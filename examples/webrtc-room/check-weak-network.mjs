@@ -1,0 +1,293 @@
+import assert from 'node:assert/strict';
+import {mkdir, writeFile} from 'node:fs/promises';
+import {resolve} from 'node:path';
+import {setTimeout as delay} from 'node:timers/promises';
+import {fileURLToPath} from 'node:url';
+import {chromium} from 'playwright';
+import {readDemoSettings} from './demo-config.mjs';
+import {readQosLog, selectRoom, summarizeQos} from './qos-log.mjs';
+import {openDownlinkProxy} from './weak-network-udp.mjs';
+
+const {httpPort, mediaPort, publicIp} = readDemoSettings();
+assert.equal(publicIp, '127.0.0.1', 'Start a local demo with a loopback media candidate');
+const directory = fileURLToPath(new URL('.', import.meta.url));
+const now = new Date();
+const artifactDir = resolve(directory, 'artifacts', `weak-network-${now.toISOString().replaceAll(':', '-')}-${process.pid}`);
+const room = `weak-network-${now.getTime()}-${process.pid}`;
+const maxQueueMs = 150;
+const profile = process.env.PACKETIA_WEAK_NETWORK_PROFILE ?? 'video';
+assert.ok(['video', 'audio'].includes(profile), 'PACKETIA_WEAK_NETWORK_PROFILE must be video or audio');
+const targetText = process.env.PACKETIA_AUDIO_JITTER_BUFFER_TARGET_MS;
+const audioTargetMs = targetText === undefined ? null : Number(targetText);
+assert.ok(audioTargetMs === null || (targetText.trim() && Number.isFinite(audioTargetMs) &&
+  audioTargetMs >= 0 && audioTargetMs <= 4000), 'Audio buffer target must be 0–4000 ms');
+const stages = profile === 'audio' ? [
+  {name: 'audio-baseline', deliveryMs: 0, seconds: 16},
+  {name: 'audio-batch-20ms', deliveryMs: 20, seconds: 16},
+  {name: 'audio-batch-40ms', deliveryMs: 40, seconds: 16},
+  {name: 'audio-recovery', deliveryMs: 0, seconds: 16},
+] : [
+  {name: 'baseline', bps: 0, seconds: 8},
+  {name: 'bottleneck', bps: 120_000, seconds: 12},
+  {name: 'partial-recovery', bps: 700_000, seconds: 18},
+  {name: 'unlimited-recovery', bps: 0, seconds: 12},
+];
+const result = {room, profile, audio_jitter_buffer_target_ms: audioTargetMs,
+  generated_at: now.toISOString(), max_queue_ms: maxQueueMs, phases: []};
+const browserServers = [];
+const pageErrors = [];
+const executablePath = process.env.PACKETIA_CHROME_EXECUTABLE;
+const chromeOptions = {
+  ...(executablePath ? {executablePath} : {channel: 'chrome'}),
+  args: ['--use-fake-device-for-media-stream=fps=60', '--use-fake-ui-for-media-stream',
+    '--autoplay-policy=no-user-gesture-required'],
+};
+
+// This init script runs only in the viewer. Replace the SFU's host candidate in
+// the local copy of the answer, preserving DTLS/SRTP and all signaling upstream.
+function routeViewerThroughProxy({mediaPort, proxyPort}) {
+  window.RTCPeerConnection = class extends RTCPeerConnection {
+    constructor(options) {
+      super({...options, iceServers: []});
+      window.weakNetworkReceiver = this;
+    }
+
+    setRemoteDescription(description) {
+      const lines = description.sdp.split('\r\n');
+      let matched = false;
+      const rewritten = lines.map(line => {
+        if (!line.startsWith('a=candidate:')) return line;
+        const fields = line.split(' ');
+        if (fields[2]?.toLowerCase() !== 'udp' || fields[4] !== '127.0.0.1' ||
+            Number(fields[5]) !== mediaPort || fields[7] !== 'host')
+          throw new Error('Unexpected SFU candidate in the local demo');
+        matched = true;
+        fields[5] = String(proxyPort);
+        return fields.join(' ');
+      });
+      if (!matched) throw new Error('SFU answer has no loopback UDP candidate');
+      return super.setRemoteDescription({type: description.type, sdp: rewritten.join('\r\n')});
+    }
+  };
+}
+
+// Chrome's fake camera has long low-motion sections. Keep the offered load
+// above the bottleneck with a repeatable motion source and retain fake audio.
+function useMotionSource() {
+  window.RTCPeerConnection = class extends RTCPeerConnection {
+    setRemoteDescription(description) {
+      let video = false;
+      const sdp = description.sdp.split('\r\n').map(line => {
+        if (line.startsWith('m=')) video = line.startsWith('m=video ');
+        return video && line.startsWith('a=fmtp:')
+          ? `${line};x-google-min-bitrate=380;x-google-start-bitrate=450`
+          : line;
+      }).join('\r\n');
+      return super.setRemoteDescription({type: description.type, sdp});
+    }
+  };
+  const devices = navigator.mediaDevices;
+  const getUserMedia = devices.getUserMedia.bind(devices);
+  devices.getUserMedia = async constraints => {
+    if (!constraints.video) return getUserMedia(constraints);
+    const stream = await getUserMedia({audio: constraints.audio});
+    const canvas = document.createElement('canvas');
+    canvas.width = 640;
+    canvas.height = 360;
+    const context = canvas.getContext('2d');
+    let seed = 1;
+    const draw = () => {
+      for (let y = 0; y < canvas.height; y += 16) {
+        for (let x = 0; x < canvas.width; x += 16) {
+          seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+          const shade = seed >>> 24;
+          context.fillStyle = `rgb(${shade}, ${shade}, ${shade})`;
+          context.fillRect(x, y, 16, 16);
+        }
+      }
+    };
+    draw();
+    const track = canvas.captureStream(30).getVideoTracks()[0];
+    const timer = setInterval(() => {
+      if (track.readyState === 'ended') clearInterval(timer);
+      else draw();
+    }, 1000 / 30);
+    stream.addTrack(track);
+    return stream;
+  };
+}
+
+async function openPage(role, proxyPort) {
+  const server = await chromium.launchServer(chromeOptions);
+  browserServers.push(server);
+  const browser = await chromium.connect(server.wsEndpoint());
+  const context = await browser.newContext({permissions: ['camera', 'microphone']});
+  if (proxyPort) await context.addInitScript(routeViewerThroughProxy, {mediaPort, proxyPort});
+  else await context.addInitScript(useMotionSource);
+  const page = await context.newPage();
+  page.on('pageerror', error => pageErrors.push(error.message));
+  await page.goto(`http://127.0.0.1:${httpPort}`);
+  await page.locator('#room').fill(room);
+  await page.locator('#role').selectOption(role);
+  await page.locator('#join').click();
+  await page.waitForFunction(() => document.getElementById('connection').textContent === 'Joined');
+  return page;
+}
+
+async function sample(publisher, viewer, proxy) {
+  const [send, receive] = await Promise.all([
+    publisher.evaluate(async () => (await window.demo.stats()).publish),
+    viewer.evaluate(async () => {
+      const state = (await window.demo.stats()).subscribe;
+      const report = await window.weakNetworkReceiver.getStats();
+      const transport = [...report.values()].find(stat => stat.type === 'transport' && stat.selectedCandidatePairId);
+      const pair = report.get(transport?.selectedCandidatePairId);
+      const remote = report.get(pair?.remoteCandidateId);
+      const video = [...report.values()].find(stat => stat.type === 'inbound-rtp' && stat.kind === 'video');
+      const audio = [...report.values()].find(stat => stat.type === 'inbound-rtp' && stat.kind === 'audio');
+      return {state, remote_port: remote?.port, remote_protocol: remote?.protocol,
+        freeze_count: video?.freezeCount ?? null, freeze_seconds: video?.totalFreezesDuration ?? null,
+        audio: audio ? {id: audio.id, ssrc: audio.ssrc, jitter_seconds: audio.jitter ?? null,
+          delay_seconds: audio.jitterBufferDelay ?? null, target_seconds: audio.jitterBufferTargetDelay ?? null,
+          minimum_seconds: audio.jitterBufferMinimumDelay ?? null, emitted: audio.jitterBufferEmittedCount ?? null,
+          concealed: audio.concealedSamples ?? null, received: audio.totalSamplesReceived ?? null,
+          inserted: audio.insertedSamplesForDeceleration ?? null, removed: audio.removedSamplesForAcceleration ?? null} : null};
+    }),
+  ]);
+  assert.equal(receive.remote_protocol, 'udp');
+  assert.equal(receive.remote_port, proxy.port, 'Subscriber is bypassing the UDP bottleneck');
+  return {at_ms: Date.now(), send, receive, proxy: proxy.snapshot()};
+}
+
+function summarizeAudio(samples) {
+  const first = samples[0].receive.audio;
+  const last = samples.at(-1).receive.audio;
+  const delta = key => first && last && first.id === last.id && first.ssrc === last.ssrc &&
+    Number.isFinite(first[key]) && Number.isFinite(last[key]) && last[key] >= first[key] ? last[key] - first[key] : null;
+  const emitted = delta('emitted');
+  const delayMs = key => emitted > 0 && delta(key) !== null ? delta(key) * 1000 / emitted : null;
+  const jitter = samples.map(sample => sample.receive.audio?.jitter_seconds).filter(Number.isFinite);
+  return {jitter_buffer_ms: delayMs('delay_seconds'), jitter_buffer_target_ms: delayMs('target_seconds'),
+    jitter_buffer_minimum_ms: delayMs('minimum_seconds'), max_reported_jitter_ms: jitter.length ? 1000 * Math.max(...jitter) : null,
+    received_samples: delta('received'), concealed_samples: delta('concealed'),
+    inserted_samples: delta('inserted'), removed_samples: delta('removed')};
+}
+
+function summarizePhase({samples, started_at_ms, ended_at_ms}, records) {
+  const first = samples[0];
+  const last = samples.at(-1);
+  const seconds = (last.at_ms - first.at_ms) / 1000;
+  const inPhase = records.filter(record => {
+    const timestamp = Date.parse(record.timestamp);
+    return timestamp >= started_at_ms && timestamp < ended_at_ms;
+  });
+  const targets = inPhase.filter(record => record.event === 'qos_sample' && record.data.bwe_estimate_valid)
+    .map(record => record.data.target_bitrate_bps).filter(Number.isFinite);
+  const states = inPhase.filter(record => record.event === 'qos_track_state');
+  const resumed = states.find(record => record.data.to === 'forwarding');
+  const resumedDecode = samples.find((entry, index) => index > 0 &&
+    entry.receive.state.frames > samples[index - 1].receive.state.frames);
+  return {
+    video_fps: (last.receive.state.frames - first.receive.state.frames) / seconds,
+    audio_bytes: last.receive.state.audioBytes - first.receive.state.audioBytes,
+    audio_windows_with_packets: samples.slice(1).filter((entry, index) =>
+      entry.receive.state.audioBytes > samples[index].receive.state.audioBytes).length,
+    audio_playout: summarizeAudio(samples),
+    publisher_rtp_payload_bps: (last.send.sentBytes - first.send.sentBytes) * 8 / seconds,
+    downlink_ip_bps: (last.proxy.sent_bytes - first.proxy.sent_bytes) * 8 / seconds,
+    downlink_dropped_packets: last.proxy.dropped_packets - first.proxy.dropped_packets,
+    max_queue_wait_ms: last.proxy.max_queue_ms,
+    video_freezes: first.receive.freeze_count === null || last.receive.freeze_count === null ? null :
+      last.receive.freeze_count - first.receive.freeze_count,
+    final_bwe_target_bps: targets.at(-1) ?? null,
+    track_transitions: states.map(record => ({to: record.data.to, reason: record.data.reason,
+      elapsed_ms: Date.parse(record.timestamp) - started_at_ms})),
+    first_forwarding_ms: resumed ? Date.parse(resumed.timestamp) - started_at_ms : null,
+    first_decoded_frames_ms: resumedDecode ? resumedDecode.at_ms - started_at_ms : null,
+    probe_targets_bps: inPhase.filter(record => record.event === 'qos_probe_started').map(record => record.data.total_pacing_bps),
+    probe_outcomes: inPhase.filter(record => record.event === 'qos_probe_result').map(record => record.data.outcome),
+    probe_results: inPhase.filter(record => record.event === 'qos_probe_result').map(record => record.data),
+  };
+}
+
+await mkdir(artifactDir, {recursive: true});
+let proxy;
+try {
+  proxy = await openDownlinkProxy(mediaPort, maxQueueMs);
+  const publisher = await openPage('publisher');
+  const viewer = await openPage('viewer', proxy.port);
+  await publisher.locator('#framerate').selectOption('30');
+  await publisher.locator('#max-bitrate').fill('500');
+  await publisher.evaluate(() => window.demo.publish());
+  await viewer.waitForFunction(() => !document.getElementById('watch').disabled);
+  await viewer.evaluate(() => window.demo.watch());
+  await viewer.waitForFunction(() => Number(document.getElementById('frames').textContent) >= 30);
+  if (audioTargetMs !== null) await viewer.evaluate(targetMs => {
+    const receiver = window.weakNetworkReceiver.getReceivers().find(item => item.track.kind === 'audio');
+    if (!receiver || !('jitterBufferTarget' in receiver)) throw new Error('Audio jitterBufferTarget is unavailable');
+    receiver.jitterBufferTarget = targetMs;
+    if (receiver.jitterBufferTarget !== targetMs) throw new Error('Audio buffer target was not accepted');
+  }, audioTargetMs);
+  for (const {name, bps = 0, deliveryMs = 0, seconds} of stages) {
+    proxy.setProfile(bps, deliveryMs);
+    const phase = {name, capacity_bps: bps || null, delivery_interval_ms: deliveryMs,
+      started_at_ms: Date.now(), samples: []};
+    result.phases.push(phase);
+    console.log(`Measuring ${name} (${bps ? `${bps / 1000} kbps` : 'unlimited'}, ${seconds}s)`);
+    phase.samples.push(await sample(publisher, viewer, proxy));
+    for (let second = 1; second <= seconds; ++second) {
+      await delay(Math.max(0, phase.started_at_ms + second * 1000 - Date.now()));
+      phase.samples.push(await sample(publisher, viewer, proxy));
+    }
+    phase.ended_at_ms = Date.now();
+  }
+
+  const trace = process.env.PACKETIA_QOS_TRACE_FILE || resolve(directory, 'artifacts/server-qos.jsonl');
+  const records = selectRoom(await readQosLog(trace), room);
+  const receiverId = result.phases[0].samples[0].receive.state.sessionId;
+  const subscription = records.find(record => record.event === 'qos_session' &&
+    record.data.role === 'subscribe' && record.data.transport_id === receiverId);
+  assert.ok(subscription, 'No SFU diagnostics for the subscriber');
+  const downlink = records.filter(record => record.pid === subscription.pid && record.node_id === subscription.node_id &&
+    record.data.transport_id === receiverId);
+  await writeFile(resolve(artifactDir, 'server-qos.jsonl'), records.map(record => JSON.stringify(record)).join('\n') + '\n');
+  await writeFile(resolve(artifactDir, 'server-summary.json'), JSON.stringify(summarizeQos(records), null, 2));
+  for (const phase of result.phases) phase.summary = summarizePhase(phase, downlink);
+  assert.deepEqual(pageErrors, []);
+  assert.ok(downlink.some(record => record.event === 'qos_sample' && record.data.feedback_source === 'twcc' &&
+    record.data.matched_feedback_packets_total > 0 && record.data.bwe_estimate_valid), 'No valid downlink TWCC estimate');
+  const [baseline, bottleneck] = result.phases.map(phase => phase.summary);
+  assert.ok(baseline.video_fps > 0 && baseline.audio_bytes > 0, 'No baseline audio/video forwarding');
+  if (profile === 'video') {
+    assert.ok(bottleneck.downlink_dropped_packets > 0 && bottleneck.max_queue_wait_ms > 0, 'Bottleneck was not exercised');
+    assert.ok(bottleneck.downlink_ip_bps <= stages[1].bps * 1.05, 'Measured traffic exceeded the bottleneck');
+  } else {
+    assert.ok(result.phases.every(phase => phase.summary.audio_playout.jitter_buffer_ms !== null &&
+      phase.summary.audio_playout.received_samples > 0), 'Audio playout statistics did not progress');
+  }
+  assert.ok(result.phases.every(phase => phase.summary.publisher_rtp_payload_bps > 0), 'Publisher stopped sending');
+  assert.ok(result.phases.every(phase => phase.samples.every(entry => entry.receive.state.sessionId === receiverId &&
+    entry.receive.state.restarts === 0)), 'Subscriber changed sessions or restarted ICE during measurement');
+  console.table(result.phases.map(({name, summary}) => ({phase: name, ...summary})));
+  result.passed = true;
+} catch (error) {
+  result.passed = false;
+  result.error = error.stack;
+  result.browser_errors = pageErrors;
+  process.exitCode = 1;
+  console.error(error.stack);
+} finally {
+  proxy?.close();
+  try {
+    await writeFile(resolve(artifactDir, 'result.json'), JSON.stringify(result, null, 2));
+    console.log(`Results: ${artifactDir}`);
+  } finally {
+    await Promise.race([Promise.allSettled(browserServers.map(server => server.close())), delay(5000)]);
+    for (const server of browserServers) {
+      const child = server.process();
+      if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
+    }
+  }
+}
+// Playwright can retain open driver handles after its browser processes exit.
+process.exit(process.exitCode ?? 0);
