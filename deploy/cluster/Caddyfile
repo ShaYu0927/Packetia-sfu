@@ -7,6 +7,15 @@
 	auto_https disable_redirects
 }
 
+(packetia_public_ip_tls) {
+	tls {
+		issuer acme https://acme-v02.api.letsencrypt.org/directory {
+			profile shortlived
+			disable_tlsalpn_challenge
+		}
+	}
+}
+
 http://{$PACKETIA_PUBLIC_HOST} {
 	redir https://{$PACKETIA_PUBLIC_HOST}:{$PACKETIA_HTTPS_PORT:443}{uri} 308
 }

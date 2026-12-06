@@ -10,17 +10,28 @@
 <body>
   <header><strong>Packetia <small>传输实验室</small></strong><span id="connection" role="status">Disconnected</span></header>
   <main>
-    <div class="intro"><div><p class="eyebrow">WEBRTC / SINGLE-LAYER FORWARDING</p>
-      <h1>让每一次传输变化，都看得见。</h1>
-      <p>一个窗口推流，另一个窗口订阅。在相同房间观察发送、接收和网络反馈。</p></div>
-      <a class="button" href="/" target="_blank" rel="noopener">打开接收窗口 ↗</a></div>
+    <div class="intro"><div>
+      <h1>WebRTC 房间演示</h1>
+      <p>在一个窗口发布摄像头和麦克风，再打开接收窗口观看同一房间的画面。</p></div>
+      <a id="open-receiver" class="button" target="_blank" rel="noopener" hidden>打开接收窗口 ↗</a></div>
     <form id="join-form" class="toolbar">
-      <label>Room<input id="room" value="demo" maxlength="64" required pattern="[A-Za-z0-9_.-]+"></label>
-      <label>Role<select id="role"><option value="participant">Participant</option><option value="publisher">Publisher</option><option value="viewer">Viewer</option></select></label>
+      <fieldset id="public-connection" class="settings" hidden disabled>
+        <legend>公网服务</legend>
+        <label>Control HTTPS 地址<input id="control-url" type="url" maxlength="256" required placeholder="https://sfu.example.com:8443"></label>
+        <label>账号<input id="account-login" autocomplete="username" maxlength="128" required></label>
+        <label>密码<input id="account-password" type="password" autocomplete="current-password" maxlength="256"></label>
+        <p class="hint">请使用已有房间和有权加入的账号。接收窗口请使用另一个账号。</p>
+      </fieldset>
+      <label>Room<input id="room" value="demo" maxlength="64" required pattern="[A-Za-z0-9_.\-]+"></label>
+      <label id="demo-role">Role<select id="role"><option value="participant">Participant</option><option value="publisher">Publisher</option><option value="viewer">Viewer</option></select></label>
       <label class="toggle"><input id="relay" type="checkbox">Force TURN</label>
-      <button id="join" type="submit">Join</button>
+      <button id="join" type="submit" disabled>Join</button>
+      <button id="create-room" type="button" disabled>创建会议并加入</button>
+      <button id="auto-create-room" type="button" hidden disabled>自动注册并创建会议</button>
       <button id="leave" type="button" disabled>Leave</button>
     </form>
+    <p id="room-guide" class="hint" role="status">正在加载房间配置…</p>
+    <p id="error" role="alert"></p>
     <p id="identity">No room selected</p>
     <fieldset id="capture-settings" class="settings">
       <legend>01 / 推流参数</legend>
@@ -78,7 +89,6 @@
       <div><dt>Received video frames</dt><dd id="frames">0</dd></div>
       <div><dt>Received bytes</dt><dd id="bytes">0</dd></div>
     </dl>
-    <p id="error" role="alert"></p>
   </main>
 </body>
 </html>

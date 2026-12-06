@@ -448,8 +448,7 @@ bool RtpSenderTrack::WriteTransportCcExtension(common::ByteVector& packet, uint1
             static_cast<uint8_t>(transport_sequence >> 8),
             static_cast<uint8_t>(transport_sequence),
             0x00};
-        packet.insert(packet.begin() + static_cast<std::ptrdiff_t>(base_header_size),
-                      extension, extension + sizeof(extension));
+        packet.insert(packet.begin() + static_cast<std::ptrdiff_t>(base_header_size), extension, extension + sizeof(extension));
         packet[0] |= 0x10;
         return true;
     }

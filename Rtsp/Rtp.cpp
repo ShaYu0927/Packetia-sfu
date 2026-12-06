@@ -162,26 +162,20 @@ void RtpRecvStatsBase::OnSenderReport(uint32_t sender_ssrc, uint64_t ntp,
 {
     if (_sr_count > 0 && ntp > _last_sr_ntp)
     {
-        const double interval_seconds =
-            static_cast<double>(ntp - _last_sr_ntp) / 4294967296.0;
+        const double interval_seconds = static_cast<double>(ntp - _last_sr_ntp) / 4294967296.0;
         if (interval_seconds > 0.0)
         {
             _sr_interval_ms = interval_seconds * 1000.0;
             const uint32_t octet_delta = octet_count - _last_sr_octet_count;
             const uint32_t packet_delta = packet_count - _last_sr_packet_count;
-            _sender_bitrate_bps = static_cast<double>(octet_delta) * 8.0 /
-                                  interval_seconds;
-            _sender_packet_rate = static_cast<double>(packet_delta) /
-                                  interval_seconds;
+            _sender_bitrate_bps = static_cast<double>(octet_delta) * 8.0 / interval_seconds;
+            _sender_packet_rate = static_cast<double>(packet_delta) / interval_seconds;
 
             if (clock_rate > 0)
             {
                 const uint32_t rtp_delta = rtp_ts - _last_sr_rtp_ts;
-                _measured_clock_rate = static_cast<double>(rtp_delta) /
-                                       interval_seconds;
-                _clock_drift_ppm =
-                    (_measured_clock_rate - static_cast<double>(clock_rate)) /
-                    static_cast<double>(clock_rate) * 1000000.0;
+                _measured_clock_rate = static_cast<double>(rtp_delta) / interval_seconds;
+                _clock_drift_ppm = (_measured_clock_rate - static_cast<double>(clock_rate)) / static_cast<double>(clock_rate) * 1000000.0;
             }
         }
     }

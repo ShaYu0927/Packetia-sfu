@@ -106,6 +106,9 @@ target_include_directories(media
 
 target_compile_features(media PUBLIC cxx_std_17)
 target_link_libraries(ROOM_LIB PUBLIC media)
+# RTSP sessions instantiate transports implemented by media. Both are static
+# libraries, so declare the cycle for CMake to repeat them when linking.
+target_link_libraries(rtsp PUBLIC media)
 
 target_link_libraries(media
     PUBLIC

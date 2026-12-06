@@ -22,23 +22,46 @@
 
 ## 启动
 
+### 连接已部署的公网服务
+
+在打开浏览器的那台电脑上运行，使用 Node.js 20 或更新版本：
+
+```sh
+cd examples/webrtc-room
+npm run start:remote
+```
+
+打开 `http://127.0.0.1:18000`，填写公网 Control 的 HTTPS 根地址（包括实际端口，例如
+`https://sfu.example.com:8443`）、已有房间 ID 和账号密码，然后点击 Join。Control 签发入房令牌并返回
+SFU 的 WSS 地址，本机 Demo 负责连上公网 WSS 并转发浏览器信令。音视频仍通过 WebRTC 连接 SFU。
+房间权限由服务器决定，接收窗口需要另一个有权加入同一房间的账号。
+
+这个模式只启动服务于本机浏览器的前端，无需编译或运行本地 SFU。也可以用 `PACKETIA_CONTROL_URL`
+提供初次打开的默认地址。页面记住最近使用的地址，账号会话只保存在当前窗口内。
+如果公网部署使用内部 CA，浏览器需要信任 CA；启动前端的 Node.js 可通过 `NODE_EXTRA_CA_CERTS`
+指定同一份 CA 证书。
+
+### 使用本地 SFU
+
 需要 Node.js 20+（推荐 22/24）、C++ 构建依赖，以及开启 WebSocket/libSRTP 的构建目录。
-完整依赖配置见[项目参考文档](../../docs/reference.md#浏览器会议与-turn-示例)。
+系统依赖和安装命令见[构建与依赖](../../README.md#构建与依赖)。
 
 在仓库根目录构建 C++ 示例，然后启动前端：
 
 ```sh
+cmake -S . -B build/webrtc-integration
 cmake --build build/webrtc-integration --target PacketiaRoomDemo -j4
 cd examples/webrtc-room
-npm ci
 npm start
 ```
+
+首次运行自动化浏览器检查前，在示例目录执行 `npm ci`。
 
 打开 `http://127.0.0.1:18000`：
 
 1. 第一个窗口使用房间 `demo`，选择 Publisher，点击 Join。
 2. 选择分辨率、帧率和编码码率上限，点击 Publish camera，允许摄像头和麦克风。
-3. 第二个窗口选择同一房间，角色 Viewer，Join 后选择发布者，再点击 Watch。
+3. 点击「打开接收窗口」。新窗口会带入当前房间，并选中 Viewer。点击 Join，看到发布者后点击 Watch。
 4. 推流期间修改码率上限，点击“应用码率上限”，对照两端的实际码率和接收帧率。
 5. 点击“导出 JSON”保存本窗口统计；想对照发送与接收，需要分别导出两个窗口。
 
@@ -57,6 +80,20 @@ npm start
 页面和信令经 SSH 到电脑的回环地址，媒体直接走服务器 UDP 19000。
 该模式通过 `PACKETIA_DEMO_PUBLIC_IP` 指定媒体候选地址、`PACKETIA_DEMO_LISTEN_IP` 指定进程监听地址；
 两者默认仍为 `127.0.0.1`。远程模式不提供本机 TURN，页面相应禁用强制 TURN 选项。
+
+## Demo 运行日志
+
+`npm start` 和 `npm run start:remote` 会把前端运行日志写到 `artifacts/demo.jsonl`，启动时在终端打印绝对路径。
+可通过 `PACKETIA_DEMO_LOG_FILE` 修改位置。文件达到 5 MiB 后轮转为 `demo.jsonl.1`。
+在示例目录中可实时查看：
+
+```sh
+tail -F artifacts/demo.jsonl
+```
+
+同一浏览器标签页用 `trace_id` 关联登录、入房、推流、观看和信令重连。公网连接还会记录 Control 请求的
+HTTP 状态、网络错误代码和耗时，以及公网 WSS 转发的握手结果。日志只保留排查所需的状态字段，账号、密码、令牌、SDP、原始报文及房间 ID
+不会写入。浏览器里的质量曲线和 JSON 导出仍用于分析实际媒体传输。
 
 ## 服务端诊断日志
 

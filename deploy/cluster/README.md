@@ -1,7 +1,7 @@
 # Docker 公网反向代理部署
 
 Control 与 SFU 共用 `packetia-cluster:local` 镜像；Caddy 单独提供 HTTPS/WSS 入口。
-只有公网 IPv4 时使用 Caddy 测试 CA；有域名时可自动申请公开证书。
+公网 IPv4 和域名都可申请公开证书；仅在内测时使用 Caddy 自带的 CA。
 可选 TURN 部署与双浏览器验证的准备条件见下方说明。
 
 ```text
@@ -101,7 +101,32 @@ docker buildx build --platform linux/amd64 --load \
 
 服务器架构可以用 `uname -m` 查看；`aarch64` 对应 `linux/arm64`。
 
-## 只有公网 IP，使用已有镜像
+## 只有公网 IP，使用受信任证书
+
+已有公网 IP 部署可以保留当前地址和 HTTPS 端口，只切换证书签发方式。在服务器的仓库根目录执行：
+
+```sh
+python3 deploy/cluster/deploy.py tls public-ip
+python3 deploy/cluster/deploy.py up --edge-only --recreate
+```
+
+第一条命令只改现有 `runtime/.env` 的 TLS 设置。第二条命令拉取配置的 Caddy 镜像并重建公网代理，
+Control 和 SFU 容器继续运行。代理重建及首次签发期间，HTTPS/WSS 连接可能短暂中断。
+如果部署时指定了 `--runtime-dir`，这两条命令也要使用同一个目录。
+
+使用支持 IP 证书的 Caddy 2.11 或更新版。保持公网 TCP 80 可访问并转发到 Caddy，因为 Let's Encrypt
+通过 HTTP-01 验证 IP。应用的 HTTPS/WSS 可以继续使用 8443；Caddy 会把短期证书保存在 `caddy-data`
+并自动续期。等待签发完成后，在另一台电脑上用正常证书校验访问：
+
+```sh
+curl -fsS https://你的公网IP:8443/healthz
+```
+
+若需排查签发进度，执行 `python3 deploy/cluster/deploy.py logs edge --tail 80`。
+需要恢复内测证书时，执行 `python3 deploy/cluster/deploy.py tls internal`，再重建代理。
+新部署可直接在 `deploy.py init` 中传入 `--domain '' --public-ip <实际公网IPv4> --tls-mode public-ip`。
+
+## 只有公网 IP，使用内测证书
 
 以下在 Ubuntu 服务器的仓库根目录执行。将 `203.0.113.10` 换成服务器公网 IPv4。
 需要 Docker Engine、Compose V2+、Python 3，以及已加载的 `packetia-cluster:local` 镜像。

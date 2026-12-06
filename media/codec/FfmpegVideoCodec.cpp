@@ -453,7 +453,8 @@ public:
                 input->format = AV_PIX_FMT_YUV420P;
                 const int ret = av_frame_get_buffer(input.get(), 32);
                 if (ret < 0) return Failed(error, "allocate encoder input", ret);
-                av_image_copy(input->data, input->linesize, frame.planes.data(), frame.strides.data(),
+                auto source_planes = frame.planes;
+                av_image_copy(input->data, input->linesize, source_planes.data(), frame.strides.data(),
                               AV_PIX_FMT_YUV420P, frame.width, frame.height);
             }
         }

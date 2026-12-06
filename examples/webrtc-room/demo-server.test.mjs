@@ -40,6 +40,7 @@ import('node:fs').then(({writeFileSync}) => {
     cwd: new URL('.', import.meta.url),
     env: {...process.env, PACKETIA_WEBRTC_TOKEN: undefined,
       PACKETIA_ROOM_DEMO_BINARY: fixture, PACKETIA_FIXTURE_OUTPUT: addressFile,
+      PACKETIA_DEMO_LOG_FILE: join(directory, 'demo.jsonl'),
       PACKETIA_DEMO_PUBLIC_IP: '203.0.113.10', PACKETIA_DEMO_LISTEN_IP: '127.0.0.1',
       PACKETIA_DEMO_HTTP_PORT: String(httpPort), PACKETIA_DEMO_WS_PORT: String(wsPort),
       PACKETIA_DEMO_MEDIA_PORT: '19000', PACKETIA_DEMO_TURN_PORT: '13478'},
@@ -57,7 +58,7 @@ import('node:fs').then(({writeFileSync}) => {
     }
     const origin = `http://127.0.0.1:${httpPort}`;
     const config = await (await fetch(`${origin}/config`)).json();
-    assert.deepEqual(config, {url: `ws://127.0.0.1:${wsPort}`});
+    assert.deepEqual(config, {url: `ws://127.0.0.1:${wsPort}`, browserLog: true});
     assert.deepEqual(JSON.parse(await readFile(addressFile, 'utf8')), {
       publicIp: '203.0.113.10', listenIp: '127.0.0.1',
       ports: [String(wsPort), '19000', '13478']

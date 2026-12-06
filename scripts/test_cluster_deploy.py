@@ -98,6 +98,31 @@ class ClusterDeploymentTest(unittest.TestCase):
         for key in deploy.SECRET_KEYS:
             self.assertEqual(original[key], again[key])
 
+    def test_tls_migration_preserves_the_endpoint_credentials_and_backend_files(self):
+        original = deploy.initialize(self.runtime, '45.76.105.146', '', https_port=8443)
+        control = self.runtime / 'control.json'
+        custom = self.config('control')
+        custom['registration_enabled'] = True
+        control.write_text(json.dumps(custom))
+        backends = {path.name: path.read_bytes() for path in self.runtime.glob('*.json')}
+
+        updated = deploy.change_tls_mode(self.runtime, 'public-ip')
+
+        self.assertEqual(updated, {**original, 'PACKETIA_TLS_MODE': 'public-ip',
+                                  'PACKETIA_TLS_CONFIG': 'import packetia_public_ip_tls'})
+        self.assertEqual(deploy.public_origin(updated), 'https://45.76.105.146:8443')
+        self.assertEqual(deploy.read_environment(self.runtime / '.env'), updated)
+        self.assertEqual({path.name: path.read_bytes() for path in self.runtime.glob('*.json')}, backends)
+        self.assertEqual(deploy.change_tls_mode(self.runtime, 'internal'), original)
+
+    def test_public_ip_tls_requires_a_public_ipv4_and_no_domain(self):
+        for ip, domain in [('192.168.1.5', ''), ('127.0.0.1', ''), ('45.76.105.146', 'rtc.example.com')]:
+            with self.subTest(ip=ip, domain=domain), self.assertRaises(ValueError):
+                deploy.initialize(self.runtime, ip, domain, tls_mode='public-ip')
+        self.assertFalse(self.runtime.exists())
+        values = deploy.initialize(self.runtime, '45.76.105.146', '', tls_mode='public-ip')
+        self.assertEqual(deploy.initialize(self.runtime), values)
+
     def test_invalid_certificate_modes_do_not_create_configuration(self):
         for mode in ('auto', 'tls internal\nrespond broken'):
             with self.subTest(mode=mode), self.assertRaises(ValueError):
@@ -187,6 +212,18 @@ class ClusterDeploymentTest(unittest.TestCase):
         self.assertEqual(commands[1][-3:], ['control', 'sfu-a', 'edge'])
         self.assertIn('--no-build', commands[1])
         self.assertNotIn('sfu-b', commands[1])
+
+    @mock.patch.object(deploy.shutil, 'which', return_value='/mock/docker')
+    @mock.patch.object(deploy.subprocess, 'run')
+    def test_edge_only_updates_the_proxy_without_recreating_dependencies(self, run, _which):
+        deploy.initialize(self.runtime, '45.76.105.146', '', tls_mode='public-ip')
+        deploy.operate(self.runtime, argparse.Namespace(action='up', build=False, recreate=True, timeout=90,
+                                                          single_sfu=False, edge_only=True))
+        commands = [call.args[0] for call in run.call_args_list]
+        self.assertEqual(commands[0][-2:], ['config', '--quiet'])
+        self.assertEqual(commands[1][-11:], ['up', '-d', '--no-build', '--wait', '--wait-timeout', '90',
+                                             '--force-recreate', '--no-deps', '--pull', 'always', 'edge'])
+        self.assertEqual(commands[2][-1], 'ps')
 
     @mock.patch.object(deploy.shutil, 'which', return_value='/mock/docker')
     @mock.patch.object(deploy.subprocess, 'run')

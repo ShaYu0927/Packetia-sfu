@@ -2,11 +2,31 @@ import {RtcStatsSampler, readPublishSettings} from './quality-stats.js';
 import {QualityPanel} from './quality-panel.js';
 
 const $ = id => document.getElementById(id);
-const config = await (await fetch('/config')).json();
+const roomPattern = /^[A-Za-z0-9_.-]{1,64}$/;
+const query = new URLSearchParams(location.search);
+const config = await fetch('/config', {signal: AbortSignal.timeout(5000)}).then(response => {
+  if (!response.ok) throw new Error(`Demo configuration returned HTTP ${response.status}`);
+  return response.json();
+}).catch(error => {
+  $('room-guide').textContent = '无法加载房间配置。请确认演示服务已启动，再刷新页面。';
+  throw error;
+});
 if (config.defaultRoom) $('room').value = config.defaultRoom;
+else if (roomPattern.test(query.get('room') ?? '')) $('room').value = query.get('room');
 if (config.testRoles) {
   for (const option of [...$('role').options])
     if (!config.testRoles.includes(option.value)) option.remove();
+}
+const viewerAvailable = [...$('role').options].some(option => option.value === 'viewer');
+if ([...$('role').options].some(option => option.value === query.get('role'))) $('role').value = query.get('role');
+const publicMode = config.mode === 'remote';
+const controlPreference = 'packetia-demo-control-origin';
+if (publicMode) {
+  $('public-connection').hidden = false;
+  $('demo-role').hidden = true;
+  if (!roomPattern.test(query.get('room') ?? '')) $('room').value = '';
+  $('control-url').value = config.controlUrl || '';
+  try { $('control-url').value = localStorage.getItem(controlPreference) || $('control-url').value; } catch {}
 }
 const identity = `demo-${crypto.randomUUID()}`;
 const qualityPanel = new QualityPanel();
@@ -15,17 +35,54 @@ const fresh = role => ({role, pc: undefined, sessionId: undefined, stream: undef
   sampler: new RtcStatsSampler(), lastQualityAt: -Infinity, metrics: undefined, requested: undefined,
   stopping: false, restarting: undefined, candidates: [], errors: [], bindings: [], views: new Map(), restarts: 0});
 const media = {publish: fresh('publish'), subscribe: fresh('subscribe')};
-let socket, participant, participantInfo, roomId, resumeToken, recovery;
-let busy = false, leaving = false, lifecycle = 0, memberRevision = 0, available = [];
+let socket, signalingUrl, participant, participantInfo, roomId, resumeToken, recovery, accountSession;
+let busy = false, joinStep, leaving = false, lifecycle = 0, memberRevision = 0, available = [];
 let reconnectTimeout = 15000, recoveryCount = 0, iceRestartCount = 0, role = 'participant';
 let requests = Promise.resolve(), pending;
 const active = state => media[state.role] === state && Boolean(participant) && !leaving;
 const hasMedia = () => roles.some(role => media[role].pc || media[role].starting);
 
+function logBrowser(event, fields = {}) {
+  if (!config.browserLog) return;
+  fetch('/demo-log', {method: 'POST', keepalive: true, headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({event, trace_id: identity, ...fields})}).catch(() => {});
+}
+
+function updateReceiverLink() {
+  const link = $('open-receiver'), room = $('room').value;
+  link.hidden = !viewerAvailable || $('role').value === 'viewer' || !roomPattern.test(room);
+  if (!link.hidden) link.href = `/?${new URLSearchParams({room, role: 'viewer'})}`;
+}
+
+function roomGuide() {
+  if (recovery) return '信令正在重连，请稍候。';
+  if (joinStep) return joinStep;
+  if (!participant && publicMode) return '填写公网 Control 地址、房间 ID 和账号，然后点击 Join。';
+  if (!participant) return $('role').value === 'viewer'
+    ? '房间和观看者角色已选好。点击 Join 加入房间。'
+    : '点击 Join 加入房间，再点击 Publish camera 开始推流。';
+  const permissions = participantInfo?.permissions;
+  if (permissions?.can_subscribe && available.length && !media.subscribe.sessionId)
+    return '选择发布者后点击 Watch，查看接收画面和实际传输质量。';
+  if (permissions?.can_publish && !media.publish.sessionId)
+    return '点击 Publish camera 并允许使用摄像头和麦克风。';
+  if (media.publish.sessionId || media.subscribe.sessionId)
+    return '媒体会话已建立，可在下方查看收发统计。';
+  if (permissions?.can_subscribe) return '正在等待同房间的发布者开始推流。';
+  return '已加入房间，正在等待媒体权限。';
+}
+
 function controls() {
-  const joined = Boolean(participant), unavailable = busy || Boolean(recovery);
+  const joined = Boolean(participant), unavailable = busy || Boolean(recovery) || Boolean(joinStep);
   $('join').disabled = joined || unavailable;
-  $('room').disabled = $('role').disabled = joined || busy;
+  $('auto-create-room').hidden = !publicMode;
+  $('auto-create-room').disabled = !publicMode || joined || unavailable;
+  $('create-room').hidden = Boolean(config.defaultRoom);
+  $('create-room').disabled = joined || unavailable || Boolean(config.defaultRoom);
+  $('join').textContent = joinStep ? '加入中…' : 'Join';
+  $('room').disabled = Boolean(config.defaultRoom) || joined || busy;
+  $('role').disabled = joined || busy;
+  $('public-connection').disabled = !publicMode || joined || unavailable;
   $('relay').disabled = !config.iceServer || hasMedia() || unavailable;
   $('leave').disabled = !joined || busy;
   $('publish').disabled = !joined || !participantInfo?.permissions.can_publish || Boolean(media.publish.pc) || media.publish.starting || unavailable;
@@ -36,17 +93,41 @@ function controls() {
   $('resolution').disabled = $('framerate').disabled = Boolean(media.publish.pc) || media.publish.starting || unavailable;
   $('max-bitrate').disabled = media.publish.starting || unavailable;
   $('apply-bitrate').disabled = !media.publish.sessionId || unavailable || media.publish.stopping;
+  const guide = $('room-guide'), message = roomGuide();
+  if (guide.textContent !== message) guide.textContent = message;
 }
 function connectionStatus() {
   if (recovery) return;
   const states = roles.filter(role => media[role].pc).map(role => `${role}: ${media[role].pc.connectionState}`);
   $('connection').textContent = states.join(' / ') || (participant ? 'Joined' : 'Disconnected');
 }
-async function roomToken(id) {
-  const response = await fetch('/token', {method: 'POST', signal: AbortSignal.timeout(5000), headers: {'Content-Type': 'application/json'},
-    body: JSON.stringify({identity, room: id, role})});
-  if (!response.ok) throw new Error('Could not obtain a room token');
-  return (await response.json()).token;
+async function roomAdmission(id) {
+  const input = {identity, room: id, role};
+  let controlUrl, login;
+  if (publicMode) {
+    controlUrl = $('control-url').value.trim();
+    login = $('account-login').value.trim();
+    const password = $('account-password').value;
+    const session = !password && accountSession?.controlUrl === controlUrl && accountSession.login === login
+      ? accountSession.token : undefined;
+    Object.assign(input, {control_url: controlUrl, ...(session ? {session_token: session} : {login, password})});
+  }
+  const response = await fetch('/token', {method: 'POST', signal: AbortSignal.timeout(publicMode ? 52000 : 5000),
+    headers: {'Content-Type': 'application/json'}, body: JSON.stringify(input)});
+  if (!response.ok) {
+    if (!publicMode) throw new Error('Could not obtain a room token');
+    if (response.status === 401) accountSession = undefined;
+    const failure = await response.json().catch(() => ({}));
+    const error = new Error(failure.error || '未能取得公网房间的入房令牌。');
+    error.permanent = [400, 401, 403].includes(response.status);
+    throw error;
+  }
+  const admission = await response.json();
+  if (!publicMode) return {token: admission.token, url: config.url};
+  accountSession = {controlUrl, login, token: admission.session_token};
+  $('account-password').value = '';
+  try { localStorage.setItem(controlPreference, new URL(controlUrl).origin); } catch {}
+  return {token: admission.token, url: admission.signaling_url, proxyUrl: admission.signaling_proxy_url};
 }
 function request(message) {
   const epoch = lifecycle, target = socket;
@@ -86,7 +167,7 @@ function resetMedia(role) {
 function reset() {
   qualityPanel.event('leave');
   ++lifecycle; resetMedia();
-  participant = participantInfo = roomId = resumeToken = undefined; memberRevision = 0;
+  participant = participantInfo = roomId = resumeToken = signalingUrl = undefined; memberRevision = 0;
   available = []; $('publisher').replaceChildren(new Option('No published tracks', ''));
   $('identity').textContent = 'No room selected';
   $('connection').textContent = 'Disconnected'; controls();
@@ -100,8 +181,8 @@ function applyStops(reply) {
       if (!participantInfo.permissions[role === 'publish' ? 'can_publish' : 'can_subscribe']) resetMedia(role);
   }
 }
-async function openSocket() {
-  const current = new WebSocket(config.url, 'packetia'); socket = current;
+async function openSocket(url, proxyUrl) {
+  const current = new WebSocket(proxyUrl || url, 'packetia'); socket = current;
   current.addEventListener('message', event => {
     if (current !== socket) return;
     const reply = JSON.parse(event.data);
@@ -133,15 +214,21 @@ async function openSocket() {
     const operation = pending; pending = undefined; clearTimeout(operation.timeout);
     if (reply.type === 'error') operation.reject(new Error(reply.error)); else operation.resolve(reply);
   });
-  current.addEventListener('close', () => {
+  current.addEventListener('close', event => {
     if (current !== socket) return;
+    logBrowser('signaling', {state: 'closed', code: event.code});
     if (pending) {clearTimeout(pending.timeout); pending.reject(new Error('Signaling disconnected')); pending = undefined;}
     if (participant && resumeToken && !leaving) {
       if (!recovery) {
         $('connection').textContent = 'Reconnecting';
-        const epoch = lifecycle;
-        recovery = recover(epoch).catch(error => {
+        const epoch = lifecycle, start = performance.now();
+        logBrowser('reconnect', {state: 'started'});
+        recovery = recover(epoch).then(() => {
+          if (epoch === lifecycle && !leaving)
+            logBrowser('reconnect', {state: 'succeeded', duration_ms: Math.round(performance.now() - start)});
+        }).catch(error => {
           if (epoch !== lifecycle || leaving) return;
+          logBrowser('reconnect', {state: 'failed', duration_ms: Math.round(performance.now() - start), error_type: error.name});
           $('error').textContent = error.message; reset(); socket?.close();
         }).finally(() => {recovery = undefined; connectionStatus(); controls();});
         controls();
@@ -149,10 +236,13 @@ async function openSocket() {
     } else if (!recovery) reset();
   });
   await new Promise((resolve, reject) => {
-    const timeout = setTimeout(() => {current.close(); reject(new Error('Signaling connection timed out'));}, 5000);
-    current.addEventListener('open', () => {clearTimeout(timeout); resolve();}, {once: true});
+    const timeout = setTimeout(() => {current.close(); reject(new Error('连接 SFU 信令超时，请重试。'));},
+      proxyUrl ? 26000 : (publicMode ? 15000 : 5000));
+    current.addEventListener('open', () => {clearTimeout(timeout); logBrowser('signaling', {state: 'open'}); resolve();}, {once: true});
     current.addEventListener('close', () => {clearTimeout(timeout); reject(new Error('Could not connect signaling'));}, {once: true});
-    current.addEventListener('error', () => {clearTimeout(timeout); reject(new Error('Could not connect signaling'));}, {once: true});
+    current.addEventListener('error', () => {
+      clearTimeout(timeout); logBrowser('signaling', {state: 'failed'}); reject(new Error('Could not connect signaling'));
+    }, {once: true});
   });
 }
 async function recover(epoch) {
@@ -162,8 +252,10 @@ async function recover(epoch) {
     await new Promise(resolve => setTimeout(resolve, delay));
     if (leaving || lifecycle !== epoch) return;
     try {
-      await openSocket();
-      const token = await roomToken(roomId);
+      const {token, url, proxyUrl} = await roomAdmission(roomId);
+      if (leaving || lifecycle !== epoch) return;
+      if (url !== signalingUrl) throw Object.assign(new Error('房间已切换到其他 SFU，请重新加入。'), {permanent: true});
+      await openSocket(url, proxyUrl);
       const reply = await request({type: 'resume', token, room_id: roomId, participant_id: participant, resume_token: resumeToken});
       if (leaving || lifecycle !== epoch) return;
       if (reply.type !== 'resumed') throw new Error('Unexpected recovery reply');
@@ -180,20 +272,28 @@ async function recover(epoch) {
       ++recoveryCount; await refreshTracks(); return;
     } catch (error) {
       lastError = error; socket?.close(); delay = Math.min(delay * 2, 2000);
-      if (/expired|Invalid participant|Unauthorized|join again/.test(error.message)) break;
+      if (error.permanent || /expired|Invalid participant|Unauthorized|join again/.test(error.message)) break;
     }
   }
   if (!leaving && lifecycle === epoch) throw lastError || new Error('Participant recovery timed out');
 }
 async function join(id = $('room').value) {
   leaving = false; role = $('role').value;
-  const token = await roomToken(id); await openSocket();
-  const reply = await request({type: 'join', token, room_id: id});
-  participant = reply.participant_id; roomId = id; participantInfo = reply.participant; memberRevision = reply.revision;
-  resumeToken = reply.resume_token; reconnectTimeout = reply.reconnect_timeout_ms;
-  $('room').value = id; $('identity').textContent = `${id} / ${participant}`;
-  $('connection').textContent = 'Joined'; qualityPanel.event('joined', {room: id});
-  await refreshTracks(); controls(); return reply;
+  joinStep = publicMode ? '正在登录公网 Control 并申请入房…' : '正在申请入房…';
+  controls();
+  try {
+    const {token, url, proxyUrl} = await roomAdmission(id);
+    joinStep = '已取得入房许可，正在连接 SFU 信令…';
+    controls();
+    await openSocket(url, proxyUrl);
+    const reply = await request({type: 'join', token, room_id: id});
+    participant = reply.participant_id; roomId = id; participantInfo = reply.participant; memberRevision = reply.revision; signalingUrl = url;
+    resumeToken = reply.resume_token; reconnectTimeout = reply.reconnect_timeout_ms;
+    $('room').value = id; $('identity').textContent = `${id} / ${participant}`;
+    updateReceiverLink();
+    $('connection').textContent = 'Joined'; qualityPanel.event('joined', {room: id});
+    await refreshTracks(); return reply;
+  } finally { joinStep = undefined; controls(); }
 }
 async function refreshTracks() {
   if (!participant) return [];
@@ -252,9 +352,14 @@ function connection(state, forceRelay) {
     if (active(state) && event.candidate) state.candidates.push({type: event.candidate.type, protocol: event.candidate.protocol});
   };
   current.onicecandidateerror = event => {if (active(state)) state.errors.push({code: event.errorCode, text: event.errorText});};
-  current.onconnectionstatechange = () => {if (active(state)) connectionStatus();};
+  current.onconnectionstatechange = () => {
+    if (!active(state)) return;
+    logBrowser('peer_connection', {direction: state.role, state: current.connectionState});
+    connectionStatus();
+  };
   current.oniceconnectionstatechange = () => {
     if (!active(state)) return;
+    logBrowser('ice', {direction: state.role, state: current.iceConnectionState});
     $(`${state.role}-ice`).textContent = current.iceConnectionState;
     if (current.iceConnectionState === 'failed' && state.sessionId && !state.starting && !state.stopping && !recovery && socket?.readyState === WebSocket.OPEN)
       restartIce(state.role).catch(error => {$('error').textContent = error.message;});
@@ -439,16 +544,65 @@ async function leave() {
   leaving = true; ++lifecycle;
   try {if (participant) await request({type: 'leave'});} finally {socket?.close(); reset();}
 }
-async function action(operation) {
+async function action(name, operation) {
+  const start = performance.now();
+  logBrowser('action', {operation: name, state: 'started'});
   busy = true; $('error').textContent = ''; controls();
-  try {await operation();} catch (error) {$('error').textContent = error.message;} finally {busy = false; controls();}
+  try {
+    await operation();
+    logBrowser('action', {operation: name, state: 'succeeded', duration_ms: Math.round(performance.now() - start)});
+  } catch (error) {
+    logBrowser('action', {operation: name, state: 'failed', duration_ms: Math.round(performance.now() - start), error_type: error.name});
+    $('error').textContent = error.message;
+  } finally {busy = false; controls();}
 }
-$('join-form').onsubmit = event => {event.preventDefault(); action(() => join());};
-$('publish').onclick = () => action(() => publish()); $('watch').onclick = () => action(() => watch());
-$('stop-publish').onclick = () => action(() => stopMedia('publish'));
-$('stop-watch').onclick = () => action(() => stopMedia('subscribe'));
-$('leave').onclick = () => action(leave); $('publisher').onchange = controls;
-$('apply-bitrate').onclick = () => action(applyBitrate);
+$('join-form').onsubmit = event => {event.preventDefault(); action('join', join);};
+async function createAndJoin() {
+  let id;
+  if (publicMode) {
+    const controlUrl = $('control-url').value.trim(), login = $('account-login').value.trim();
+    const password = $('account-password').value;
+    const session = !password && accountSession?.controlUrl === controlUrl && accountSession.login === login
+      ? accountSession.token : undefined;
+    joinStep = '正在创建会议…'; controls();
+    try {
+      const response = await fetch('/create-room', {method: 'POST', signal: AbortSignal.timeout(52000),
+        headers: {'Content-Type': 'application/json'}, body: JSON.stringify({identity, control_url: controlUrl,
+          ...(session ? {session_token: session} : {login, password})})});
+      const result = await response.json().catch(() => ({}));
+      if (!response.ok) {if (response.status === 401) accountSession = undefined; throw new Error(result.error || '创建会议失败。');}
+      id = result.room_id;
+      accountSession = {controlUrl, login, token: result.session_token};
+      $('account-password').value = '';
+      try {localStorage.setItem(controlPreference, new URL(controlUrl).origin);} catch {}
+    } finally {joinStep = undefined; controls();}
+  } else id = `demo-${crypto.randomUUID()}`;
+  $('room').value = id; updateReceiverLink();
+  await join(id);
+}
+$('create-room').onclick = () => action('create_room', createAndJoin);
+$('auto-create-room').onclick = () => action('create_room', async () => {
+  const controlUrl = $('control-url').value.trim();
+  const login = `demo-${crypto.randomUUID().replaceAll('-', '')}`;
+  const password = [...crypto.getRandomValues(new Uint8Array(32))].map(byte => byte.toString(16).padStart(2, '0')).join('');
+  joinStep = '正在注册测试账号…'; controls();
+  try {
+    const response = await fetch('/register', {method: 'POST', signal: AbortSignal.timeout(52000),
+      headers: {'Content-Type': 'application/json'}, body: JSON.stringify({identity, control_url: controlUrl, login, password})});
+    const result = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(result.error || '注册账号失败。');
+    $('account-login').value = login; $('account-password').value = password; accountSession = undefined;
+  } finally {joinStep = undefined; controls();}
+  await createAndJoin();
+});
+
+$('room').oninput = updateReceiverLink;
+$('role').onchange = () => {updateReceiverLink(); controls();};
+$('publish').onclick = () => action('publish', publish); $('watch').onclick = () => action('watch', watch);
+$('stop-publish').onclick = () => action('stop_publish', () => stopMedia('publish'));
+$('stop-watch').onclick = () => action('stop_watch', () => stopMedia('subscribe'));
+$('leave').onclick = () => action('leave', leave); $('publisher').onchange = controls;
+$('apply-bitrate').onclick = () => action('apply_bitrate', applyBitrate);
 $('export-report').onclick = () => qualityPanel.download();
 $('clear-report').onclick = () => qualityPanel.clear();
 setInterval(() => {
@@ -456,8 +610,11 @@ setInterval(() => {
   stats().catch(error => {$('quality-error').textContent = `统计采样失败：${error.message}`;});
 }, 1000);
 window.addEventListener('pagehide', () => {leaving = true; resetMedia(); socket?.close();});
+window.addEventListener('error', event => logBrowser('browser_error', {error_type: event.error?.name}));
+window.addEventListener('unhandledrejection', event => logBrowser('browser_error', {error_type: event.reason?.name}));
 window.demo = {join, publish, watch, stopMedia, refreshTracks, stats, leave, restartIce, applyBitrate,
   qualityReport: () => qualityPanel.report(),
   listParticipants, getParticipant, updateParticipant, removeParticipant,
   get memberRevision() {return memberRevision;}, dropSignaling: () => socket?.close()};
-emptyRemote(); controls();
+emptyRemote(); updateReceiverLink(); controls();
+logBrowser('page_ready');

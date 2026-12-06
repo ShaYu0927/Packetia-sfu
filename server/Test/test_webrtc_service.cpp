@@ -1054,12 +1054,27 @@ void RunMediaControls()
     {
         media.direction = sdp::MediaDirection::RecvOnly;
         media.ssrcs.clear(); media.ssrcGroups.clear();
+        media.headerExtensions.push_back({5,
+            "http://www.ietf.org/id/draft-holmer-rmcat-transport-wide-cc-extensions-01",
+            sdp::MediaDirection::RecvOnly, {}});
+        for (auto& codec : media.codecs) codec.rtcpFeedback.emplace_back("transport-cc");
         bindings.push_back({{"track_id", publisherId + ":" + media.mid}, {"mid", media.mid}});
     }
     const Json subscription = {{"type", "subscribe"}, {"sdp", sdp::Sdp::Serialize(browser)}, {"tracks", bindings}};
     const auto subscribe = [&] {
         const auto reply = b.Request(subscription);
         Require(reply.value("type", "") == "answer", reply.dump().c_str());
+        const auto answer = ParseDescription(reply, sdp::SdpType::Answer);
+        for (const auto& media : answer.medias)
+        {
+            const auto extension = std::find_if(media.headerExtensions.begin(), media.headerExtensions.end(),
+                [](const auto& item) { return item.uri == "http://www.ietf.org/id/draft-holmer-rmcat-transport-wide-cc-extensions-01"; });
+            Require(extension != media.headerExtensions.end() && extension->id == 5 &&
+                extension->direction == sdp::MediaDirection::SendOnly, "downlink TWCC extension not negotiated");
+            Require(!media.codecs.empty() && std::any_of(media.codecs.front().rtcpFeedback.begin(),
+                media.codecs.front().rtcpFeedback.end(), [](const auto& item) { return item.type == "transport-cc"; }),
+                "downlink TWCC feedback not negotiated");
+        }
         const auto id = reply.at("session_id").get<uint64_t>();
         auto endpoint = std::dynamic_pointer_cast<media::SfuEndpoint>(utils::EndpointManager::Instance().Find(id));
         Require(endpoint && endpoint->SubscriptionCount() == 2, "resubscribe did not bind forwarding routes");

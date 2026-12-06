@@ -272,7 +272,7 @@ python3 deploy/cluster/deploy.py up --single-sfu --recreate
 浏览器示例位于 [examples/webrtc-room](examples/webrtc-room)，启用 WebSocket 和 libSRTP 时可构建
 `PacketiaRoomDemo`。选择 Participant 后可同时发布摄像头、麦克风并接收其他参与者，
 发布和订阅可分别停止、重建；推流参数、实时质量曲线、JSON 导出及算法测试入口见
-[传输实验室 README](examples/webrtc-room/README.md)。房间运行步骤见[浏览器会议与 TURN 示例](docs/reference.md#浏览器会议与-turn-示例)。
+[传输实验室 README](examples/webrtc-room/README.md)。本地房间的构建和运行步骤见[示例启动说明](examples/webrtc-room/README.md#启动)。
 
 ## 发送侧控制与恢复
 

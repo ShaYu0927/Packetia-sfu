@@ -4,6 +4,7 @@
   "type": "module",
   "scripts": {
     "start": "node dev-server.mjs",
+    "start:remote": "node dev-server.mjs --remote",
     "start:cluster": "node cluster-server.mjs",
     "check": "node check-browser.mjs",
     "check:turn-p2p": "node check-turn-p2p.mjs",
