@@ -433,4 +433,13 @@ inline AsyncFileLogger& GlobalLogger()
 
 #define LOG_ERROR(...) PACKETIA_LOG_AT(BaseLogger::ERR, __VA_ARGS__)
 
+// Keep diagnostic formatting and sink failures out of the request path.
+#define LOG_EVENT(level, ...) do { \
+    try { \
+        auto& packetia_logger_instance = GlobalLogger(); \
+        if ((level) >= packetia_logger_instance.min_level()) \
+            packetia_logger_instance.WriteEvent(__FILE__, __LINE__, (level), __VA_ARGS__); \
+    } catch (...) {} \
+} while (false)
+
 #endif // LOGGER_H_

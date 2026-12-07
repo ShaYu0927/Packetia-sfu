@@ -6,6 +6,7 @@
 #include "QosTrace.h"
 
 #include <unordered_map>
+#include <vector>
 
 namespace rtsp { class RtcpDispatcher; }
 
@@ -50,6 +51,7 @@ private:
         std::shared_ptr<SendSideController> controller;
         std::weak_ptr<IMediaTransport> transport;
         uint64_t transport_id = 0;
+        std::vector<std::string> subscription_ids;
         QosTrace trace;
         std::optional<ProbeDecisionReason> last_probe_reason;
         SendSideController::BudgetObserverId observer = 0;

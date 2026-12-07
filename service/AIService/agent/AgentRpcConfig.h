@@ -1,6 +1,7 @@
 #pragma once
 
 #include <charconv>
+#include <chrono>
 #include <cstdlib>
 #include <stdexcept>
 #include <string>
@@ -10,6 +11,10 @@ namespace service::ai::rpc_config
 {
 inline constexpr auto kDefaultAddress = "127.0.0.1:50051";
 inline constexpr auto kTokenHeader = "x-packetia-agent-token";
+inline constexpr auto kRegistrationPath = "/internal/v1/agent-workers/heartbeat";
+inline constexpr auto kHeartbeatInterval = std::chrono::seconds(2);
+inline constexpr auto kWorkerLease = std::chrono::seconds(6);
+inline constexpr unsigned kMaxWorkerSessions = 128;
 
 inline void RequireLoopbackAddress(std::string_view address)
 {

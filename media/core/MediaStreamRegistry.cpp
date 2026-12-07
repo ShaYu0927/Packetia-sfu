@@ -66,6 +66,71 @@ bool MediaStreamRegistry::Register(const MediaStream::Ptr& stream)
     return true;
 }
 
+bool MediaStreamRegistry::UpdatePublishedTracks(const MediaStream::Ptr& stream, uint64_t endpoint,
+    std::vector<MediaTrackDescription> tracks)
+{
+    if (!stream || !endpoint) return false;
+    std::unordered_map<TrackId, uint64_t> endpoints;
+    for (auto& track : tracks)
+    {
+        if (!track.Valid() || !endpoints.emplace(track.id, endpoint).second) return false;
+        track.ref = {stream->GetId(), track.id};
+    }
+
+    std::vector<MediaTrackSubscription::Ptr> retired;
+    std::vector<MediaTrackRef> removed, added;
+    uint64_t revision;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        const auto found = streams_.find(stream->GetId());
+        if (found == streams_.end() || found->second != stream) return false;
+        std::lock_guard<std::mutex> stream_lock(stream->mutex_);
+        if (stream->state_ == MediaStream::State::Closed) return false;
+
+        std::unordered_map<uint64_t, TrackEntry> additions;
+        for (const auto& track : tracks)
+            if (!tracks_.count(TrackKey(track.ref)))
+            {
+                additions.try_emplace(TrackKey(track.ref));
+                added.push_back(track.ref);
+            }
+        for (const auto& track : stream->tracks_)
+            if (!endpoints.count(track.id)) removed.push_back(track.ref);
+
+        if (added.empty() && removed.empty() && endpoints == stream->endpoints_ && tracks.size() == stream->tracks_.size() &&
+            std::equal(tracks.begin(), tracks.end(), stream->tracks_.begin(), [](const auto& a, const auto& b) {
+                return a.id == b.id && a.type == b.type && a.codec == b.codec &&
+                    a.sample_rate == b.sample_rate && a.channels == b.channels;
+            })) return true;
+
+        std::size_t retired_count = 0;
+        for (const auto& ref : removed) retired_count += tracks_.at(TrackKey(ref)).consumers.size();
+        retired.reserve(retired_count);
+        tracks_.reserve(tracks_.size() + additions.size());
+
+        for (const auto& ref : removed)
+        {
+            const auto entry = tracks_.find(TrackKey(ref));
+            entry->second.state->store(MediaTrackState::Closed);
+            for (const auto& item : entry->second.consumers)
+            {
+                if (auto consumer = item.second.lock()) retired.push_back(std::move(consumer));
+                consumers_.erase(item.first);
+            }
+            tracks_.erase(entry);
+        }
+        tracks_.merge(additions);
+        stream->tracks_.swap(tracks);
+        stream->endpoints_.swap(endpoints);
+        stream->state_ = stream->tracks_.empty() ? MediaStream::State::Announced : MediaStream::State::Publishing;
+        revision = ++revision_;
+    }
+    for (const auto& consumer : retired) consumer->NotifyClosed();
+    for (const auto& ref : removed) events_.EmplacePublish<MediaTrackStateEvent>(ref, MediaTrackState::Closed, revision);
+    for (const auto& ref : added) events_.EmplacePublish<MediaTrackStateEvent>(ref, MediaTrackState::Open, revision);
+    return true;
+}
+
 MediaStream::Ptr MediaStreamRegistry::FindById(uint32_t id) const
 {
     std::lock_guard<std::mutex> lock(mutex_);

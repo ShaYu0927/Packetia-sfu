@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import secrets
 import select
+import signal
 import socket
 import struct
 import subprocess
@@ -238,7 +239,7 @@ class BrowserMedia:
             self.log.close()
 
 
-def run(control, sfu, media_node=None, media_report=None, agent_worker=None):
+def run(control, sfu, media_node=None, media_report=None, agent_worker=None, agent_worker_registry=False):
     processes, clients = [], []
     browser = None
     report = {'passed': False, 'source': 'browser-getStats', 'phases': []}
@@ -255,7 +256,10 @@ def run(control, sfu, media_node=None, media_report=None, agent_worker=None):
             'account_database': str(directory / 'accounts.db'), 'cluster_database': str(directory / 'rooms.db'),
             'registration_enabled': True}
         try:
-            if agent_worker:
+            if agent_worker_registry:
+                config['voice_agent_worker_registry_enabled'] = True
+                env['PACKETIA_AGENT_RPC_TOKEN'] = secrets.token_hex(32)
+            elif agent_worker:
                 worker_address = f'127.0.0.1:{port()}'
                 config['voice_agent_worker_address'] = worker_address
                 env['PACKETIA_AGENT_RPC_TOKEN'] = secrets.token_hex(32)
@@ -272,7 +276,7 @@ def run(control, sfu, media_node=None, media_report=None, agent_worker=None):
                 ws, udp, management = port(), port(socket.SOCK_DGRAM), port()
                 node = {'node_id': name, 'listen_ip': '127.0.0.1', 'public_ip': '127.0.0.1',
                     'websocket_port': ws, 'udp_port': udp, 'control_url': internal,
-                    'signaling_url': f'ws://127.0.0.1:{ws}/webrtc', 'max_rooms': 1, 'max_participants': 16,
+                    'signaling_url': f'ws://127.0.0.1:{ws}/webrtc', 'max_rooms': 4 if agent_worker_registry else 1, 'max_participants': 16,
                     'management_url': f'http://127.0.0.1:{management}', 'internal_listen_ip': '127.0.0.1',
                     'internal_http_port': management}
                 child = Process(sfu, name, node, directory, dict(env, PACKETIA_NODE_SECRET=credentials[name]))
@@ -288,6 +292,10 @@ def run(control, sfu, media_node=None, media_report=None, agent_worker=None):
             owner, bob = account('owner'), account('bob')
             owner_token, bob_token = owner['session_token'], bob['session_token']
             rooms = [post(public, '/api/v1/rooms', {}, owner_token, 201)['room_id'] for _ in range(3)]
+
+            if agent_worker_registry:
+                verify_agent_dispatch(public, internal, directory, env, processes, agent_worker, owner_token, rooms)
+                return
 
             def admit(room, token=owner_token):
                 return post(public, '/api/v1/room-admissions', {'room_id': room}, token)
@@ -507,14 +515,113 @@ def run(control, sfu, media_node=None, media_report=None, agent_worker=None):
                 raise cleanup_errors[0]
 
 
+def verify_agent_dispatch(public, internal, directory, env, processes, agent_worker, owner, rooms):
+    sessions = '/api/v1/agent-sessions'
+    heartbeat = '/internal/v1/agent-workers/heartbeat'
+
+    def wait_running(session_id):
+        def running():
+            session = post(public, sessions + '/get', {'session_id': session_id}, owner)
+            check(session['state'] != 'failed', f'Agent join failed: {session}')
+            return session if session['state'] == 'running' else None
+        return eventually(running)
+
+    def launch_worker(name):
+        worker_env = dict(env, PACKETIA_AGENT_CONTROL_URL=internal, PACKETIA_AGENT_MAX_SESSIONS='1',
+                          PACKETIA_AGENT_ASR_ADDRESS='')
+        worker = Process(agent_worker, name, {}, directory, worker_env, worker_address=f'127.0.0.1:{port()}')
+        processes.append(worker)
+        return worker
+
+    def wait_dispatch(room):
+        def available():
+            reply = post(public, sessions, {'room_id': room}, owner, expected=None)
+            if 'session_id' in reply:
+                return reply
+            check(reply.get('error', {}).get('code') == 'agent_unavailable', f'Unexpected dispatch response: {reply}')
+        return wait_running(eventually(available)['session_id'])
+
+    post(internal, heartbeat, {'address': '127.0.0.1:50051', 'capacity': 1}, owner, 401)
+    post(internal, heartbeat, {'address': '192.0.2.1:50051', 'capacity': 1}, env['PACKETIA_AGENT_RPC_TOKEN'], 400)
+    post(public, sessions, {'room_id': rooms[0]}, owner, 503)
+    first = launch_worker('agent-worker-first')
+    first_session = wait_dispatch(rooms[0])
+    post(public, sessions, {'room_id': rooms[1]}, owner, 503)
+    launch_worker('agent-worker-second')
+    second_session = wait_dispatch(rooms[1])
+    post(public, sessions, {'room_id': rooms[2]}, owner, 503)
+
+    first_job = {'session_id': first_session['session_id']}
+    post(public, sessions + '/stop', first_job, owner)
+    eventually(lambda: post(public, sessions + '/get', first_job, owner, expected=None)
+               .get('error', {}).get('code') == 'agent_not_found')
+    # The second Worker remains full. Pause the first Worker to test lease expiry
+    # without a graceful capacity-zero notification.
+    first.process.send_signal(signal.SIGSTOP)
+    try:
+        time.sleep(6.25)
+        unavailable = post(public, '/api/v1/rooms', {'auto_start_agent': True}, owner, 201)
+        check(unavailable.get('agent_error') == 'agent_unavailable', 'Expired Worker accepted a dispatch')
+        post(public, '/api/v1/room-admissions', {'room_id': unavailable['room_id']}, owner)
+    finally:
+        first.process.send_signal(signal.SIGCONT)
+
+    created = eventually(lambda: auto_started_room(public, owner))
+    agent = wait_running(created['agent_session']['session_id'])
+    member = post(public, '/api/v1/rooms/participant',
+                  {'room_id': created['room_id'], 'participant_id': agent['participant_id']}, owner)
+    check(member['participant']['subject_id'] == agent['agent_id'], 'Auto-started Agent joined the wrong room')
+    check(post(public, sessions + '/get', {'session_id': second_session['session_id']}, owner)['state'] == 'running',
+          'First Worker lease expiry affected the second Worker')
+
+    job = {'session_id': agent['session_id']}
+    room = {'room_id': created['room_id']}
+    admissions = '/api/v1/room-admissions'
+    old_assignment = post(public, admissions, room, owner)['assignment_id']
+    first.stop()
+
+    def failed_session():
+        current = post(public, sessions + '/get', job, owner)
+        return current if current['state'] == 'failed' else None
+
+    check(eventually(failed_session).get('error') == 'agent_worker_unavailable',
+          'Worker exit did not fail the auto-started session')
+    refused = post(public, sessions, room, owner, 503)
+    check(refused['error']['code'] == 'agent_unavailable' and failed_session(),
+          'Unavailable replacement lost the previous failure')
+
+    # The Agent was the last participant. Wait for the SFU to release its old room assignment.
+    eventually(lambda: post(public, admissions, room, owner)['assignment_id'] != old_assignment)
+    launch_worker('agent-worker-replacement')
+    replacement = wait_dispatch(room['room_id'])
+    member = post(public, '/api/v1/rooms/participant',
+                  {**room, 'participant_id': replacement['participant_id']}, owner)
+    check(replacement['session_id'] != job['session_id'] and member['participant']['subject_id'] == replacement['agent_id'],
+          'Replacement Agent did not join the original room')
+    post(public, sessions + '/get', job, owner, 404)
+    post(public, sessions, room, owner, 409)
+    print('PASS Agent Worker registration, capacity, lease expiry, automatic room dispatch and failed session retry')
+
+
+def auto_started_room(public, owner):
+    room = post(public, '/api/v1/rooms', {'auto_start_agent': True}, owner, 201)
+    if 'agent_session' in room:
+        return room
+    check(room.get('agent_error') == 'agent_unavailable', f'Unexpected automatic dispatch response: {room}')
+    post(public, '/api/v1/rooms/end', {'room_id': room['room_id']}, owner)
+
+
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--control', required=True)
     parser.add_argument('--sfu', required=True)
     parser.add_argument('--agent-worker', help='Use a separate gRPC Agent Worker process')
+    parser.add_argument('--agent-worker-registry', action='store_true', help='Verify dispatch to registered Workers')
     parser.add_argument('--media-node', help='Node.js executable; enable the optional Playwright audio/video check')
     parser.add_argument('--media-report', help='Write browser counters without credentials or SDP (requires --media-node)')
     args = parser.parse_args()
     if args.media_report and not args.media_node:
         parser.error('--media-report requires --media-node')
-    run(args.control, args.sfu, args.media_node, args.media_report, args.agent_worker)
+    if args.agent_worker_registry and not args.agent_worker:
+        parser.error('--agent-worker-registry requires --agent-worker')
+    run(args.control, args.sfu, args.media_node, args.media_report, args.agent_worker, args.agent_worker_registry)

@@ -1,4 +1,5 @@
 #include "SignalSessionCoordinator.h"
+#include "logger.h"
 #include <algorithm>
 #include <stdexcept>
 
@@ -202,6 +203,10 @@ void SignalSessionCoordinator::Finish(const SignalKey& key, SignalRequest::Type 
         {
             ++(resume ? stats_.resume_failed : stats_.join_failed);
             if (validated) ++stats_.admission_binding_failed; else ++stats_.admission_validation_failed;
+            LOG_EVENT(BaseLogger::INFO, "room_signal_admission_rejected", "Room signaling admission rejected",
+                {{"connection_id", key.connection}, {"generation", key.generation},
+                 {"operation", resume ? "resume" : "join"}, {"stage", validated ? "binding" : "validation"},
+                 {"code", response.is_object() ? response.value("code", "") : std::string{}}, {"duration_us", duration}});
         }
     }
     if (!entry || stopped_ || entry->closing || entry->session->IsCancelled()) { complete(); return; }

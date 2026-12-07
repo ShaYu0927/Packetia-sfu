@@ -36,6 +36,7 @@ struct Connection
     std::string address;
     std::string resource;
 
+#ifdef PACKETIA_AGENT_ASR
     int asr_port = 0;
     AgentTranscript transcript;
     uint64_t turn_id = 0;
@@ -43,13 +44,6 @@ struct Connection
     std::unique_ptr<AgentAsrStream> asr;
     std::string asr_track;
     std::optional<Json> media_request;
-
-    void CloseMedia()
-    {
-        asr.reset();
-        audio.reset();
-        media_request.reset();
-    }
 
     int PumpMedia()
     {
@@ -78,6 +72,16 @@ struct Connection
             Finish(EventKind::Failed, "agent_audio_or_asr_failed");
             return -1;
         }
+    }
+#endif
+
+    void CloseMedia()
+    {
+#ifdef PACKETIA_AGENT_ASR
+        asr.reset();
+        audio.reset();
+        media_request.reset();
+#endif
     }
 
     void Finish(EventKind kind, const char* error = "")
@@ -126,12 +130,13 @@ struct Connection
             state = State::Leaving;
         }
 
+#ifdef PACKETIA_AGENT_ASR
         else if (state == State::Joined && media_request)
         {
             body = std::move(*media_request);
             media_request.reset();
         }
-
+#endif
         else return 0;
         const auto payload = body.dump();
         std::vector<unsigned char> buffer(LWS_PRE + payload.size());
@@ -168,11 +173,13 @@ struct Connection
             return -1;
         }
 
+#ifdef PACKETIA_AGENT_ASR
         if (state == State::Joined && audio)
         {
             audio->Receive(body);
             return PumpMedia();
         }
+#endif
 
         if (state != State::Joining) return 0;
         if (type == "error")
@@ -196,12 +203,13 @@ struct Connection
             lws_set_timer_usecs(socket, LWS_SET_TIMER_USEC_CANCEL);
             completion({EventKind::Joined, participant->get<std::string>(), {}});
 
+#ifdef PACKETIA_AGENT_ASR
             if (asr_port)
             {
                 audio = std::make_unique<AgentAudioReceiver>(participant->get<std::string>());
                 return PumpMedia();
             }
-
+#endif
         }
         return 0;
     }

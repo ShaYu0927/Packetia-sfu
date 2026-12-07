@@ -420,6 +420,27 @@ TEST(DownlinkBandwidth, LastUnsubscribeRemovesOnlyItsObserverAndOldRouteCannotRe
     EXPECT_TRUE(transport->packets.empty());
 }
 
+TEST(DownlinkBandwidth, ResubscribingOnAnotherTransportRemovesOldGroupMembership)
+{
+    Downlinks links;
+    auto original = std::make_shared<BandwidthTransport>(1);
+    auto replacement = std::make_shared<BandwidthTransport>(2);
+    auto old_route = links.Add("video", original, 11);
+    auto retained = links.Add("retained", original, 12);
+    ASSERT_TRUE(links.manager.Unsubscribe("video"));
+    auto new_route = links.Add("video", replacement, 21);
+
+    const auto now = Now();
+    links.manager.Tick(now, true);
+    original->controller->OnNetworkRouteChanged();
+    links.manager.Tick(now + 20, true);
+
+    EXPECT_TRUE(old_route->Closed());
+    EXPECT_EQ(retained->bandwidth_state.load(), endpoint::DownlinkBandwidthState::WaitingKeyFrame);
+    EXPECT_EQ(new_route->bandwidth_state.load(), endpoint::DownlinkBandwidthState::Forwarding);
+    EXPECT_EQ(links.manager.Count(), 2U);
+}
+
 TEST(DownlinkBandwidth, UserAndSourcePausesSurviveAllocationChangesAndSuppressProbes)
 {
     Downlinks links;

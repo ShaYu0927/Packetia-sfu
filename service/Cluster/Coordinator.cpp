@@ -114,13 +114,24 @@ RoomAssignment Coordinator::AssignRoom(const std::string& room)
     ClusterStore::Write transaction(*store_);
     auto binding = transaction.Prepare("SELECT node,instance,assignment_id,state FROM cluster_rooms WHERE id=?");
     binding.Text(1, room);
-    if (!binding.Step()) throw Failure(404, "room_not_found");
-    if (binding.Text(3) != "open") throw Failure(410, "room_ended");
+    if (!binding.Step())
+    {
+        throw Failure(404, "room_not_found");
+    }
+
+    if (binding.Text(3) != "open")
+    {
+        throw Failure(410, "room_ended");
+    }
+
     const auto now = clock_();
     RoomAssignment assignment;
     assignment.room_id = room;
     assignment.assignment_id = binding.Text(2);
-    if (!binding.Text(0).empty()) assignment.node = ReadNode(transaction, binding.Text(0), binding.Text(1), now);
+    if (!binding.Text(0).empty())
+    {
+        assignment.node = ReadNode(transaction, binding.Text(0), binding.Text(1), now);
+    }
     else
     {
         auto query = transaction.Prepare("SELECT n.id,n.instance,n.url,n.capacity,n.participants,n.management_url,COUNT(r.id) AS assigned "

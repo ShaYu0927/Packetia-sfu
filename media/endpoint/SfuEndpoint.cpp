@@ -525,7 +525,8 @@ void SfuEndpoint::ForwardRtpToSubscribers(uint32_t source_ssrc, const uint8_t* d
             const auto route = weak.lock();
             return !route || route->Closed();
         }), routes.end());
-        if (trace) {
+        if (trace)
+        {
             media_latency::Count(routes.empty() ? media_latency::Counter::NoSubscribers : media_latency::Counter::ForwardInputs);
             media_latency::Observe(media_latency::Stage::BeforeForward, trace.worker_ns, start);
         }
@@ -536,16 +537,24 @@ void SfuEndpoint::ForwardRtpToSubscribers(uint32_t source_ssrc, const uint8_t* d
             if (!route || !route->CanDeliver()) continue;
             if (!route->source_ssrc) route->source_ssrc = source_ssrc;
             if (*route->source_ssrc != source_ssrc) continue;
-            if (auto destination = route->destination.lock()) 
+            if (const auto destination = route->destination.lock(); destination && destination->Id())
             {
-                const auto posted_ns = trace ? media_latency::NowNs() : 0;
-                media_affinity::PostToMediaStream(destination->Id(), route->sender->GetSsrc(),
-                    [route, packet, trace, posted_ns] {
-                        if (posted_ns)
-                            media_latency::Observe(media_latency::Stage::SubscriberQueue, posted_ns, media_latency::NowNs());
-                        media_latency::PacketScope scope(trace);
-                        if (auto target = route->destination.lock()) target->Deliver(route, packet);
-                    });
+                WorkJob job;
+                job.key = media_affinity::MakeStreamKey(destination->Id(), route->sender->GetSsrc());
+                job.type = WorkType::Function;
+                job.payload = packet;
+                job.owner = route;
+                job.media_trace = trace;
+                job.handler = [](WorkJob& job, void*) {
+                    const auto route = std::static_pointer_cast<Subscription>(job.owner);
+                    if (job.media_trace)
+                        media_latency::Observe(media_latency::Stage::SubscriberQueue,
+                            job.media_trace.enqueue_ns, media_latency::NowNs());
+                    media_latency::PacketScope scope(job.media_trace);
+                    if (auto target = route->destination.lock())
+                        target->Deliver(route, std::move(job.payload));
+                };
+                WorkerService::post(POOL_MEDIA, std::move(job));
             }
         }
         if (trace && !routes.empty()) media_latency::Observe(media_latency::Stage::Fanout, start, media_latency::NowNs());

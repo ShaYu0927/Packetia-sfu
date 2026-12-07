@@ -1,4 +1,5 @@
 #include "WsSignalGateway.h"
+#include "logger.h"
 #include <atomic>
 
 namespace server::signaling
@@ -36,9 +37,17 @@ void WsSignalGateway::Open(const network::websocket::WsConnectionInfo& info)
     auto session = coordinator_->Open(key,
         [owner](std::function<void()> task) { const auto loop = owner.lock(); return loop && loop->Post(std::move(task)); },
         [weak, key](SignalResponse response) { if (auto self = weak.lock()) self->Write(key, std::move(response)); });
-    if (!session) { ws_.CloseConnection(info.connId); return; }
+    if (!session)
+    {
+        LOG_EVENT(BaseLogger::ERR, "signaling_open_failed", "WebSocket signaling session could not be opened",
+            {{"connection_id", key.connection}, {"generation", key.generation}});
+        ws_.CloseConnection(info.connId);
+        return;
+    }
     try { sessions_.emplace(info.connId, std::move(session)); }
     catch (...) { coordinator_->Closed(key); throw; }
+    LOG_EVENT(BaseLogger::DEBUG, "signaling_opened", "WebSocket signaling connected",
+        {{"connection_id", key.connection}, {"generation", key.generation}});
 }
 void WsSignalGateway::Receive(const std::string& connection, const std::string& text)
 {
@@ -47,17 +56,33 @@ void WsSignalGateway::Receive(const std::string& connection, const std::string& 
     auto session = found->second;
     SignalRequest request;
     Json error;
-    if (!DecodeRequest(text, request, error)) request.rejection = std::move(error);
+    if (!DecodeRequest(text, request, error))
+    {
+        LOG_EVENT(BaseLogger::DEBUG, "signaling_invalid_message", "WebSocket signaling message could not be parsed",
+            {{"connection_id", connection}, {"message_bytes", text.size()}});
+        request.rejection = std::move(error);
+    }
     const auto result = session->Request(std::move(request), text.size());
     // 关键信令入队失败时终止连接，走确定的断连清理，不静默丢弃后继续会话。
-    if (result != SignalResult::Accepted) ws_.CloseConnection(connection);
+    if (result != SignalResult::Accepted)
+    {
+        const char* reason = result == SignalResult::Full ? "queue_full" : "channel_closed";
+        LOG_EVENT(BaseLogger::ERR, "signaling_request_rejected", "WebSocket signaling request could not be queued",
+            {{"connection_id", connection}, {"reason", reason}, {"message_bytes", text.size()}});
+        ws_.CloseConnection(connection);
+    }
 }
 void WsSignalGateway::Write(const SignalKey& key, SignalResponse response)
 {
     const auto found = sessions_.find(key.connection);
     if (found == sessions_.end() || !(found->second->Key() == key) || found->second->IsCancelled()) return;
     if (!ws_.SendText(key.connection, response.body.dump()))
-    { ws_.CloseConnection(key.connection); return; }
+    {
+        LOG_EVENT(BaseLogger::ERR, "signaling_write_failed", "WebSocket signaling response could not be queued",
+            {{"connection_id", key.connection}, {"generation", key.generation}});
+        ws_.CloseConnection(key.connection);
+        return;
+    }
     // 两者共用 owner；确认失败立即清空 socket 队列，晚到的首响不会写出。
     if (response.initial && !coordinator_->ConfirmInitial(key, response.admission_generation))
     { ws_.CloseConnection(key.connection); return; }
@@ -68,6 +93,8 @@ void WsSignalGateway::Closed(const std::string& connection)
     const auto found = sessions_.find(connection);
     if (found == sessions_.end()) return;
     const auto key = found->second->Key();
+    LOG_EVENT(BaseLogger::DEBUG, "signaling_closed", "WebSocket signaling disconnected",
+        {{"connection_id", key.connection}, {"generation", key.generation}});
     found->second->Cancel();
     sessions_.erase(found);
     coordinator_->Closed(key);

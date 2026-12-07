@@ -12,80 +12,202 @@
 
 class TaskScheduler;
 namespace network { class UdpServer; }
+namespace network::transport { class UdpDatagramTransport; }
 namespace media { class IEncodedFramePublisher; }
-namespace protocol::webrtc { class WebRtcUdpMux; }
+namespace protocol::webrtc { class WebRtcUdpMux; struct WebRtcSessionOptions; }
 namespace room { class Room; }
 namespace server { struct WebRtcSessionContext; }
 
 namespace server::signaling
 {
-// 所有方法由房间 owner 串行调用。只向响应通道投递，不持有或调用 WebSocket。
+/* 在房间所属调度线程上处理信令，响应通过 Emit 投递 */
 class RoomSignalHandler
 {
 public:
     using Emit = std::function<bool(const std::string&, Json, bool close)>;
+
+    /* 初始化房间信令处理器 */
     RoomSignalHandler(std::shared_ptr<TaskScheduler> owner, config::AppConfig config,
                       std::shared_ptr<media::IEncodedFramePublisher> publisher,
                       std::shared_ptr<const service::auth::AuthService> auth, WebRtcServiceStats& stats,
                       std::shared_ptr<RoomCapacity> capacity = {});
+
+    /* 停止服务并释放信令资源 */
     ~RoomSignalHandler();
+
+    /* 启动信令处理和媒体传输 */
     bool Start();
+
+    /* 绑定共享 UDP 入口和 WebRTC 分流器 */
     void AttachNetwork(std::shared_ptr<network::UdpServer> udp,
                        std::shared_ptr<protocol::webrtc::WebRtcUdpMux> mux, uint16_t port, int address_family,
                        std::shared_ptr<utils::ChannelBudget> budget);
+
+    /* 停止处理并回收房间和媒体会话 */
     void Stop();
+
+    /* 设置异步信令响应出口 */
     void SetEmitter(Emit emit) { emit_ = std::move(emit); }
+
+    /* 处理信令请求并清理失败请求创建的资源 */
     Json Handle(const std::string& connection, const SignalRequest& request, const ParticipantInit* init = nullptr);
+
+    /* 挂起断线成员，保留可恢复的媒体会话 */
     void OnSignalingClosed(const std::string& connection);
+
+    /* 推进超时处理、媒体恢复和房间通知 */
     void Tick();
+
+    /* 执行控制面下发的房间命令 */
     Json ControlRoom(const std::string& room, const std::string& assignment, const Json& command);
+
+    /* 列出待上报的房间分配回收记录 */
     std::vector<RoomRelease> ReleasedRooms() const;
+
+    /* 为已有发布会话发起服务端 SDP offer */
     bool Renegotiate(uint64_t session, const std::vector<sdp::SdpMedia>& medias, std::string& error);
+
+    /* 返回信令层持有的成员数 */
     std::size_t ParticipantCount() const { return memberships_.size(); }
+
+    /* 统计等待恢复信令连接的成员 */
     std::size_t ReconnectingCount() const;
+
+    /* 检查连接是否绑定房间成员 */
     bool HasMember(const std::string& connection) const { return memberships_.count(connection) != 0; }
+
+    /* 回收被撤销准入的成员和媒体资源 */
     void RejectNewAdmission(const std::string& connection) { RemoveSession(connection); }
+
 private:
     using Session = server::WebRtcSessionContext;
     struct MediaSessions
     {
         std::shared_ptr<Session> publish;
         std::shared_ptr<Session> subscribe;
+
+        /* 按发布或订阅方向取得会话槽位 */
         std::shared_ptr<Session>& Role(bool subscriber) { return subscriber ? subscribe : publish; }
+
+        /* 按发布或订阅方向取得会话槽位 */
         const std::shared_ptr<Session>& Role(bool subscriber) const { return subscriber ? subscribe : publish; }
+
+        /* 检查发布和订阅槽位是否都为空 */
         bool Empty() const { return !publish && !subscribe; }
     };
     struct Membership;
     struct Subscription;
     struct RoomObservation;
     using DatagramTasks = utils::BoundedChannel<std::function<void()>>;
+
+    /* 按消息类型分派房间信令 */
     Json DispatchMessage(const std::string&, const SignalRequest&, const ParticipantInit*);
+
+    /* 校验当前成员对请求动作的权限 */
     std::optional<Json> AuthorizeMessage(const std::string&, const SignalRequest&) const;
+
+    /* 按连接和媒体方向查找会话 */
     std::shared_ptr<Session> FindSession(const std::string&, bool subscriber) const;
+
+    /* 从当前连接的媒体会话中匹配 session_id */
     std::shared_ptr<Session> SelectSession(const std::string&, const SignalRequest&, Json& error) const;
-    Json HandleNegotiationReply(Session&, const SignalRequest&);
+
+    /* 按 negotiation_id 处理 answer 或 rollback */
+    Json HandleNegotiationReply(const std::string& connection, Session&, const SignalRequest&);
+
+    /* 处理发布、订阅、重协商和 ICE 重启的 offer */
     Json HandleMediaOffer(const std::string&, const SignalRequest&);
+
+    /* 按会话方向停止发布或订阅 */
     Json HandleMediaStop(const std::string&, const SignalRequest&);
+
+    /* 更新发布轨道或下行音频的静音状态 */
     Json HandleAudioControl(const std::string&, const SignalRequest&);
+
+    /* 校验订阅轨道与 MID，并准备下行媒体参数 */
     Json HandleSubscribe(const std::string&, const SignalRequest&, const std::string&);
+
+    /* 查找同房间源轨道的协商参数 */
     std::optional<sdp::SdpMedia> FindPublishedMedia(const std::string&, const std::string&) const;
+
+    /* 创建发布或订阅会话并生成 SDP answer */
     Json CreateSession(const std::string&, const std::string&, const std::vector<Subscription>& = {});
+
+    /* 注册 ICE 分流并绑定选路和重启回调 */
+    std::shared_ptr<network::transport::UdpDatagramTransport> RegisterIceTransport(
+        const std::shared_ptr<Session>& session, protocol::webrtc::WebRtcSessionOptions& options);
+
+    /* 创建媒体端点并设置 SDP 提交回调 */
+    void PrepareMediaEndpoint(Session& session, const Membership* member,
+        const std::vector<Subscription>& subscriptions, protocol::webrtc::WebRtcSessionOptions& options);
+
+    /* 将协商出的发布轨道绑定到媒体流 */
+    static std::optional<std::string> BindPublishedStream(Session& session, const sdp::SdpSession& answer);
+
+    /* 重协商提交后同步媒体注册表和房间轨道 */
+    std::optional<std::string> SyncRenegotiatedPublication(const std::string& connection, Session& session);
+
+    /* 接通 RTP 和 RTCP，启动并注册媒体资源 */
+    static std::optional<std::string> StartMediaSession(Session& session);
+
+    /* 将发布或订阅会话绑定到房间成员 */
+    static std::optional<std::string> BindRoomMedia(Session& session, const Membership& member,
+        const sdp::SdpSession& answer, const std::vector<Subscription>& subscriptions);
+
+    /* 将新发布的轨道登记到房间 */
+    static std::optional<std::string> PublishRoomTracks(Session& session, const Membership& member,
+        const sdp::SdpSession& answer);
+
+    /* 按协商参数配置下行发送器并建立订阅 */
+    static std::optional<std::string> SubscribeRoomTracks(Session& session, const Membership& member,
+        const sdp::SdpSession& answer, const std::vector<Subscription>& subscriptions);
+
+    /* 建立房间成员身份和信令绑定 */
     Json JoinRoom(const std::string&, const ParticipantInit&);
+
+    /* 校验恢复凭据并关联原有成员和会话 */
     Json ResumeRoom(const std::string&, const std::string&, const std::string&, const std::string&,
                     const service::auth::AuthContext&);
+
+    /* 生成房间的已发布轨道快照 */
     Json ListTracks(const std::string&) const;
+
+    /* 处理当前连接发起的成员管理请求 */
     Json HandleParticipant(const std::string&, const SignalRequest&);
+
+    /* 执行成员查询、属性更新和移除命令 */
     Json ApplyParticipantCommand(std::shared_ptr<room::Room>, const std::string& actor, const SignalRequest&);
+
+    /* 生成带版本和游标的房间成员列表 */
     Json ListParticipants(const std::shared_ptr<room::Room>&, const SignalRequest&) const;
+
+    /* 退役房间分配并保留待上报记录 */
     void RetireAssignment(const std::string& room, const std::string& assignment);
+
+    /* 订阅房间轨道和成员版本变更 */
     void ObserveRoom(const std::shared_ptr<room::Room>&);
+
+    /* 向有权限的成员推送最新轨道快照 */
     void NotifyTrackChanges();
+
+    /* 通知成员刷新已经过期的成员列表 */
     void NotifyParticipantChanges();
+
+    /* 监听媒体注册表的轨道和流状态变化 */
     void ObserveMediaRegistry();
+
+    /* 将媒体注册表中的暂停和移除状态同步到房间 */
     void ReconcileMediaTracks();
+
+    /* 移除成员并回收空房间的分配 */
     void LeaveRoom(const std::string&);
+
+    /* 回收连接下的媒体会话和成员身份 */
     void RemoveSession(const std::string&);
+
+    /* 按媒体方向关闭传输并解除轨道绑定 */
     void RemoveMediaSession(const std::string&, std::optional<bool> subscriber = std::nullopt);
+
     const std::shared_ptr<TaskScheduler> scheduler_;
     const config::AppConfig config_;
     const std::shared_ptr<media::IEncodedFramePublisher> publisher_;

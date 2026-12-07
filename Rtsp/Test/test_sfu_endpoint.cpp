@@ -1160,6 +1160,54 @@ TEST_F(SfuConference, QueuedPacketsDoNotOutliveSubscription)
     EXPECT_EQ(media_affinity::ReadUint16BE(transport->Last().data() + 2), 2U);
 }
 
+class SfuConferenceWithByteLimit : public SfuConference
+{
+protected:
+    static constexpr std::size_t queue_limit_bytes = 64;
+
+    void SetUp() override
+    {
+        ASSERT_EQ(WorkerService::create_pool(POOL_MEDIA, 1,
+            std::make_shared<utils::EndpointJobHandler>(&utils::EndpointManager::Instance()),
+            128, ShardedWorkerPool::DropPolicy::DropTail, queue_limit_bytes), 0);
+    }
+
+    void TearDown() override { WorkerService::destroy_pool(POOL_MEDIA, true); }
+};
+
+TEST_F(SfuConferenceWithByteLimit, SubscriberJobsUseWorkerQueueByteBudget)
+{
+    auto source = std::make_shared<media::SfuEndpoint>(1009);
+    auto destination = std::make_shared<media::SfuEndpoint>(1010);
+    ASSERT_TRUE(source->AddPublishedTrack("camera", Description(0, false, 102)));
+    ASSERT_TRUE(source->Start());
+    ASSERT_TRUE(destination->Start());
+    auto transport = std::make_shared<CaptureTransport>();
+    Configure(destination, "camera", transport, false, 777, 96);
+    ASSERT_TRUE(destination->Subscribe("camera", source, "camera"));
+
+    const auto key = media_affinity::MakeStreamKey(destination->Id(), 777);
+    BlockedMediaWorker blocked(key);
+    ASSERT_EQ(blocked.posted, 0);
+    ASSERT_EQ(blocked.ready.wait_for(std::chrono::seconds(2)), std::future_status::ready);
+    const auto pool = WorkerService::get_pool_shared(POOL_MEDIA);
+    ASSERT_NE(pool, nullptr);
+    const auto before = pool->Status();
+
+    Input(source, Packet(11, 102, 1));
+    Input(source, Packet(11, 102, 2));
+    const auto queued = pool->Status();
+    EXPECT_EQ(queued.queue_bytes, queue_limit_bytes);
+    EXPECT_EQ(queued.queue_depth, before.queue_depth + 1);
+    EXPECT_EQ(queued.dropped, before.dropped + 1);
+
+    blocked.Release();
+    Drain(key);
+    EXPECT_EQ(pool->Status().queue_bytes, 0U);
+    ASSERT_EQ(transport->Count(), 1U);
+    EXPECT_EQ(media_affinity::ReadUint16BE(transport->Last().data() + 2), 1U);
+}
+
 TEST_F(SfuConference, BothParticipantsPublishAndSubscribeWithoutCrossEndpointCalls)
 {
     auto a = std::make_shared<media::SfuEndpoint>(1011);

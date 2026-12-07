@@ -20,6 +20,7 @@ Caddy 自动处理 WebSocket 升级，`/sfu-a/webrtc` 转发为 SFU 内部的 `/
 | --- | --- |
 | `Dockerfile` | 编译 Control/SFU；若源码包含独立 TURN 入口，也编译并复制 `PacketiaTurn` |
 | `compose.yaml` | 定义 Control/SFU 的启动命令、环境变量、端口、挂载、健康检查和日志轮转 |
+| `compose.logs.yaml` | 设置 `PACKETIA_HOST_LOG_DIR` 后，将 Control 与各 SFU 的日志写到宿主机目录 |
 | `compose.public.yaml` | 与基础 Compose 文件合并，增加 Caddy 容器和公网入口 |
 | `compose.turn.yaml` | 独立、可选的 Linux UDP TURN 部署，由 `runtime/turn.env` 配置 |
 | `Caddyfile` | 配置证书、HTTP 跳转、HTTP API 和 WebSocket 代理 |
@@ -73,7 +74,7 @@ Caddy 通过 Docker 默认网络内的服务名访问 `control:18082`、`sfu-a:1
 `${PACKETIA_LOG_FORMAT:-json}` 表示优先使用部署变量，否则取默认值 `json`；
 `${PACKETIA_JWT_SECRET:?Run deploy.py init first}` 表示变量为空或缺失时拒绝继续。
 `.env` 用于变量替换，只有在 `environment` 等配置中引用后才会传给容器；
-当前写死的 `PACKETIA_LOG_MODE: console` 不会被 `.env` 中的同名值覆盖。
+基础配置使用 `PACKETIA_LOG_MODE: console`。设置 `PACKETIA_HOST_LOG_DIR` 会加载文件日志配置。
 `BUILD_JOBS` 是构建阶段的编译并行数，与运行时媒体线程数无关。
 
 ## 重新构建后端镜像
@@ -298,8 +299,26 @@ docker logs --since 10m packetia-sfu-a-1 2>&1 | rg 'http_(request|server|callbac
 `PACKETIA_LOG_MODE=console|file|both` 控制输出位置，`PACKETIA_LOG_FORMAT=text|json` 控制格式，
 `PACKETIA_LOG_LEVEL=debug|info|error` 控制最低级别。原生程序默认 `both`、`text`、`info`；
 Compose 使用 `console`、`json`、`info`，Docker 将控制台输出保存到自己的轮转文件中。
-应用自身文件默认为进程工作目录下的 `app.log`，可用 `PACKETIA_LOG_FILE` 指定路径；
-需要应用文件输出时，修改 Compose 的 `PACKETIA_LOG_MODE` 并为日志目录配置持久挂载。
+应用自身文件默认为进程工作目录下的 `app.log`，可用 `PACKETIA_LOG_FILE` 指定路径。
+
+要在 Linux 宿主机直接保留 Control 和 SFU 日志，在 `deploy/cluster` 目录执行下面的命令。
+容器使用 UID/GID `10001`，应用需要对挂载目录有写权限才能创建和轮转日志文件。
+
+```sh
+sudo install -d -m 0750 -o 10001 -g 10001 \
+  /var/log/packetia/control /var/log/packetia/sfu-a /var/log/packetia/sfu-b
+```
+
+在现有 `runtime/.env` 中设置 `PACKETIA_HOST_LOG_DIR=/var/log/packetia`，然后重建选中的容器。
+
+```sh
+python3 deploy.py up --single-sfu --recreate
+sudo ls -lt /var/log/packetia/control/ /var/log/packetia/sfu-a/
+```
+
+同时部署两台 SFU 时省略 `--single-sfu`。每次进程启动时，按 UTC 时间创建新的日志文件，例如
+`/var/log/packetia/sfu-a/2026-12-07T01-37-31.254000000Z.log`。单次启动的文件默认达到约 16 MiB 后轮转，
+保留 `.log.1` 至 `.log.3`，历次启动的日志保留在宿主机目录。`docker logs` 仍可查看控制台输出。
 
 在 `runtime/.env` 修改以下内容后重建容器，可切换终端阅读格式，无需重新编译镜像：
 

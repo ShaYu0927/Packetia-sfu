@@ -23,7 +23,7 @@
 
 | 模块 | 已有能力 | 当前边界 |
 | --- | --- | --- |
-| WebRTC / SFU | WebSocket 信令、H264/Opus 协商、ICE-Lite、DTLS/SRTP、独立发布与订阅双会话，三端 Chrome 同时收发验证通过 | 每个订阅会话最多 8 条轨道；动态轨道重协商尚未开放 |
+| WebRTC / SFU | WebSocket 信令、H264/Opus 协商、ICE-Lite、DTLS/SRTP、独立发布与订阅双会话，支持在原发布会话中重协商轨道 | 每个订阅会话最多 8 条轨道，订阅轨道集合通过新的订阅会话更新 |
 | RTP / RTCP | 接收排序、H264 组帧、NACK、PLI/FIR、TWCC/RR、发送侧带宽控制与 WebRTC 有界 Pacer | simulcast/SVC 选层和 FEC 尚未接入；其他视频格式的完整 RTP 接入需分别完善 |
 | 断线恢复 | 信令恢复、参与者保留、同会话 ICE restart | 同进程内恢复，不包含服务重启或跨节点媒体迁移 |
 | TURN / STUN | UDP 中继、长期凭证认证、权限与通道、IPv4/IPv6 | 不支持 TURN TCP/TLS；TLS 传输组件尚未接入 WSS/TURN 监听 |
@@ -61,7 +61,7 @@ RTP 接收 / 解包 → 完整编码帧 → EncodedFrameRouter
 `MediaProcessingServices` 描述组件集合与输出路由；默认工厂只创建对象，实际线程和任务由各服务管理。
 服务启动失败会回滚，停机按依赖顺序排空资源。
 
-房间、成员、媒体会话和发送队列的归属及释放顺序见[资源生命周期](media/endpoint/RESOURCE_LIFECYCLE.md)。
+房间、成员、媒体会话和发送队列的归属及释放顺序见[资源生命周期](#房间与媒体资源生命周期)。
 临时 WebSocket 断开保留成员及媒体等待恢复；退出或结束房间时，先关闭发送与协议，再解除轨道关系和成员身份。
 
 | 目录 | 主要职责 |
@@ -78,6 +78,20 @@ RTP 接收 / 解包 → 完整编码帧 → EncodedFrameRouter
 | `Rtsp/`、`protocol/` | 协议、RTP/RTCP、ICE、WebRTC、TURN 等实现 |
 | `network/`、`utils/` | 网络传输、EventLoop、线程与有界队列 |
 | `config/`、`monitoring/` | 配置快照与运行指标 |
+
+### 房间与媒体资源生命周期
+
+Control 记录会议和房主权限，并签发入房凭证。SFU 在收到 `join` 后绑定当前 WebSocket 与 `Participant`。`Room` 按 `track_id` 记录发布者与订阅关系，发布和订阅各有一个 `WebRtcSessionContext`，共用同一个房间成员身份。[入房信令](server/signaling/RoomSignalHandler.cpp) · [房间索引](Room/Room.h) · [媒体会话资源](server/WebRtcSessionContext.h)
+
+| 操作 | 服务端处理 |
+| --- | --- |
+| WebSocket 临时断开 | 成员进入 `Reconnecting`，回滚未完成的协商，保留可恢复的发布、订阅和轨道 |
+| 在恢复期限内 `resume` | 校验凭证并把原成员绑定到新连接，递增绑定代次，根据会话结果处理 ICE restart |
+| `unpublish` / `unsubscribe` | 关闭对应方向的媒体会话，保留成员和另一方向的会话 |
+| 退出、恢复超时或移除成员 | 清理该成员的发布与订阅会话，释放参与者名额。最后一个成员离开后回收房间分配 |
+| `end_room` | 先退役房间分配，再清理该房间的全部成员和媒体资源 |
+
+`RemoveMediaSession()` 先关闭发送闸门、接收入口和 Pacer，再在房间线程同步停止 ICE、DTLS 和 SRTP。随后撤销房间轨道关系与媒体角色，注销 UDP mux、Endpoint 和发布流。`RemoveSession()` 清理两个媒体方向后再移除成员。单轨取消订阅只关闭该订阅路由和发送器，连接仍可承载其他订阅。账号注销与 SFU 踢人各有独立入口。[关闭顺序](server/signaling/RoomSignalHandler.cpp) · [下行订阅清理](media/endpoint/DownlinkTrackManager.cpp)
 
 ## 集群现状与演进方向
 
@@ -103,6 +117,8 @@ RTP 接收 / 解包 → 完整编码帧 → EncodedFrameRouter
 `node_id` 标识节点，`instance_id` 区分进程实例，`assignment_id` 区分房间分配代次。
 集群节点分配与进程内 Owner 分配是两层职责：前者决定房间在哪个节点，后者决定在哪个执行线程。
 当前使用房间哈希固定 Owner，Owner 内串行，多个 Owner 和媒体 Worker 并行；WebRTC 共用 UDP 收发入口。
+
+客户端信令进入每条 WebSocket 对应的有界请求队列。房间状态变更通过进程内 `EventBus` 通知信令层，房间线程在 `Tick()` 中按版本将更新放进各成员的响应队列。`tracks_changed` 携带当前房间的轨道快照，`participants_changed` 携带房间 ID 和成员版本，详细成员资料通过 `participant` 或 `participants` 查询。[信令通道](server/signaling/SignalSession.h) · [房间事件与通知](server/signaling/RoomSignalHandler.cpp)
 
 后续重点是“单个逻辑房间跨多个 SFU”，先面向少量发布者、大量观众设计。以下为目标结构，尚未实现：
 
@@ -365,12 +381,32 @@ HTTP 适配器复用该日志器，记录启动/停止、关键运行失败和�
 查询参数、正文、Authorization 和 Cookie 不写入日志；尚未写出完整响应头的中止请求状态码为 `null`。
 详细事件、查看和导出命令见 [Docker 日志说明](deploy/cluster/README.md#http-核心日志)。
 
+房间日志记录 Control 建房和入房分配，以及 SFU 成员进退房、重连、媒体会话和轨道变更。
+在 JSON 日志里可以用 `room_id` 和 `assignment_id` 关联 Control 与 SFU，再用 `participant_id`、`connection_id` 或 `session_id` 跟踪具体会话。
+查看 WebSocket 连接和房间版本通知入队时，设置 `PACKETIA_LOG_LEVEL=debug`。
+
+Docker 部署设置 `PACKETIA_HOST_LOG_DIR=/var/log/packetia` 后，Control、SFU A 和 SFU B 分别挂载宿主机的 `control/`、`sfu-a/` 和 `sfu-b/` 子目录，容器内统一使用 `/var/log/packetia`。每次启动创建一个以 UTC 时间戳命名的 `.log` 文件。服务就绪时写入 `process_ready`，建房和轨道日志在相应操作发生时写入。[挂载配置](deploy/cluster/compose.logs.yaml) · [部署步骤](deploy/cluster/README.md#日志格式文件输出与导出)
+
 通过 `PACKETIA_QOS_LOG=1` 开启媒体诊断，配合 JSON 与 INFO 输出，记录下行连接约每秒一次的反馈、
 目标码率、实际发送完成速率与队列快照，以及轨道和探测状态事件。未知指标输出 `null`。
 浏览器示例默认开启，原生与集群入口默认关闭；示例目录中运行 `npm run qos:summary` 可汇总日志。
 字段口径和与浏览器报告的关联方法见[媒体质量诊断日志](docs/media-quality-diagnostics.md)。
 
 ## 近期改动与验证
+
+### 2026-12-07 动态发布轨道、Agent 派发与集群日志
+
+- WebRTC 客户端可发送 `type: "offer"`、现有发布 `session_id` 与新 SDP，在原发布会话里新增、停用或恢复轨道。SDP 提交后按 MID 同步 Endpoint、媒体注册表与房间发布表，保留仍有效的轨道索引和订阅。房间用 `tracks_changed` 推送新列表。订阅轨道集合通过新订阅会话更新。[发布重协商](server/signaling/RoomSignalHandler.cpp) · [媒体注册表](media/core/MediaStreamRegistry.cpp)
+- Control 支持多个回环 gRPC Agent Worker。Worker 定期注册容量和续租，Control 按槽位占用比例派发。创建房间可传 `auto_start_agent`。Worker 退出后房主可以为原房间重试，Control 受理替代派发后清理旧会话，派发失败时保留旧错误。Worker 构建也覆盖纯信令模式。[Worker 配置](#多-worker-派发与建房自动启动) · [会话重试](service/AIService/VoiceAgentService.cpp)
+- Control 与 SFU 增加结构化的房间、成员、重连、轨道及媒体会话日志。使用 `room_id` 和 `assignment_id` 可以关联入房分配与 SFU 成员记录。公网部署支持将进程日志映射到宿主机，按启动时间命名文件。[日志配置](#日志)
+- 下行 `Tick()` 按传输索引遍历各自的订阅，取消订阅时清理对应分组。RTP 扇出把共享包放进 `WorkJob::payload`，让媒体 Worker 的字节预算计入实际载荷，并沿用上游延迟采样时间。TWCC 中同一份报告的普通媒体包共用缺包确认窗口，迟到回执归入首次报告缺包的窗口。完整的丢包报告对带宽估算的接入仍待补齐。[下行管理](media/endpoint/DownlinkTrackManager.cpp) · [RTP 扇出](media/endpoint/SfuEndpoint.cpp) · [TWCC 窗口](media/quality/SendSideController.cpp)
+- SIP 已拆出异步来电事件和应答命令，支持 TCP 入站 `INVITE` 的重复请求、取消、失败响应 ACK 和超时。默认应用拒绝来电并返回 `501`。接听成功和 SIP ↔ WebRTC 媒体桥接属于后续开发。[SIP 应用接口](protocol/sip/SipApplication.h) · [入站事务](protocol/sip/SipSession.cpp)
+
+本机 `Packetia`、`PacketiaControl`、`PacketiaSfu` 和 `PacketiaAgentWorker` 构建通过。选跑的 16 组 CTest 有 15 组通过，覆盖 WebRTC、信令、房间控制、Agent Worker、集群配置、日志与 RTP 输入。`test_weak_network_manual` 内部通过 189/192 项，以下 3 个 TWCC 用例仍失败。
+
+- `SendSideTransportTest.ActualSendAndWireFeedbackShareOneControllerAcrossTracks`
+- `SendSideTransportTest.SequenceWrapAndPartialFeedbackMatchExtendedHistory`
+- `SendSideTransportDiagnostics.ReportsMatchedLostAndRepeatedTwccWithoutDoubleCounting`
 
 ### 2026-12-04 下行探测节奏、反馈维护与语音 Agent
 
@@ -499,7 +535,19 @@ Worker 的 WebSocket 客户端使用 `packetia` 子协议连接该 SFU 并发送
 
 Control 通过 gRPC 双向流 `RunSession` 派发任务，Worker 使用任务里的 JWT 连接 SFU 并回传 `participant_id`。
 Control 结束流的发送方向后，Worker 发起退会并返回终止状态。SFU 移除了 Agent 时，Worker 也会结束流。
-Worker 进程退出时，活动 RPC 会话进入 `failed`，可通过停止接口清理后重新创建。
+Worker 进程退出时，活动 RPC 会话进入 `failed`。房主可在同一房间重新调用创建接口。Control 成功派发替代任务后清理旧会话，派发失败时保留旧会话及错误原因。
+
+#### 多 Worker 派发与建房自动启动
+
+在 Control JSON 中设置 `"voice_agent_worker_registry_enabled": true`。每个 `PacketiaAgentWorker` 使用各自的回环监听端口，
+设置 `PACKETIA_AGENT_CONTROL_URL=http://127.0.0.1:<Control 内部 HTTP 端口>`，并与 Control 共用 `PACKETIA_AGENT_RPC_TOKEN`。
+注册模式和 `voice_agent_worker_address` 固定地址模式二选一。可用 `PACKETIA_AGENT_MAX_SESSIONS` 为每个 Worker 配置 1–128 个会话槽位，默认 128。
+
+Worker 启动后每 2 秒向 Control 续租，6 秒无心跳时退出可派发名单。Control 在租约有效且有空余槽位的 Worker 中选择占用比例最低的一个，
+发起 `RunSession` 时预占槽位，RPC 结束后释放。没有可用 Worker 时，显式创建接口返回 `503 agent_unavailable`。
+
+房主调用 `POST /api/v1/rooms` 时传入 `{"auto_start_agent":true}`，Control 在房间创建成功后尝试派发。
+成功受理时返回 `agent_session.session_id`，可用 `/api/v1/agent-sessions/get` 查询入房结果。派发失败时响应仍返回 `room_id`，并附 `agent_error`，之后可对该房间显式创建 Agent。
 
 #### 提交客服文本
 
@@ -555,7 +603,7 @@ HTTP 业务线程将创建、查询和停止命令投递给 `AgentExecutor`，�
 
 本机 macOS 上 `test_rtp_input`、`webrtc_service`、`webrtc_members`、`webrtc_control`、`webrtc_duplex`、
 `webrtc_audio_controls`、`webrtc_twcc` 共 7 个 CTest 入口通过；本轮未执行公网或容量测试。
-账号注销与已有 SFU 成员清理尚未联动。对象归属、操作差异、关闭顺序及复测命令见[资源生命周期](media/endpoint/RESOURCE_LIFECYCLE.md)。
+账号注销与已有 SFU 成员清理尚未联动。对象归属与关闭顺序见[资源生命周期](#房间与媒体资源生命周期)。
 
 ### 2026-11-23：公网反向代理、HTTP 日志与接口验证
 

@@ -137,12 +137,12 @@ bool SendSideController::OnRtcpPacket(const uint8_t* data, size_t size, uint64_t
             auto feedback = adapter_.Build(report, history_, receive_time_ms);
             diagnostic_totals_.unmatched_twcc_packets_total += report.packets.size() - feedback.packet_feedbacks.size();
 
+            const auto current_window = std::make_shared<MediaLossWindow>();
             std::vector<PacketFeedback> probe_corrections;
             auto& packets = feedback.packet_feedbacks;
             const auto remaining = std::remove_if(packets.begin(), packets.end(), [&](const PacketFeedback& packet) {
                 const auto& sent = packet.sent_packet;
                 const auto sequence = sent.transport_sequence;
-                auto current_window = std::make_shared<MediaLossWindow>();
                 if (sent.is_probe && !packet.received)
                 {
                     return !history_.MarkReportedMissing(sequence);
@@ -153,30 +153,30 @@ bool SendSideController::OnRtcpPacket(const uint8_t* data, size_t size, uint64_t
                     if (!packet.received)
                     {
                         const auto inserted = pending_media_loss_.try_emplace(sequence, PendingMediaLoss{receive_time_ms, current_window});
-                        if(inserted.second)
+                        if (inserted.second)
                         {
                             ++current_window->pending_packets;
                         }
                         return true;
                     }
                     const auto pending = pending_media_loss_.find(sequence);
-                    if(pending == pending_media_loss_.end())
+                    if (pending == pending_media_loss_.end())
                     {
                         ++current_window->report.received_packets;
                     }
                     else
                     {
+                        // A late receipt belongs to the report that first marked this packet missing.
                         const auto window = pending->second.window;
                         pending_media_loss_.erase(pending);
 
                         ++window->report.received_packets;
                         --window->pending_packets;
-                        if(window->pending_packets == 0)
+                        if (window->pending_packets == 0)
                         {
                             ready_media_loss.push_back(window->report);
                         }
                     }
-                    pending_media_loss_.erase(sequence);
                 }
                 const bool is_correction = sent.is_probe && history_.WasReportedMissing(sequence);
                 history_.RemovePacket(sequence);

@@ -151,8 +151,8 @@ bool DownlinkTrackManager::Subscribe(const std::string& id, const ::TrackInfo& s
     if (!source || !destination || !transport || transport->IsClosed()) return false;
     const auto transport_id = transport->Id();
     const auto controller = transport->GetSendSideController();
-    const auto existing = transports_.find(transport_id);
-    if (existing != transports_.end() && existing->second.controller != controller) return false;
+    auto group = transports_.find(transport_id);
+    if (group != transports_.end() && group->second.controller != controller) return false;
     if (source_info.ssrc) route->source_ssrc = source_info.ssrc;
     try
     {
@@ -175,14 +175,15 @@ bool DownlinkTrackManager::Subscribe(const std::string& id, const ::TrackInfo& s
         route->sender->SetRetransmitScheduler(std::move(callbacks.schedule_retransmit));
         subscriptions_.emplace(id, route);
         dispatcher_->AddSenderTrack(route->sender->GetSsrc(), route->sender);
-        if (existing == transports_.end())
+        if (group == transports_.end())
         {
-            auto& group = transports_[transport_id];
-            group.controller = controller;
-            group.transport = transport;
-            group.transport_id = transport_id;
-            if (controller && schedule_) group.observer = controller->AddBudgetObserver(schedule_);
+            group = transports_.try_emplace(transport_id).first;
+            group->second.controller = controller;
+            group->second.transport = transport;
+            group->second.transport_id = transport_id;
+            if (controller && schedule_) group->second.observer = controller->AddBudgetObserver(schedule_);
         }
+        group->second.subscription_ids.push_back(id);
     }
     catch (...)
     {
@@ -206,17 +207,18 @@ bool DownlinkTrackManager::Unsubscribe(const std::string& id)
     const auto transport_id = it->second->transport_id;
     it->second->Close();
     if (dispatcher_) dispatcher_->RemoveSenderTrack(it->second->sender->GetSsrc());
-    subscriptions_.erase(it);
+    // Clear() can pass the map key itself as id. Keep the key alive for cleanup.
+    const auto subscription = subscriptions_.extract(it);
+    const auto& subscription_id = subscription.key();
     const auto group = transports_.find(transport_id);
     if (group != transports_.end())
     {
-        if (group->second.probe_track == id)
+        auto& ids = group->second.subscription_ids;
+        ids.erase(std::remove(ids.begin(), ids.end(), subscription_id), ids.end());
+        if (group->second.probe_track == subscription_id)
             FinishProbe(group->second, NowMs(), ProbeEventType::Aborted);
-        group->second.allocator.Remove(id);
-        const bool retained = std::any_of(subscriptions_.begin(), subscriptions_.end(), [&](const auto& entry) {
-            return entry.second->transport_id == transport_id;
-        });
-        if (!retained)
+        group->second.allocator.Remove(subscription_id);
+        if (ids.empty())
         {
             if (group->second.controller) group->second.controller->RemoveBudgetObserver(group->second.observer);
             transports_.erase(group);
@@ -374,7 +376,8 @@ void DownlinkTrackManager::Tick(uint64_t now_ms, bool force)
     bool refresh_budgets = false;
     for (auto& entry : budgets)
     {
-        if (const auto budget = entry.controller->ProcessIntervalAndGetBudget(now_ms))
+        const auto budget = entry.controller->ProcessIntervalAndGetBudget(now_ms);
+        if (budget)
             entry.budget = *budget;
         else
             refresh_budgets = true;
@@ -395,10 +398,10 @@ void DownlinkTrackManager::Tick(uint64_t now_ms, bool force)
         auto& group = transport->second;
         const auto& budget = entry.budget;
         std::vector<DownlinkDemand> demands;
-        for (const auto& subscription : subscriptions_)
+        demands.reserve(group.subscription_ids.size());
+        for (const auto& id : group.subscription_ids)
         {
-            const auto& route = subscription.second;
-            if (route->transport_id != entry.transport_id) continue;
+            const auto& route = subscriptions_.at(id);
             if (group.path_epoch && group.path_epoch != budget.path_epoch && !route->audio)
             {
                 route->sender->BeginDiscontinuity();
@@ -411,7 +414,7 @@ void DownlinkTrackManager::Tick(uint64_t now_ms, bool force)
                 }
             }
             // Policy-exempt tracks keep flowing, but still reserve their cost.
-            demands.push_back({subscription.first, route->audio || !route->bandwidth_policy.enabled,
+            demands.push_back({id, route->audio || !route->bandwidth_policy.enabled,
                 route->CanDeliver(), route->bandwidth_policy.priority, RequiredBitrate(*route)});
         }
         if (group.path_epoch != budget.path_epoch || group.probe_generation != budget.probe_generation)

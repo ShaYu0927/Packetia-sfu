@@ -1,5 +1,7 @@
 #include "RoomController.h"
 #include "ControlApiUtil.h"
+#include "VoiceAgentService.h"
+#include "logger.h"
 namespace server::meeting
 {
 using namespace control_api;
@@ -39,9 +41,27 @@ service::account::AccountIdentity RoomController::ResolveCaller(const ApiRequest
 protocol::http::HttpResponse RoomController::CreateRoom(const ApiRequest& request) const
 {
     const auto identity = ResolveCaller(request);
-    Fields(request.json, {});
+    Fields(request.json, {"auto_start_agent"});
+    const auto auto_start = request.json.find("auto_start_agent");
+    if (auto_start != request.json.end() && !auto_start->is_boolean()) throw Failure(400, "invalid_request");
     if (auto rejection = policy_->CheckCreateRoom(identity)) return std::move(*rejection);
-    return JsonResponse(201, {{"room_id", meetings_->CreateRoom(identity.user_id)}});
+    const auto room = meetings_->CreateRoom(identity.user_id);
+    LOG_EVENT(BaseLogger::INFO, "room_created", "Meeting room created", {{"room_id", room}});
+    Json response = {{"room_id", room}};
+    if (auto_start != request.json.end() && auto_start->get<bool>())
+    {
+        try
+        {
+            if (!agents_) throw Failure(503, "agent_unavailable");
+            const auto session = agents_->CreateSession(room, identity.user_id);
+            response["agent_session"] = {{"session_id", session.session_id}, {"agent_id", session.agent_id}};
+        }
+        catch (const Failure& error)
+        {
+            response["agent_error"] = error.code;
+        }
+    }
+    return JsonResponse(201, response);
 }
 
 protocol::http::HttpResponse RoomController::SetMemberRole(const ApiRequest& request) const
@@ -65,6 +85,8 @@ protocol::http::HttpResponse RoomController::AdmitRoom(const ApiRequest& request
 
     const auto admission = meetings_->Admit(room, identity.user_id, identity.display_name);
     const auto& route = admission.assignment;
+    LOG_EVENT(BaseLogger::INFO, "room_admission_issued", "Room admission issued",
+        {{"room_id", room}, {"sfu_node_id", route.node.id}, {"assignment_id", route.assignment_id}});
     return JsonResponse(200, {{"room_id", room}, {"node_id", route.node.id}, {"instance_id", route.node.instance},
         {"assignment_id", route.assignment_id}, {"signaling_url", route.node.signaling_url},
         {"token", admission.token}, {"expires_at", admission.expires_at}});
@@ -89,7 +111,10 @@ protocol::http::HttpResponse RoomController::EndRoom(const ApiRequest& request) 
 {
     const auto identity = ResolveCaller(request);
     Fields(request.json, {"room_id"});
-    const auto response = meetings_->EndRoom(String(request.json, "room_id"), identity.user_id);
+    const auto room = String(request.json, "room_id");
+    const auto response = meetings_->EndRoom(room, identity.user_id);
+    LOG_EVENT(BaseLogger::INFO, "room_end_result", "Meeting end request completed",
+        {{"room_id", room}, {"status", response.status}});
     return JsonResponse(response.status, response.body);
 }
 }

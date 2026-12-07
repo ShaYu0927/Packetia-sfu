@@ -15,13 +15,26 @@ namespace
 namespace rpc = packetia::agent::v1;
 using Kind = AgentWorkerEvent::Kind;
 
-class GrpcAgentWorkerClient final : public AgentWorker
+class GrpcAgentWorkerClient final : public AgentWorkerRegistry
 {
+    using Clock = std::chrono::steady_clock;
+
+    struct Worker
+    {
+        explicit Worker(const std::string& address)
+            : stub(rpc::AgentWorker::NewStub(grpc::CreateChannel(address, grpc::InsecureChannelCredentials()))) {}
+
+        const std::unique_ptr<rpc::AgentWorker::Stub> stub;
+        Clock::time_point expires_at;
+        std::size_t capacity = 0;
+        std::size_t reserved = 0;
+    };
+
     class Session final : public grpc::ClientBidiReactor<rpc::SessionJob, rpc::SessionJoined>
     {
     public:
-        Session(GrpcAgentWorkerClient& owner, AgentWorkerJob job, EventHandler handler)
-            : owner_(owner), handler_(std::move(handler))
+        Session(GrpcAgentWorkerClient& owner, std::shared_ptr<Worker> worker, AgentWorkerJob job, EventHandler handler)
+            : worker_(std::move(worker)), owner_(owner), handler_(std::move(handler))
         {
             request_.set_session_id(std::move(job.session_id));
             request_.set_room_id(std::move(job.room_id));
@@ -34,7 +47,7 @@ class GrpcAgentWorkerClient final : public AgentWorker
         void Run()
         {
             context_.AddMetadata(rpc_config::kTokenHeader, owner_.token_);
-            owner_.stub_->async()->RunSession(&context_, this);
+            worker_->stub->async()->RunSession(&context_, this);
             AddHold();
             StartRead(&joined_);
             StartWrite(&request_);
@@ -48,6 +61,8 @@ class GrpcAgentWorkerClient final : public AgentWorker
         }
 
         void Cancel() { context_.TryCancel(); }
+
+        const std::shared_ptr<Worker> worker_;
 
     private:
         void OnWriteDone(bool ok) override
@@ -89,7 +104,7 @@ class GrpcAgentWorkerClient final : public AgentWorker
                 handler_({Kind::Failed, {}, std::move(error)});
             }
             const auto id = request_.session_id();
-            owner_.RemoveSession(id);
+            owner_.RemoveSession(id, status.error_code() == grpc::StatusCode::UNAVAILABLE);
         }
 
         void CloseWrites()
@@ -115,9 +130,10 @@ class GrpcAgentWorkerClient final : public AgentWorker
     };
 
 public:
+    explicit GrpcAgentWorkerClient(std::string token) : token_(std::move(token)) {}
+
     GrpcAgentWorkerClient(const std::string& address, std::string token)
-        : token_(std::move(token)), stub_(rpc::AgentWorker::NewStub(
-            grpc::CreateChannel(address, grpc::InsecureChannelCredentials()))) {}
+        : token_(std::move(token)), fixed_worker_(std::make_shared<Worker>(address)) {}
 
     ~GrpcAgentWorkerClient() override { Stop(); }
 
@@ -144,10 +160,27 @@ public:
     {
         std::lock_guard<std::mutex> lock(mutex_);
         if (!accepting_ || sessions_.count(job.session_id)) return false;
+        const auto worker = fixed_worker_ ? fixed_worker_ : SelectWorker(Clock::now());
+        if (!worker) return false;
         const auto id = job.session_id;
-        auto session = std::make_unique<Session>(*this, std::move(job), std::move(handler));
-        sessions_.emplace(id, std::move(session)).first->second->Run();
+        auto session = std::make_unique<Session>(*this, worker, std::move(job), std::move(handler));
+        const auto inserted = sessions_.emplace(id, std::move(session));
+        ++worker->reserved;
+        inserted.first->second->Run();
         return true;
+    }
+
+    void RenewWorker(const std::string& address, std::size_t capacity) override
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        const auto now = Clock::now();
+        PruneWorkers(now);
+        const auto found = workers_.find(address);
+        if (!capacity && found == workers_.end()) return;
+        auto worker = found == workers_.end() ?
+            workers_.emplace(address, std::make_shared<Worker>(address)).first : found;
+        worker->second->capacity = capacity;
+        worker->second->expires_at = now + rpc_config::kWorkerLease;
     }
 
     void StopSession(const std::string& id) override
@@ -158,18 +191,46 @@ public:
     }
 
 private:
-    void RemoveSession(const std::string& id)
+    void PruneWorkers(Clock::time_point now)
+    {
+        for (auto it = workers_.begin(); it != workers_.end();)
+            if (!it->second->reserved && it->second->expires_at <= now)
+                it = workers_.erase(it);
+            else
+                ++it;
+    }
+
+    std::shared_ptr<Worker> SelectWorker(Clock::time_point now)
+    {
+        PruneWorkers(now);
+        std::shared_ptr<Worker> selected;
+        for (const auto& entry : workers_)
+        {
+            const auto& worker = entry.second;
+            if (worker->expires_at <= now || worker->reserved >= worker->capacity) continue;
+            if (!selected || worker->reserved * selected->capacity < selected->reserved * worker->capacity)
+                selected = worker;
+        }
+        return selected;
+    }
+
+    void RemoveSession(const std::string& id, bool unavailable)
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        sessions_.erase(id);
+        const auto session = sessions_.find(id);
+        const auto& worker = session->second->worker_;
+        --worker->reserved;
+        if (unavailable && !fixed_worker_) worker->expires_at = Clock::now();
+        sessions_.erase(session);
         if (sessions_.empty()) drained_.notify_all();
     }
 
     const std::string token_;
-    const std::unique_ptr<rpc::AgentWorker::Stub> stub_;
+    const std::shared_ptr<Worker> fixed_worker_;
     std::mutex mutex_;
     std::condition_variable drained_;
     std::unordered_map<std::string, std::unique_ptr<Session>> sessions_;
+    std::unordered_map<std::string, std::shared_ptr<Worker>> workers_;
     bool accepting_ = false;
 };
 }
@@ -178,5 +239,10 @@ std::shared_ptr<AgentWorker> MakeGrpcAgentWorkerClient(std::string address)
 {
     rpc_config::RequireLoopbackAddress(address);
     return std::make_shared<GrpcAgentWorkerClient>(address, rpc_config::Token());
+}
+
+std::shared_ptr<AgentWorkerRegistry> MakeGrpcAgentWorkerRegistry(std::string token)
+{
+    return std::make_shared<GrpcAgentWorkerClient>(std::move(token));
 }
 }

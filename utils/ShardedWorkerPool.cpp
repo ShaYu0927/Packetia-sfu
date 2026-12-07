@@ -261,7 +261,9 @@ void ShardedWorkerPool::worker_loop(Worker &worker, std::size_t idx)
 
         monitoring::TaskScope task_metrics(worker.metrics.get(), job.metrics_enqueue_ns,
                                            static_cast<size_t>(job.type));
-        media_latency::WorkerStarted(job.media_trace);
+        // Subscriber jobs already carry the ingress worker timestamp.
+        if (!job.media_trace.worker_ns)
+            media_latency::WorkerStarted(job.media_trace);
 
         if (job.type == WorkType::Function)
         {
@@ -270,6 +272,10 @@ void ShardedWorkerPool::worker_loop(Worker &worker, std::size_t idx)
                 if (job.function)
                 {
                     job.function();
+                }
+                else if (job.handler)
+                {
+                    job.handler(job, nullptr);
                 }
             }
             catch (const std::exception& ex)

@@ -53,6 +53,8 @@ room::TrackPublicationSnapshot Room::TrackSnapshotLocked(const std::string& trac
 void Room::NotifyTrackEvent(const media::MediaEvent& event)
 {
     const auto result = events_.Publish(event);
+    LOG_EVENT(BaseLogger::INFO, "room_track_changed", "Room track changed",
+        {{"room_id", Id()}, {"track_id", event.Meta().track_id}, {"change", event.Name()}});
     if (result.failed) LOG_ERROR("Room event callback failed: room=", info_.room_id,
         "event=", event.Name(), "failed=", result.failed);
 }

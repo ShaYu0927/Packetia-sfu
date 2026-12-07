@@ -1,0 +1,43 @@
+x-file-logging: &file-logging
+  PACKETIA_LOG_MODE: both
+
+x-timestamped-log: &timestamped-log
+  - /bin/sh
+  - -ec
+  - |
+    timestamp=$$(date -u +%Y-%m-%dT%H-%M-%S.%NZ)
+    export PACKETIA_LOG_FILE="/var/log/packetia/$$timestamp.log"
+    exec "$$@"
+  - packetia-log
+
+services:
+  control:
+    entrypoint: *timestamped-log
+    environment:
+      <<: *file-logging
+    volumes:
+      - type: bind
+        source: ${PACKETIA_HOST_LOG_DIR:?Set the host log directory}/control
+        target: /var/log/packetia
+        bind:
+          create_host_path: false
+  sfu-a:
+    entrypoint: *timestamped-log
+    environment:
+      <<: *file-logging
+    volumes:
+      - type: bind
+        source: ${PACKETIA_HOST_LOG_DIR:?Set the host log directory}/sfu-a
+        target: /var/log/packetia
+        bind:
+          create_host_path: false
+  sfu-b:
+    entrypoint: *timestamped-log
+    environment:
+      <<: *file-logging
+    volumes:
+      - type: bind
+        source: ${PACKETIA_HOST_LOG_DIR:?Set the host log directory}/sfu-b
+        target: /var/log/packetia
+        bind:
+          create_host_path: false

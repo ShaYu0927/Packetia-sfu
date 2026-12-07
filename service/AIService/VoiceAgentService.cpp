@@ -64,9 +64,16 @@ AgentSession VoiceAgentService::CreateSessionOnAgent(const std::string& room, co
 {
     meetings_->RequireRoomOwner(room, owner);
     if (!options_.enabled) throw Failure(503, "agent_disabled");
+    std::string failed_session_id;
     for (const auto& entry : sessions_)
-        if (entry.second.room_id == room) throw Failure(409, "agent_already_exists");
-    if (sessions_.size() >= options_.max_sessions) throw Failure(409, "agent_capacity_reached");
+    {
+        if (entry.second.room_id != room) continue;
+        if (entry.second.state != AgentSessionState::Failed) throw Failure(409, "agent_already_exists");
+        failed_session_id = entry.first;
+        break;
+    }
+    if (failed_session_id.empty() && sessions_.size() >= options_.max_sessions)
+        throw Failure(409, "agent_capacity_reached");
 
     AgentSession session;
     session.session_id = cluster::Coordinator::RandomId();
@@ -100,6 +107,7 @@ AgentSession VoiceAgentService::CreateSessionOnAgent(const std::string& room, co
             throw;
         }
     }
+    if (!failed_session_id.empty()) sessions_.erase(failed_session_id);
     return session;
 }
 

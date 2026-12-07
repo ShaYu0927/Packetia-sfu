@@ -9,7 +9,8 @@
 class SipServer : public TcpServer
 {
 public:
-    explicit SipServer(EventLoop* event_loop);
+    explicit SipServer(EventLoop* event_loop, sip::ApplicationHandler application_handler = {},
+                       sip::InviteHandler invite_handler = {});
     ~SipServer() override;
 
 protected:
@@ -17,6 +18,9 @@ protected:
     void RemoveConnection(SOCKET sockfd) override;
 
 private:
+    sip::ApplicationHandler application_handler_;
+    sip::InviteHandler invite_handler_;
+    std::shared_ptr<TaskScheduler> application_scheduler_;
     std::unordered_map<SOCKET, std::shared_ptr<sip::SipSession>> sessions_;
 };
 

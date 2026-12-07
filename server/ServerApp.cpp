@@ -36,6 +36,17 @@ namespace server
 {
 namespace
 {
+sip::ApplicationResponse HandleSipRequest(const sip::ApplicationRequest& request)
+{
+    (void)request;
+    return {200, "OK"};
+}
+
+void HandleSipInvite(sip::InviteEvent event)
+{
+    if (event.type == sip::InviteEventType::Incoming) event.reject({});
+}
+
 service::MediaProcessingServices CreateProcessingServices(
     const service::MediaProcessingFactory& factory,
     const std::shared_ptr<media::EncodedFrameRouter>& input,
@@ -327,7 +338,7 @@ void ServerApp::AddNetworkServices()
     const auto& ip = config_.listen_ip;
     auto* loop = event_loop_.get();
     launcher_.AddIpPortService<RtspServer>(SERVICE_RTSP, ip, config_.rtsp_port, loop, config_.rtsp_auth);
-    launcher_.AddIpPortService<SipServer>(SERVICE_SIP, ip, config_.sip_port, loop);
+    launcher_.AddIpPortService<SipServer>(SERVICE_SIP, ip, config_.sip_port, loop, HandleSipRequest, HandleSipInvite);
     launcher_.AddIpPortService<protocol::rtmp::RtmpServer>(SERVICE_RTMP, ip, config_.rtmp_port, loop);
 
     if (config_.webrtc.enabled)

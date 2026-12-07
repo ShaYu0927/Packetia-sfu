@@ -9,6 +9,8 @@
 #include "AgentController.h"
 #ifdef PACKETIA_AGENT_RPC
 #include "GrpcAgentWorkerClient.h"
+#include "agent/AgentRpcConfig.h"
+#include "ControlApiUtil.h"
 #endif
 #include "LocalAgentWorker.h"
 #include "WebSocketAgentRoomClient.h"
@@ -38,7 +40,7 @@ struct ControlApp::Impl
     {
         const auto config = ReadConfig(path, {"listen_ip", "http_port", "internal_listen_ip", "internal_http_port",
             "account_database", "cluster_database", "registration_enabled", "voice_agent_enabled",
-            "voice_agent_worker_address"});
+            "voice_agent_worker_address", "voice_agent_worker_registry_enabled"});
         service::account::AccountOptions options;
         options.enabled = true;
         options.registration_enabled = config.value("registration_enabled", false);
@@ -50,9 +52,26 @@ struct ControlApp::Impl
         meetings = std::make_shared<service::meeting::MeetingModule>(service::meeting::MeetingModuleOptions{cluster_path, JwtIssuer(), JwtSecret()}, MakeNodeCommandSender(NodeSecrets()));
         service::ai::VoiceAgentService::Options agent_options;
         agent_options.enabled = config.value("voice_agent_enabled", agent_options.enabled);
+#ifdef PACKETIA_AGENT_RPC
+        std::shared_ptr<service::ai::AgentWorkerRegistry> agent_workers;
+        std::string agent_rpc_token;
+#endif
         if (agent_options.enabled)
         {
-            if (config.contains("voice_agent_worker_address"))
+            if (config.value("voice_agent_worker_registry_enabled", false))
+            {
+#ifdef PACKETIA_AGENT_RPC
+                if (config.contains("voice_agent_worker_address"))
+                    throw std::runtime_error("Choose Agent Worker registration or a fixed Worker address");
+                agent_rpc_token = service::ai::rpc_config::Token();
+                agent_workers = service::ai::MakeGrpcAgentWorkerRegistry(agent_rpc_token);
+                agent_options.worker = agent_workers;
+                agent_options.offer_audio_token = true;
+#else
+                throw std::runtime_error("voice_agent_worker_registry_enabled requires PACKETIA_WITH_GRPC");
+#endif
+            }
+            else if (config.contains("voice_agent_worker_address"))
             {
 #ifdef PACKETIA_AGENT_RPC
                 agent_options.worker = service::ai::MakeGrpcAgentWorkerClient(
@@ -67,7 +86,7 @@ struct ControlApp::Impl
         agents = std::make_shared<service::ai::VoiceAgentService>(meetings, agent_options);
         if (!services.Register(monitor) || !services.Register(meetings) || !services.Register(agents))
             throw std::runtime_error("cannot register control services");
-        meeting::RoomController rooms(accounts, meetings, business_policy);
+        meeting::RoomController rooms(accounts, meetings, business_policy, agents);
         NodeController nodes(meetings, NodeSecrets());
         protocol::http::HttpServerOptions http;
         http.enabled = true;
@@ -94,6 +113,23 @@ struct ControlApp::Impl
         http.max_connections = 512;
         api::ApiRouter::Builder internal;
         nodes.RegisterRoutes(internal);
+#ifdef PACKETIA_AGENT_RPC
+        if (agent_workers)
+        {
+            internal.PostJson(service::ai::rpc_config::kRegistrationPath, control_api::Guard(
+                [agent_workers, token = std::move(agent_rpc_token)](const api::ApiRequest& request) {
+                    using namespace control_api;
+                    if (!MatchesCredential(Bearer(request), token)) throw Failure(401, "unauthenticated_agent_worker");
+                    Fields(request.json, {"address", "capacity"});
+                    const auto address = String(request.json, "address");
+                    try { service::ai::rpc_config::RequireLoopbackAddress(address); }
+                    catch (const std::invalid_argument&) { throw Failure(400, "invalid_agent_worker_address"); }
+                    agent_workers->RenewWorker(address,
+                        Number(request.json, "capacity", 0, service::ai::rpc_config::kMaxWorkerSessions));
+                    return JsonResponse(200, {{"lease_seconds", service::ai::rpc_config::kWorkerLease.count()}});
+                }));
+        }
+#endif
         internal_api = std::make_unique<api::ApiServer>(http, internal.Build(http.max_body_bytes),
             std::make_shared<protocol::http::HttpServer>(&loop), 2, 512);
     }

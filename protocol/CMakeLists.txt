@@ -9,6 +9,7 @@ add_library(sip STATIC
     sip/SipMessage.h
     sip/SipParse.cpp
     sip/SipParse.h
+    sip/SipApplication.h
     sip/SipSession.cpp
     sip/SipSession.h
     sip/SipServer.cpp

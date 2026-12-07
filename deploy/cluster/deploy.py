@@ -167,6 +167,8 @@ def compose_command(runtime, values, docker='docker'):
                '--env-file', str(runtime / '.env'), '-f', str(DEPLOY_DIR / 'compose.yaml')]
     if public_host(values):
         command += ['-f', str(DEPLOY_DIR / 'compose.public.yaml')]
+    if values.get('PACKETIA_HOST_LOG_DIR'):
+        command += ['-f', str(DEPLOY_DIR / 'compose.logs.yaml')]
     return command
 
 

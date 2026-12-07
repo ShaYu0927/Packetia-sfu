@@ -79,6 +79,7 @@ if(PACKETIA_WITH_LIBWEBSOCKETS)
     add_library(packetia_cluster_api STATIC cluster/NodeController.cpp cluster/NodeCommandClient.cpp meeting/RoomController.cpp)
     target_include_directories(packetia_cluster_api PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/meeting ${CMAKE_CURRENT_SOURCE_DIR}/cluster)
     target_link_libraries(packetia_cluster_api PUBLIC packetia_account_api packetia_cluster packetia_auth packetia_meeting packetia_control_http)
+    target_link_libraries(packetia_cluster_api PRIVATE packetia_agent_service)
     if(BUILD_TESTING)
         add_executable(test_cluster_api cluster/test/test_cluster_api.cpp)
         target_link_libraries(test_cluster_api PRIVATE packetia_cluster_api GTest::gtest_main)
@@ -93,7 +94,7 @@ if(PACKETIA_WITH_LIBWEBSOCKETS)
         target_link_libraries(PacketiaControl PRIVATE packetia_agent_rpc)
         add_executable(PacketiaAgentWorker cluster/AgentWorkerMain.cpp)
         target_link_libraries(PacketiaAgentWorker PRIVATE packetia_agent_rpc packetia_agent_worker
-            packetia_agent_room_websocket OpenSSL::Crypto LOGGER)
+            packetia_agent_room_websocket packetia_control_http OpenSSL::Crypto LOGGER)
     endif()
     if(PACKETIA_SRTP_AVAILABLE)
         find_package(CURL REQUIRED)
@@ -118,6 +119,11 @@ if(PACKETIA_WITH_LIBWEBSOCKETS)
                         --control $<TARGET_FILE:PacketiaControl> --sfu $<TARGET_FILE:PacketiaSfu>
                         --agent-worker $<TARGET_FILE:PacketiaAgentWorker>)
                     set_tests_properties(AgentWorkerRpcIntegrationTest PROPERTIES TIMEOUT 90)
+                    add_test(NAME AgentWorkerRegistryIntegrationTest COMMAND ${Python3_EXECUTABLE}
+                        ${PROJECT_SOURCE_DIR}/scripts/test_meeting_control.py
+                        --control $<TARGET_FILE:PacketiaControl> --sfu $<TARGET_FILE:PacketiaSfu>
+                        --agent-worker $<TARGET_FILE:PacketiaAgentWorker> --agent-worker-registry)
+                    set_tests_properties(AgentWorkerRegistryIntegrationTest PROPERTIES TIMEOUT 45)
                 endif()
             endif()
         endif()

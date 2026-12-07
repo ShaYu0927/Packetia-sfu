@@ -33,6 +33,8 @@ public:
     ~MediaStreamRegistry();
     static MediaStreamRegistry& Instance();
     bool Register(const MediaStream::Ptr& stream);
+    bool UpdatePublishedTracks(const MediaStream::Ptr& stream, uint64_t endpoint,
+        std::vector<MediaTrackDescription> tracks);
     MediaStream::Ptr FindById(uint32_t id) const;
     MediaStream::Ptr FindByName(const std::string& name, const std::string& scope = {}) const;
     Snapshot GetSnapshot() const;

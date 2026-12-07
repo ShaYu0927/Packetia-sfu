@@ -2,10 +2,12 @@
 #include "WebSocketAgentRoomClient.h"
 #include "agent/AgentRpcConfig.h"
 #include "agent_worker.grpc.pb.h"
+#include "ControlHttpClient.h"
 #include "logger.h"
 #include <grpcpp/grpcpp.h>
 #include <openssl/crypto.h>
 #include <algorithm>
+#include <charconv>
 #include <chrono>
 #include <csignal>
 #include <cstdint>
@@ -26,11 +28,35 @@ namespace ai = service::ai;
 namespace rpc = packetia::agent::v1;
 using Kind = ai::AgentWorkerEvent::Kind;
 
-constexpr std::size_t kMaxSessions = 128;
 constexpr std::size_t kMaxTranscriptBytes = 4096;
 constexpr auto kCustomerSupportTimeout = std::chrono::seconds(5);
 volatile std::sig_atomic_t stopping = 0;
 void StopSignal(int) { stopping = 1; }
+
+unsigned SessionCapacity()
+{
+    const auto* setting = std::getenv("PACKETIA_AGENT_MAX_SESSIONS");
+    if (!setting) return ai::rpc_config::kMaxWorkerSessions;
+    const std::string_view value(setting);
+    unsigned capacity = 0;
+    const auto result = std::from_chars(value.data(), value.data() + value.size(), capacity);
+    if (result.ec != std::errc{} || result.ptr != value.data() + value.size() ||
+        !capacity || capacity > ai::rpc_config::kMaxWorkerSessions)
+        throw std::invalid_argument("PACKETIA_AGENT_MAX_SESSIONS must be between 1 and 128");
+    return capacity;
+}
+
+std::string RegistrationUrl()
+{
+    const auto* setting = std::getenv("PACKETIA_AGENT_CONTROL_URL");
+    if (!setting || !*setting) return {};
+    const std::string_view url(setting);
+    constexpr std::string_view scheme = "http://";
+    if (url.substr(0, scheme.size()) != scheme)
+        throw std::invalid_argument("PACKETIA_AGENT_CONTROL_URL must use http://127.0.0.1:<port>");
+    ai::rpc_config::RequireLoopbackAddress(url.substr(scheme.size()));
+    return std::string(url) + ai::rpc_config::kRegistrationPath;
+}
 
 class WorkerService final : public rpc::AgentWorker::CallbackService,
                             public std::enable_shared_from_this<WorkerService>
@@ -163,9 +189,10 @@ class WorkerService final : public rpc::AgentWorker::CallbackService,
 
 public:
     WorkerService(ai::AgentWorker& worker, std::string token,
-                  std::unique_ptr<rpc::CustomerSupport::Stub> customer_support, bool asr_enabled)
+                  std::unique_ptr<rpc::CustomerSupport::Stub> customer_support, bool asr_enabled,
+                  unsigned capacity)
         : worker_(worker), token_(std::move(token)), customer_support_(std::move(customer_support)),
-          asr_enabled_(asr_enabled) {}
+          asr_enabled_(asr_enabled), capacity_(capacity) {}
 
     void OnTranscript(const std::string& id, uint64_t turn_id, std::string text)
     {
@@ -246,7 +273,7 @@ private:
     grpc::Status Claim(const std::string& id)
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        if (active_.size() >= kMaxSessions)
+        if (active_.size() >= capacity_)
             return {grpc::StatusCode::RESOURCE_EXHAUSTED, "Worker session capacity reached"};
         if (!active_.try_emplace(id).second)
             return {grpc::StatusCode::ALREADY_EXISTS, "Worker session already exists"};
@@ -308,6 +335,7 @@ private:
     const std::string token_;
     const std::unique_ptr<rpc::CustomerSupport::Stub> customer_support_;
     const bool asr_enabled_;
+    const unsigned capacity_;
     std::mutex mutex_;
     std::unordered_map<std::string, ActiveSession> active_;
 };
@@ -327,6 +355,8 @@ int main(int argc, char** argv)
         const std::string address = argc == 2 ? argv[1] : ai::rpc_config::kDefaultAddress;
         ai::rpc_config::RequireLoopbackAddress(address);
         auto token = ai::rpc_config::Token();
+        const auto capacity = SessionCapacity();
+        const auto registration = RegistrationUrl();
         std::unique_ptr<rpc::CustomerSupport::Stub> customer_support;
         if (const auto* target = std::getenv("PACKETIA_CUSTOMER_SUPPORT_ADDRESS"); target && *target)
         {
@@ -354,7 +384,7 @@ int main(int argc, char** argv)
         }
         else room_client = ai::MakeAgentRoomClient();
         auto worker = ai::MakeLocalAgentWorker(std::move(room_client));
-        auto service = std::make_shared<WorkerService>(*worker, std::move(token), std::move(customer_support), asr_enabled);
+        auto service = std::make_shared<WorkerService>(*worker, token, std::move(customer_support), asr_enabled, capacity);
         transcript_service = service;
         if (!worker->Start()) throw std::runtime_error("cannot start Agent room client");
         grpc::ServerBuilder builder;
@@ -366,7 +396,19 @@ int main(int argc, char** argv)
         if (!server) throw std::runtime_error("cannot bind Agent RPC listener");
         logger.Ready(__FILE__, __LINE__);
         logger.flush();
-        while (!stopping) std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        auto next_heartbeat = std::chrono::steady_clock::now();
+        while (!stopping)
+        {
+            const auto now = std::chrono::steady_clock::now();
+            if (!registration.empty() && now >= next_heartbeat)
+            {
+                server::cluster::PostControlJson(registration, token, {{"address", address}, {"capacity", capacity}}, 1000);
+                next_heartbeat = now + ai::rpc_config::kHeartbeatInterval;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        }
+        if (!registration.empty())
+            server::cluster::PostControlJson(registration, token, {{"address", address}, {"capacity", 0}}, 1000);
         server->Shutdown(std::chrono::system_clock::now());
         server->Wait();
         server.reset();
