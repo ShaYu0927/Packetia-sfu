@@ -1,6 +1,7 @@
 #include "ApiRouter.h"
 #include "ApiResponse.h"
 #include "StringUtil.h"
+#include "logger.h"
 
 #include <set>
 #include <stdexcept>
@@ -92,14 +93,20 @@ ApiRouter ApiRouter::Builder::Build(std::size_t max_body_bytes) const
 
 protocol::http::HttpResponse ApiRouter::Dispatch(const protocol::http::HttpRequest& request) const
 {
+    const auto reject = [&](std::uint16_t status, const char* reason, const char* code, const char* message) {
+        LOG_EVENT(status >= 500 ? BaseLogger::ERR : BaseLogger::INFO, "http_api_route_rejected", "HTTP API routing or validation failed",
+            {{"request_id", request.request_id}, {"listen_port", request.listen_port}, {"status", status},
+             {"reason", reason}, {"code", code}});
+        return ErrorResponse(status, code, message);
+    };
     if (request.body.size() > max_body_bytes_)
-        return ErrorResponse(413, "body_too_large", "Request body too large.");
+        return reject(413, "body_limit", "body_too_large", "Request body too large.");
     const auto path = routes_.find(request.path);
-    if (path == routes_.end()) return ErrorResponse(404, "not_found", "API route not found.");
+    if (path == routes_.end()) return reject(404, "path_not_registered", "not_found", "API route not found.");
     const auto route = path->second.find(request.method);
     if (route == path->second.end())
     {
-        auto response = ErrorResponse(405, "method_not_allowed", "Method not allowed.");
+        auto response = reject(405, "method_not_registered", "method_not_allowed", "Method not allowed.");
         std::string allowed;
         for (const auto& method : path->second)
         {
@@ -114,20 +121,20 @@ protocol::http::HttpResponse ApiRouter::Dispatch(const protocol::http::HttpReque
     {
         nlohmann::json body;
         if (route->second.body_mode == BodyMode::Empty && !request.body.empty())
-            return ErrorResponse(400, "invalid_request", "Invalid request.");
+            return reject(400, "unexpected_body", "invalid_request", "Invalid request.");
         if (route->second.body_mode == BodyMode::Json)
         {
-            if (!IsJson(request)) return ErrorResponse(415, "unsupported_media_type", "JSON body required.");
+            if (!IsJson(request)) return reject(415, "content_type", "unsupported_media_type", "JSON body required.");
             try { body = ParseObject(request.body); }
-            catch (const nlohmann::json::exception&) { return ErrorResponse(400, "invalid_request", "Invalid request."); }
-            catch (const std::invalid_argument&) { return ErrorResponse(400, "invalid_request", "Invalid request."); }
+            catch (const nlohmann::json::exception&) { return reject(400, "invalid_json", "invalid_request", "Invalid request."); }
+            catch (const std::invalid_argument&) { return reject(400, "invalid_json", "invalid_request", "Invalid request."); }
         }
         return route->second.handler({request, body});
     }
     catch (...)
     {
         // Never expose storage details, exception messages or credentials.
-        return ErrorResponse(500, "internal_error", "API operation failed.");
+        return reject(500, "handler_exception", "internal_error", "API operation failed.");
     }
 }
 

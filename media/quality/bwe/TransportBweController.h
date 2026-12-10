@@ -21,7 +21,9 @@ class TransportBweController
 {
 public:
     explicit TransportBweController(std::unique_ptr<media::IPacketGroupObserver> groups = {});
-    BweResult OnTransportFeedback(const media::TransportFeedback& feedback);
+    BweResult OnTransportFeedback(const media::TransportFeedback& feedback,
+                                  std::optional<double> loss_rate = std::nullopt);
+    BweResult OnLossReport(BweResult previous, double loss_rate, uint64_t now_ms);
     void SetBitrateConstraints(const media::BitrateConstraints& constraints);
     void SetRtt(uint32_t rtt_ms);
     BweResult ApplyProbeEstimate(BweResult result, uint32_t capacity_bps);

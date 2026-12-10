@@ -235,6 +235,7 @@ TEST_F(HttpIntegration, RepliesFromWorkerAndIgnoresDuplicateReplies)
 
 TEST_F(HttpIntegration, RejectsOversizeAndAmbiguousFramingBeforeBusiness)
 {
+    CapturedLogs logs(server);
     std::atomic<int> dispatched{0};
     options.max_body_bytes = 4;
     ASSERT_TRUE(server.Start(options, [&](HttpRequest, IHttpServer::Respond respond) {
@@ -254,6 +255,10 @@ TEST_F(HttpIntegration, RejectsOversizeAndAmbiguousFramingBeforeBusiness)
         else EXPECT_TRUE(response.empty() || response.find("400") != std::string::npos) << response;
     }
     EXPECT_EQ(dispatched.load(), 0);
+    const auto records = Events(logs.Finish(), "http_request_completed");
+    ASSERT_FALSE(records.empty());
+    EXPECT_EQ(records.front().at("data").at("status"), 413);
+    EXPECT_EQ(records.front().at("data").at("reason"), "request_body_limit");
 }
 
 TEST_F(HttpIntegration, DropsRepliesAfterDisconnectAndRestart)

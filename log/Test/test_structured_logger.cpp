@@ -58,7 +58,7 @@ void Escaping()
     CHECK(!record.at("tid").get<std::string>().empty());
     CHECK(record.at("timestamp").get<std::string>().back() == 'Z');
     const auto text = packetia::logging::FormatRecord(LogFormat::Text, "control", "", "file.cpp", 1, 2, message);
-    CHECK(text.find('\n') == std::string::npos && text.find("service=\"control\"") != std::string::npos);
+    CHECK(text.find('\n') == std::string::npos && text.find("[control") != std::string::npos);
 }
 
 void QueueAndReadiness(const std::filesystem::path& path)
@@ -160,8 +160,14 @@ void TypedEventFields(const std::filesystem::path& path)
     CHECK(data.at("label") == "quote\"\nline" && data.at("event") == "nested");
     CHECK(std::abs(data.at("rate").get<double>() - 123.456789) < 1e-8);
     const auto text = packetia::logging::FormatRecord(LogFormat::Text, "sfu", "node", __FILE__, __LINE__,
-        BaseLogger::INFO, "diagnostic", "qos_sample", {{"label", "a\nb"}});
-    CHECK(text.find('\n') == std::string::npos && text.find("data={") != std::string::npos);
+        BaseLogger::INFO, "diagnostic", "qos_sample", {{"name", "audio-0"}, {"label", "a\nb"}, {"status", 200}});
+    CHECK(text.find('\n') == std::string::npos);
+    CHECK(text.find("[INFO] [sfu node=node]") != std::string::npos);
+    CHECK(text.find("[event=qos_sample] diagnostic name=audio-0 label=\"a\\u000ab\" status=200") != std::string::npos);
+    const auto standalone = packetia::logging::FormatRecord(LogFormat::Text, "packetia", "", __FILE__, __LINE__,
+        BaseLogger::INFO, "PACKETIA_READY", "process_ready");
+    CHECK(standalone.find("[INFO] [packetia]") != std::string::npos);
+    CHECK(standalone.find("[event=process_ready] PACKETIA_READY") != std::string::npos);
 }
 
 void EnvironmentAndFiltering()

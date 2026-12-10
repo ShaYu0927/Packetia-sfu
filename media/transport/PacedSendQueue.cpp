@@ -80,7 +80,7 @@ PacedSendQueue::~PacedSendQueue() { Close(); }
 
 PacedSendQueue::Result PacedSendQueue::Send(Priority priority, const uint8_t* data, std::size_t size,
                                           std::function<bool()> valid, std::function<void()> on_sent,
-                                          std::optional<RtpProbePacing> probe)
+                                          std::optional<RtpProbePacing> probe, std::optional<RtpVideoFrame> frame)
 {
     const auto state = state_;
     const auto lane = static_cast<std::size_t>(priority);
@@ -99,7 +99,7 @@ PacedSendQueue::Result PacedSendQueue::Send(Priority priority, const uint8_t* da
             const auto trace = priority == Priority::Control ? media_latency::SendTrace{} : media_latency::CurrentSend();
             state->queues[lane].push_back({priority, {data, data + size}, std::move(valid),
                                           std::move(on_sent), state->clock(), trace, trace ? media_latency::NowNs() : 0,
-                                          probe});
+                                          probe, frame});
         }
         catch (const std::bad_alloc&) { ++state->rejected; return Result::Full; }
         state->bytes[lane] += size;

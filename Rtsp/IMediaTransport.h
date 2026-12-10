@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <optional>
 #include <utility>
 #include "IMediaPacketSink.h"
 
@@ -38,6 +39,14 @@ struct RtpProbePacing
 {
     int cluster_id;
     double interval_ms;
+};
+
+// SSRC and timestamp identify a video frame within the downstream transport.
+struct RtpVideoFrame
+{
+    uint32_t ssrc;
+    uint32_t timestamp;
+    bool end_of_frame;
 };
 
 /*
@@ -76,7 +85,7 @@ public:
     // through final dispatch. It must be thread-safe and not borrow packet data.
     virtual SendResult SendWithValidity(MediaPacketType type, const uint8_t* data, size_t size,
                                        bool retransmit, std::function<bool()> valid,
-                                       std::function<void()> on_sent = {})
+                                       std::function<void()> on_sent = {}, std::optional<RtpVideoFrame> = {})
     {
         if (valid && !valid()) return SendResult::NotWritable;
         return type == MediaPacketType::Rtp ?

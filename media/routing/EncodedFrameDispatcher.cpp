@@ -66,27 +66,6 @@ void EncodedFrameDispatcher::Dispatch(const media::EncodedFrame::Ptr& frame)
         event.frame = immutable_frame;
         const size_t accepted = publisher_->Publish(event);
         const uint64_t count = published_count_.fetch_add(1) + 1;
-        if (count == 1)
-        {
-            LOG_INFO("[FRAME_SOURCE] encoded frame published, count=", count,
-                     ", endpoint_id=", event.source.endpoint_id,
-                     ", session_id=", event.source.session_id,
-                     ", stream_id=", event.source.stream_id,
-                     ", track_id=", event.source.track_id,
-                     ", ssrc=", event.source.ssrc,
-                     ", media_type=", static_cast<int>(frame->info.media_type),
-                     ", codec=", static_cast<int>(frame->info.codec),
-                     ", bytes=", frame->Size(),
-                     ", accepted_sinks=", accepted);
-        }
-        else if (count % 300 == 0)
-        {
-            LOG_DEBUG("[FRAME_SOURCE] encoded frame published, count=", count,
-                      ", endpoint_id=", event.source.endpoint_id,
-                      ", track_id=", event.source.track_id,
-                      ", bytes=", frame->Size(),
-                      ", accepted_sinks=", accepted);
-        }
     }
     for (const auto& callback : callbacks)
     {

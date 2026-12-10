@@ -245,16 +245,6 @@ bool ServerApp::StopRecording(const config::StreamKey& stream)
     return processing_.recording->StopRecording(stream);
 }
 
-std::vector<service::SegmentInfo> ServerApp::QueryRecordingSegments(const service::SegmentQuery& query) const
-{
-    return processing_.recording->QuerySegments(query);
-}
-
-std::vector<service::RecordedStream> ServerApp::ListRecordedStreams(const std::string& session_id) const
-{
-    return processing_.recording->ListRecordedStreams(session_id);
-}
-
 void ServerApp::SetStreamConfig(config::StreamKey stream, config::StreamOverrides overrides)
 {
     std::lock_guard<std::mutex> lock(lifecycle_mutex_);

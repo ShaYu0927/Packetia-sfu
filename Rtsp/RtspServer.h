@@ -15,6 +15,7 @@ class RtspServer : public TcpServer, public std::enable_shared_from_this<RtspSer
 public:
     RtspServer(EventLoop* event_loop, service::auth::RtspAuthOptions auth = {});
     virtual ~RtspServer();
+    bool Start(std::string ip, uint16_t port) override;
 protected:
     TcpConnection::Ptr OnConnect(SOCKET sockfd) override;
     void RemoveConnection(SOCKET sockfd) override;

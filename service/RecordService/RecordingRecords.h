@@ -23,13 +23,4 @@ struct SegmentInfo {
     std::vector<RecordingTrackInfo> tracks;
     std::string error;
 };
-struct SegmentQuery {
-    std::string session_id, stream_id, recording_id;
-    int64_t from_ms = 0, to_ms = INT64_MAX; // UTC overlap, [from, to).
-    bool completed_only = true;
-    uint32_t limit = 100, offset = 0;
-};
-struct RecordedStream {
-    std::string recording_id, session_id, stream_id;
-};
 } // namespace service

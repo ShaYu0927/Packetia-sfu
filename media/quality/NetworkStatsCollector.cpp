@@ -37,10 +37,10 @@ void NetworkStatsCollector::OnFeedback(const WeakNetFeedback& feedback)
     Sample(jitter_, feedback.jitter_ms, feedback.now_ms);
 }
 
-void NetworkStatsCollector::OnTransportFeedback(uint32_t recv_bitrate_bps, double loss_rate, uint64_t now_ms)
+void NetworkStatsCollector::OnTransportFeedback(uint32_t recv_bitrate_bps, std::optional<double> loss_rate, uint64_t now_ms)
 {
     if (recv_bitrate_bps) Sample(recv_rate_, recv_bitrate_bps, now_ms);
-    if (loss_rate >= 0.0 && loss_rate <= 1.0) Sample(loss_, loss_rate, now_ms);
+    if (loss_rate && *loss_rate >= 0.0 && *loss_rate <= 1.0) Sample(loss_, *loss_rate, now_ms);
 }
 
 void NetworkStatsCollector::OnRttSample(uint32_t rtt_ms, uint64_t now_ms)

@@ -8,6 +8,10 @@ namespace media::transport
 {
 namespace
 {
+/**
+ * @brief 从 `PACKETIA_QOS_PROBE_MAX_TOTAL_BPS` 读取探测期间的总发送速率上限，单位为 bit/s。
+ * @return `NetworkControllerConfig`，环境变量包含有效的非零上限时配置探测控制器工厂。
+ */
 NetworkControllerConfig WebRtcNetworkControllerConfig()
 {
     NetworkControllerConfig config;
@@ -24,6 +28,7 @@ NetworkControllerConfig WebRtcNetworkControllerConfig()
 }
 }
 
+// 保存会话线程的任务接口，并将发送侧控制器初始化为网络不可用。
 WebRtcMediaTransport::WebRtcMediaTransport(uint64_t id, Dispatch dispatch, PacedSendQueue::Schedule schedule)
     : id_(id), dispatch_(std::move(dispatch)), schedule_(std::move(schedule)),
       controller_(std::make_shared<media::SendSideController>(WebRtcNetworkControllerConfig()))
@@ -31,6 +36,7 @@ WebRtcMediaTransport::WebRtcMediaTransport(uint64_t id, Dispatch dispatch, Paced
     controller_->SetNetworkAvailable(false);
 }
 
+// 绑定会话、收集下行音频 SSRC，并创建在会话线程消费的发送队列。
 bool WebRtcMediaTransport::BindSession(const std::shared_ptr<protocol::webrtc::WebRtcSession>& session)
 {
     std::lock_guard<std::mutex> lock(mutex_);
@@ -62,6 +68,7 @@ bool WebRtcMediaTransport::BindSession(const std::shared_ptr<protocol::webrtc::W
     return true;
 }
 
+// 更新路径版本，清空旧路径的待发包，并通知发送侧控制器更新网络状态。
 void WebRtcMediaTransport::OnNetworkPathChanged(const protocol::webrtc::WebRtcNetworkPath& path)
 {
     if (closed_) return;
@@ -77,6 +84,7 @@ void WebRtcMediaTransport::OnNetworkPathChanged(const protocol::webrtc::WebRtcNe
     // Keep track lookup and worker dispatch in the endpoint/application layer.
 }
 
+// 将 WebRTC 会话状态映射为媒体传输状态，优先返回本适配器的关闭状态。
 MediaTransportState WebRtcMediaTransport::State() const noexcept
 {
     if (closed_) return MediaTransportState::Closed;
@@ -94,27 +102,32 @@ MediaTransportState WebRtcMediaTransport::State() const noexcept
     }
 }
 
+// 保存上层收包端的弱引用，供入站 RTP 和 RTCP 分发使用。
 void WebRtcMediaTransport::SetPacketSink(std::weak_ptr<IMediaPacketSink> sink)
 {
     std::lock_guard<std::mutex> lock(mutex_);
     sink_ = std::move(sink);
 }
 
+// 提交普通 RTP 或 RTCP 包，返回发送队列的接收结果。
 SendResult WebRtcMediaTransport::Send(MediaPacketType type, const uint8_t* data, size_t size, bool)
 {
     return SendWithCompletion(type, data, size, {});
 }
 
+// 提交 RTP 包，携带由底层成功发送后触发的回调。
 SendResult WebRtcMediaTransport::SendRtpWithCompletion(const uint8_t* data, size_t size, bool,
                                                         std::function<void()> on_sent)
 {
     return SendWithCompletion(MediaPacketType::Rtp, data, size, std::move(on_sent));
 }
 
+// 校验包头和连接状态，选择 Pacer 队列，并保存发送前检查和随包信息。
 SendResult WebRtcMediaTransport::SendWithCompletion(MediaPacketType type, const uint8_t* data,
                                                      size_t size, std::function<void()> on_sent,
                                                      std::function<bool()> valid,
-                                                     std::optional<RtpProbePacing> probe)
+                                                     std::optional<RtpProbePacing> probe,
+                                                     std::optional<RtpVideoFrame> frame)
 {
     const auto epoch = path_epoch_.load(std::memory_order_acquire);
     if (IsClosed()) return SendResult::Closed;
@@ -130,18 +143,20 @@ SendResult WebRtcMediaTransport::SendWithCompletion(MediaPacketType type, const 
         pacer = pacer_;
         if (type == MediaPacketType::Rtp)
         {
-            const auto ssrc = (uint32_t{data[8]} << 24) | (uint32_t{data[9]} << 16) |
-                (uint32_t{data[10]} << 8) | data[11];
+            const auto ssrc = (uint32_t{data[8]} << 24) | (uint32_t{data[9]} << 16) | (uint32_t{data[10]} << 8) | data[11];
             if (probe) priority = PacedSendQueue::Priority::Probe;
             else priority = audio_ssrcs_.count(ssrc) ? PacedSendQueue::Priority::Audio : PacedSendQueue::Priority::Media;
         }
     }
     if (!pacer) return SendResult::NotWritable;
-    const auto result = pacer->Send(priority, data, size, [weak, epoch, valid = std::move(valid)] {
+    // 包在排队期间可能遇到路径切换或订阅状态变化，发送前重新检查。
+    auto can_send = [weak, epoch, valid = std::move(valid)] {
         const auto current = weak.lock();
-        return current && !current->closed_ && current->path_epoch_.load(std::memory_order_acquire) == epoch &&
-            (!valid || valid());
-    }, std::move(on_sent), probe);
+        if (!current || current->closed_) return false;
+        if (current->path_epoch_.load(std::memory_order_acquire) != epoch) return false;
+        return !valid || valid();
+    };
+    const auto result = pacer->Send(priority, data, size, std::move(can_send), std::move(on_sent), probe, frame);
     switch (result)
     {
         case PacedSendQueue::Result::Accepted: return SendResult::Ok;
@@ -150,14 +165,16 @@ SendResult WebRtcMediaTransport::SendWithCompletion(MediaPacketType type, const 
     }
 }
 
+// 入队前检查上层发送条件，并将同一检查和可选帧标记随包传给 Pacer。
 SendResult WebRtcMediaTransport::SendWithValidity(MediaPacketType type, const uint8_t* data, size_t size,
                                                  bool, std::function<bool()> valid,
-                                                 std::function<void()> on_sent)
+                                                 std::function<void()> on_sent, std::optional<RtpVideoFrame> frame)
 {
     if (valid && !valid()) return SendResult::NotWritable;
-    return SendWithCompletion(type, data, size, std::move(on_sent), std::move(valid));
+    return SendWithCompletion(type, data, size, std::move(on_sent), std::move(valid), {}, frame);
 }
 
+// 提交探测 RTP 包，携带探测轮次和发包间隔。
 SendResult WebRtcMediaTransport::SendProbeRtp(const uint8_t* data, size_t size, RtpProbePacing probe,
                                             std::function<bool()> valid, std::function<void()> on_sent)
 {
@@ -165,6 +182,7 @@ SendResult WebRtcMediaTransport::SendProbeRtp(const uint8_t* data, size_t size, 
     return SendWithCompletion(MediaPacketType::Rtp, data, size, std::move(on_sent), std::move(valid), probe);
 }
 
+// 读取 Pacer 的队列快照，会话尚未绑定时返回默认统计值。
 PacedSendQueue::Stats WebRtcMediaTransport::GetPacerStats() const
 {
     std::shared_ptr<PacedSendQueue> pacer;
@@ -172,6 +190,7 @@ PacedSendQueue::Stats WebRtcMediaTransport::GetPacerStats() const
     return pacer ? pacer->GetStats() : PacedSendQueue::Stats{};
 }
 
+// 校验入站包，将 RTCP 先交给发送侧控制器处理，再向上层分发有效包。
 MediaPacketIngressResult WebRtcMediaTransport::OnMediaPacket(ReceivedMediaPacket packet)
 {
     if (IsClosed()) return MediaPacketIngressResult::Closed;
@@ -187,6 +206,7 @@ MediaPacketIngressResult WebRtcMediaTransport::OnMediaPacket(ReceivedMediaPacket
     return sink ? sink->OnMediaPacket(std::move(packet)) : MediaPacketIngressResult::Closed;
 }
 
+// 关闭发送队列、解除收包绑定，并向会话线程投递停止任务。
 void WebRtcMediaTransport::Close()
 {
     if (closed_.exchange(true)) return;

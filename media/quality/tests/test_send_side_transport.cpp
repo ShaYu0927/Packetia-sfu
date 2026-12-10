@@ -113,6 +113,46 @@ std::vector<uint8_t> Rr(uint32_t ssrc, uint8_t lost = 64)
 }
 }
 
+TEST(SendSideTransportTest, SamplesACompleteVideoFrameAcrossTwccReports)
+{
+    media::SendSideController controller;
+    for (uint16_t sequence = 99; sequence <= 102; ++sequence)
+    {
+        media::PacketSendInfo packet;
+        packet.ssrc = 42;
+        packet.rtp_sequence = sequence;
+        packet.transport_sequence = sequence;
+        packet.size_bytes = 1200;
+        packet.video_frame_timestamp = sequence == 99 ? 9000 : 12000;
+        packet.video_frame_end = sequence == 99 || sequence == 102;
+        packet.send_time_ms = 900 + sequence;
+        packet.send_time_us = packet.send_time_ms * 1000;
+        controller.OnPacketSent(packet);
+    }
+
+    const auto first_report = Twcc(100, {true, false, true});
+    ASSERT_TRUE(controller.OnRtcpPacket(first_report.data(), first_report.size(), 1030));
+    EXPECT_FALSE(controller.GetDiagnostics(1030).frame_bandwidth_bps);
+
+    const auto late_report = Twcc(101, {true}, 1, 60);
+    ASSERT_TRUE(controller.OnRtcpPacket(late_report.data(), late_report.size(), 1040));
+    const auto diagnostics = controller.GetDiagnostics(1040);
+    ASSERT_TRUE(diagnostics.frame_bandwidth_bps && diagnostics.frame_bandwidth_sample);
+    EXPECT_DOUBLE_EQ(*diagnostics.frame_bandwidth_bps, 2'880'000.0);
+    const auto& frame = *diagnostics.frame_bandwidth_sample;
+    EXPECT_EQ(frame.ssrc, 42u);
+    EXPECT_EQ(frame.rtp_timestamp, 12000u);
+    EXPECT_EQ(frame.size_bytes, 3600u);
+    EXPECT_EQ(frame.first_send_us, 1'000'000);
+    EXPECT_EQ(frame.last_receive_us, 84'000);
+    EXPECT_EQ(frame.min_one_way_delay_us, -926'000);
+    EXPECT_EQ(frame.duration_us, 10'000);
+
+    controller.OnNetworkRouteChanged();
+    EXPECT_FALSE(controller.GetDiagnostics(1041).frame_bandwidth_bps);
+    EXPECT_FALSE(controller.GetDiagnostics(1041).frame_bandwidth_sample);
+}
+
 TEST(SendSideTransportTest, ActualSendAndWireFeedbackShareOneControllerAcrossTracks)
 {
     auto transport = std::make_shared<FeedbackTransport>();
@@ -137,9 +177,16 @@ TEST(SendSideTransportTest, ActualSendAndWireFeedbackShareOneControllerAcrossTra
     const auto feedback = Twcc(0, {true, false});
     transport->Feedback(feedback);
     EXPECT_EQ(updates, 1);
-    EXPECT_DOUBLE_EQ(controller->GetNetworkState().target_rate.estimate.loss_rate, 0.5);
-    transport->Feedback(feedback);
+    EXPECT_DOUBLE_EQ(controller->GetNetworkState().target_rate.estimate.loss_rate, 0.0);
+    const auto initial_target = controller->GetBandwidthBudget().target_bps;
+    transport->Feedback(feedback, 2050);
     EXPECT_EQ(updates, 1);
+    EXPECT_TRUE(controller->ProcessIntervalAndGetBudget(2099));
+    EXPECT_FALSE(controller->ProcessIntervalAndGetBudget(2100));
+    EXPECT_EQ(updates, 2);
+    EXPECT_DOUBLE_EQ(controller->GetNetworkState().target_rate.estimate.loss_rate, 0.5);
+    EXPECT_LT(controller->GetBandwidthBudget().target_bps, initial_target);
+    EXPECT_EQ(controller->GetBandwidthBudget().measured_at_ms, 2000U);
     auto other = std::make_shared<FeedbackTransport>(2);
     other->Feedback(feedback);
     EXPECT_FALSE(other->GetSendSideController()->GetNetworkState().HasUpdates());
@@ -183,6 +230,8 @@ TEST(SendSideTransportTest, SequenceWrapAndPartialFeedbackMatchExtendedHistory)
     transport->Feedback(Twcc(65535, {true, true}));
     EXPECT_EQ(updates, 1);
     transport->Feedback(Twcc(0, {true, false}));
+    EXPECT_EQ(updates, 1);
+    controller->OnProcessInterval(2100);
     EXPECT_EQ(updates, 2);
     EXPECT_DOUBLE_EQ(controller->GetNetworkState().target_rate.estimate.loss_rate, 1.0);
 }
@@ -468,8 +517,68 @@ TEST(SendSideTransportDiagnostics, ReportsMatchedLostAndRepeatedTwccWithoutDoubl
     EXPECT_EQ(diagnostic.matched_feedback_packets_total, 2U);
     EXPECT_EQ(diagnostic.received_feedback_packets_total, 1U);
     EXPECT_EQ(diagnostic.unmatched_twcc_packets_total, 2U);
+    EXPECT_EQ(diagnostic.confirmed_media_lost_packets_total, 1U);
+    EXPECT_EQ(diagnostic.controller.twcc_time_ms, 1100U);
     EXPECT_STREQ(diagnostic.controller.feedback_source, "twcc");
-    EXPECT_DOUBLE_EQ(*diagnostic.controller.loss_rate, 0.5);
+    EXPECT_DOUBLE_EQ(diagnostic.controller.loss_rate.value_or(-1), 0.5);
+}
+
+TEST(SendSideTransportDiagnostics, LateMediaReceiptSharesOriginalLossWindow)
+{
+    media::SendSideController controller;
+    for (int sequence = 0; sequence < 3; ++sequence)
+    {
+        media::PacketSendInfo packet;
+        packet.transport_sequence = sequence;
+        packet.send_time_ms = 1000 + sequence * 10;
+        packet.size_bytes = 1200;
+        controller.OnPacketSent(packet);
+    }
+
+    const auto first = Twcc(0, {true, false, false});
+    const auto correction = Twcc(1, {true, false}, 2);
+    ASSERT_TRUE(controller.OnRtcpPacket(first.data(), first.size(), 1100));
+    ASSERT_TRUE(controller.OnRtcpPacket(correction.data(), correction.size(), 1199));
+    EXPECT_DOUBLE_EQ(controller.GetDiagnostics(1199).controller.loss_rate.value_or(-1), 0.0);
+
+    controller.OnProcessInterval(1200);
+    controller.OnProcessInterval(1300);
+    const auto diagnostic = controller.GetDiagnostics(1300);
+    EXPECT_EQ(diagnostic.matched_feedback_packets_total, 3U);
+    EXPECT_EQ(diagnostic.received_feedback_packets_total, 2U);
+    EXPECT_EQ(diagnostic.confirmed_media_lost_packets_total, 1U);
+    EXPECT_EQ(diagnostic.controller.twcc_time_ms, 1199U);
+    EXPECT_DOUBLE_EQ(diagnostic.controller.loss_rate.value_or(-1), 1.0 / 3.0);
+}
+
+TEST(SendSideTransportDiagnostics, FullyRepairedWindowAndRouteChangeLeaveNoPendingLoss)
+{
+    media::SendSideController controller;
+    media::PacketSendInfo packet;
+    packet.transport_sequence = 0;
+    packet.send_time_ms = 1000;
+    packet.size_bytes = 1200;
+    controller.OnPacketSent(packet);
+
+    const auto missing = Twcc(0, {false});
+    const auto received = Twcc(0, {true});
+    ASSERT_TRUE(controller.OnRtcpPacket(missing.data(), missing.size(), 1100));
+    EXPECT_FALSE(controller.GetNetworkState().HasUpdates());
+    ASSERT_TRUE(controller.OnRtcpPacket(received.data(), received.size(), 1199));
+    controller.OnProcessInterval(1200);
+    EXPECT_DOUBLE_EQ(controller.GetDiagnostics(1200).controller.loss_rate.value_or(-1), 0.0);
+
+    packet.transport_sequence = 1;
+    packet.send_time_ms = 1210;
+    controller.OnPacketSent(packet);
+    const auto next_missing = Twcc(1, {false});
+    ASSERT_TRUE(controller.OnRtcpPacket(next_missing.data(), next_missing.size(), 1230));
+    controller.OnNetworkRouteChanged();
+    controller.OnProcessInterval(1330);
+    const auto diagnostic = controller.GetDiagnostics(1330);
+    EXPECT_FALSE(diagnostic.controller.feedback_valid);
+    EXPECT_EQ(diagnostic.confirmed_media_lost_packets_total, 0U);
+    EXPECT_EQ(diagnostic.matched_feedback_packets_total, 1U);
 }
 
 TEST(SendSideTransportDiagnostics, LateProbeReceiptRepairsClusterWithoutAddingAnotherBweSample)

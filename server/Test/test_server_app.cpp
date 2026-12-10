@@ -71,9 +71,6 @@ public:
     { last_stream = stream; ++recording_starts; return state == service::ServiceState::Running; }
     bool StopRecording(const config::StreamKey& stream) override
     { last_stream = stream; ++recording_stops; return true; }
-    std::vector<service::SegmentInfo> QuerySegments(const service::SegmentQuery&) const override { return {}; }
-    std::vector<service::RecordedStream> ListRecordedStreams(const std::string& session_id) const override
-    { return {{"injected-recording", session_id, "camera"}}; }
     void RefreshStreamPolicies() override { ++refreshes; }
 
     service::ServiceState state = service::ServiceState::Created;
@@ -120,7 +117,6 @@ TEST(MediaProcessingServicesTest, CanControlAndDrainLocalServicesWithoutNetworkS
         EXPECT_FALSE(settings->Allows(config::Feature::Recording, stream));
         ASSERT_TRUE(processing.recording->StartRecording(stream));
         EXPECT_TRUE(settings->Allows(config::Feature::Recording, stream));
-        EXPECT_TRUE(processing.recording->ListRecordedStreams(stream.session_id).empty());
         lifecycle.StopAll();
         EXPECT_EQ(input->GetStats().active_subscriptions, 0u);
         EXPECT_FALSE(processing.recording->StartRecording(stream));
@@ -246,9 +242,6 @@ TEST_F(ServerAppTest, InjectedProcessingUsesApplicationDependenciesAndLifecycle)
     ASSERT_TRUE(app.StopRecording(stream));
     EXPECT_EQ(recording->recording_stops, 1);
     EXPECT_EQ(recording->last_stream.stream_id, stream.stream_id);
-    const auto recordings = app.ListRecordedStreams(stream.session_id);
-    ASSERT_EQ(recordings.size(), 1u);
-    EXPECT_EQ(recordings.front().recording_id, "injected-recording");
 
     config::StreamOverrides overrides;
     overrides.ai = false;

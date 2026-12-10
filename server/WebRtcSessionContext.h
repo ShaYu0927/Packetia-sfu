@@ -3,6 +3,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -36,12 +37,25 @@ struct WebRtcSessionContext
     std::shared_ptr<media::MediaStream> media_stream;
     std::shared_ptr<room::ParticipantSession> room_binding;
 
-    std::string pending_offer_id;
-    uint64_t negotiation_deadline_ms = 0;
-    bool endpoint_registered = false;
-    bool room_managed = false;
+    std::string pending_offer_id;           /* pending offer id */
+    uint64_t negotiation_deadline_ms = 0;   /* negotiation deadline in milliseconds */
+    bool endpoint_registered = false;       /* endpoint registered */
+    bool room_managed = false;              /* room managed */
     bool subscriber = false;
     bool capacity_reserved = false;
+    bool sdp_revisioned = false;
+    uint64_t sdp_revision = 0;              /* 当前生效的 SDP 协商版本 */
+    struct CompletedOffer
+    {
+        std::string request_id;
+        uint64_t base_revision;
+        bool ice_restart;
+        std::string offer;
+        std::string answer;
+    };
+    // 只保留产生当前版本的客户端协商结果，供原请求重发。
+    std::optional<CompletedOffer> completed_offer;
+
     // 仅记录本次媒体创建的房间资源，失败回滚不得移除已有参与者。
     std::vector<std::string> room_tracks;
     std::vector<std::string> room_subscriptions;

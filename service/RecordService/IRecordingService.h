@@ -1,7 +1,6 @@
 #pragma once
 
 #include "IService.h"
-#include "RecordingRecords.h"
 
 namespace config { struct StreamKey; }
 
@@ -15,8 +14,6 @@ public:
     // Start admits future media; Stop drains admitted frames and finalizes files.
     virtual bool StartRecording(const config::StreamKey& stream) = 0;
     virtual bool StopRecording(const config::StreamKey& stream) = 0;
-    virtual std::vector<SegmentInfo> QuerySegments(const SegmentQuery& query) const = 0;
-    virtual std::vector<RecordedStream> ListRecordedStreams(const std::string& session_id) const = 0;
     virtual void RefreshStreamPolicies() = 0;
 };
 

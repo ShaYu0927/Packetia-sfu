@@ -7,8 +7,6 @@
 namespace service::account
 {
 
-// ASCII identifiers are case-insensitive. Only surrounding ASCII spaces are
-// stripped; Unicode display names remain independent of login identifiers.
 inline bool NormalizeLogin(std::string_view input, std::string& output)
 {
     if (input.size() > 256) return false;
@@ -56,8 +54,7 @@ inline bool ValidDisplayName(std::string_view text)
 
 inline bool ValidPasswordInput(std::string_view password)
 {
-    return !password.empty() && password.size() <= 4096 &&
-           password.find('\0') == std::string_view::npos;
+    return !password.empty() && password.size() <= 4096 && password.find('\0') == std::string_view::npos;
 }
 
 inline AccountError SessionValidity(const StoredSession& snapshot, int64_t now)

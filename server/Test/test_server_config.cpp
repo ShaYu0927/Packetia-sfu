@@ -207,8 +207,8 @@ void StreamConfiguration() {
     auto unsliced = config::AppConfig::FromJson(R"({"recording":{"segment_ms":0,"discovery_ms":0}})");
     Check(unsliced.recording.segment_ms == 0 && unsliced.recording.discovery_ms == 0, "zero timing options must preserve recorder semantics");
     auto sliced = config::AppConfig::FromJson(R"({"recording":{"segment_ms":1000,"reorder_ms":50,"index_path":"index/recordings.sqlite"}})");
-    Check(sliced.recording.segment_ms == 1000 && sliced.recording.reorder_ms == 50 &&
-          sliced.recording.index_path == "index/recordings.sqlite", "segment/index configuration was not applied");
+    Check(sliced.recording.segment_ms == 1000 && sliced.recording.reorder_ms == 50,
+          "segment configuration with legacy index_path was not applied");
     auto rtc = config::AppConfig::FromJson(R"({"webrtc":{"enabled":true,"public_ip":"192.0.2.1","api_keys":{"test-key":"test-only-secret-with-32-bytes-minimum"},"max_sessions":12}})");
     Check(rtc.webrtc.enabled && rtc.webrtc.public_ip == "192.0.2.1" &&
           rtc.webrtc.api_keys.at("test-key") == "test-only-secret-with-32-bytes-minimum" && rtc.webrtc.max_sessions == 12,

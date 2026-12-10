@@ -4,6 +4,14 @@
 #include <limits>
 #include <utility>
 
+namespace
+{
+int64_t RateControlTime(uint64_t now_ms)
+{
+    return static_cast<int64_t>(std::min<uint64_t>(now_ms, std::numeric_limits<int64_t>::max()));
+}
+}
+
 TransportBweController::TransportBweController(std::unique_ptr<media::IPacketGroupObserver> groups)
     : group_observer_(groups ? std::move(groups) : std::make_unique<media::PacketGroupObserver>())
 {
@@ -34,7 +42,8 @@ void TransportBweController::Reset()
     last_delay_trend_ms_ = 0.0;
 }
 
-BweResult TransportBweController::OnTransportFeedback(const media::TransportFeedback& feedback)
+BweResult TransportBweController::OnTransportFeedback(const media::TransportFeedback& feedback,
+                                                      std::optional<double> loss_rate)
 {
     /* 分组观察算法 */
     group_observation_ = group_observer_->OnFeedback(feedback,
@@ -91,16 +100,26 @@ BweResult TransportBweController::OnTransportFeedback(const media::TransportFeed
     if (group_observation_.usage) usage = *group_observation_.usage;
     if (group_observation_.receive_bitrate_bps)
         incoming_bitrate_bps = *group_observation_.receive_bitrate_bps;
-    const double loss = group_observation_.loss_rate && std::isfinite(*group_observation_.loss_rate) ?
+    const double packet_loss = group_observation_.loss_rate && std::isfinite(*group_observation_.loss_rate) ?
         std::clamp(*group_observation_.loss_rate, 0.0, 1.0) : feedback.LossRate();
     BweResult result = bitrate_controller_.Update(usage,
                                                   incoming_bitrate_bps,
-                                                  loss,
-                                                  static_cast<int64_t>(std::min<uint64_t>(feedback.feedback_time_ms,
-                                                      std::numeric_limits<int64_t>::max())));
+                                                  loss_rate.value_or(packet_loss),
+                                                  RateControlTime(feedback.feedback_time_ms));
     result.delay_trend_ms = group_observation_.delay_trend_ms && std::isfinite(*group_observation_.delay_trend_ms) ?
         *group_observation_.delay_trend_ms : trend_detector_.effective_trend_ms();
     last_delay_trend_ms_ = result.delay_trend_ms;
+    NotifyBweResult(result);
+    return result;
+}
+
+BweResult TransportBweController::OnLossReport(BweResult previous, double loss_rate, uint64_t now_ms)
+{
+    // A completed loss window supplies no new throughput or delay sample.
+    BweResult result = bitrate_controller_.Update(BandwidthUsage::kNormal, 0, loss_rate, RateControlTime(now_ms));
+    result.usage = previous.usage;
+    result.delay_trend_ms = previous.delay_trend_ms;
+    result.incoming_bitrate_bps = previous.incoming_bitrate_bps;
     NotifyBweResult(result);
     return result;
 }

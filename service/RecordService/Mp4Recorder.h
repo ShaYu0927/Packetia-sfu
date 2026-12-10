@@ -11,7 +11,7 @@ namespace service
 {
 
 // One stream's segment lifecycle. The dispatcher exclusively owns this object
-// on one worker; Mp4Writer handles only muxing, RecordingCatalog only indexing.
+// on one worker; Mp4Writer handles muxing.
 class Mp4Recorder final : public IRecorder
 {
 public:
@@ -35,7 +35,6 @@ private:
     void Drain(uint64_t now, bool force);
     bool OpenSegment(int64_t origin_us);
     bool FinalizeSegment();
-    void Store();
     void EmitEvent(RecordingEventType type, RecordingSessionState state, const std::string& error = {});
     void Open();
     std::multimap<std::pair<int64_t, int>, PendingFrame> pending_;

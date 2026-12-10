@@ -643,33 +643,38 @@ std::string RtspRequest::HandleCmdSetup(RtspRequestInfo& req, const SetupTranspo
 {
     last_setup_endpoint_id_ = 0;
     last_setup_rtp_channel_ = last_setup_rtcp_channel_ = 0;
+    last_setup_failure_ = "";
+    const auto reject = [&](const char* status, const char* reason) {
+        last_setup_failure_ = reason;
+        return BuildStatusResponse(req.cseq, status);
+    };
     RtspTransport transport;
     if (!rtsp::RtspUtil::ParseTransport(req.GetHeader("transport"), transport) ||
         transport.multicast || transport.rtcp_mux)
-        return BuildStatusResponse(req.cseq, "461 Unsupported Transport");
+        return reject("461 Unsupported Transport", "transport_header");
     const bool tcp = transport.lower_transport == "TCP";
     if ((tcp && (transport.interleaved_rtp < 0 || transport.interleaved_rtcp < 0 ||
                  transport.client_rtp_port >= 0)) ||
         (!tcp && (transport.client_rtp_port <= 0 || transport.client_rtcp_port <= 0 ||
                   transport.interleaved_rtp >= 0 || !factory)))
-        return BuildStatusResponse(req.cseq, "461 Unsupported Transport");
+        return reject("461 Unsupported Transport", "transport_parameters");
 
     const auto suffix = rtsp::RtspUtil::GetSuffixFromSetupUrl(req.url);
     // 推流只能使用本连接声明的媒体描述，不能接管其他连接的同名流。
     if (!media_session || media_session->GetRtspSuffix() != suffix)
-        return BuildStatusResponse(req.cseq, "404 Not Found");
+        return reject("404 Not Found", "publication_not_found");
     const auto track = media_session->GetTrackDescription(req.GetControlFromUrl());
-    if (!track) return BuildStatusResponse(req.cseq, "404 Not Found");
+    if (!track) return reject("404 Not Found", "track_not_found");
     const int track_id = track->getTrackIndex();
     if (!media_session->Register())
-        return BuildStatusResponse(req.cseq, "455 Method Not Valid in This State");
+        return reject("455 Method Not Valid in This State", "publication_registration");
     if (media_session->GetMediaStream()->FindEndpointByTrack(track_id) != 0)
-        return BuildStatusResponse(req.cseq, "455 Method Not Valid in This State");
+        return reject("455 Method Not Valid in This State", "track_already_bound");
 
     auto endpoint = std::dynamic_pointer_cast<media::SfuEndpoint>(
         utils::EndpointManager::Instance().Find(media_endpoint_id_));
     if (endpoint && setup_media_session_id_ != media_session->GetId())
-        return BuildStatusResponse(req.cseq, "455 Method Not Valid in This State");
+        return reject("455 Method Not Valid in This State", "endpoint_session_mismatch");
     const bool new_endpoint = !endpoint;
     const auto endpoint_id = endpoint ? endpoint->Id() : utils::EndpointBase::NextEndpointId();
     const auto media_track_id = std::to_string(track_id);
@@ -680,9 +685,9 @@ std::string RtspRequest::HandleCmdSetup(RtspRequestInfo& req, const SetupTranspo
         source.media_stream_id = media_session->GetId();
         endpoint = std::make_shared<media::SfuEndpoint>(
             endpoint_id, track, source, media_session->GetMediaStream()->GetFramePublisher());
-        if (!endpoint->Start()) return BuildStatusResponse(req.cseq, "500 Internal Server Error");
+        if (!endpoint->Start()) return reject("500 Internal Server Error", "endpoint_start");
     } else if (!endpoint->AddPublishedTrack(media_track_id, track)) {
-        return BuildStatusResponse(req.cseq, "455 Method Not Valid in This State");
+        return reject("455 Method Not Valid in This State", "endpoint_add_track");
     }
     const auto rollback = [&] {
         endpoint->RemovePublishedTrack(media_track_id, false);
@@ -690,17 +695,17 @@ std::string RtspRequest::HandleCmdSetup(RtspRequestInfo& req, const SetupTranspo
     };
     if (factory && !factory(endpoint_id, transport)) {
         rollback();
-        return BuildStatusResponse(req.cseq, "461 Unsupported Transport");
+        return reject("461 Unsupported Transport", "transport_create");
     }
     if (!tcp && (transport.server_rtp_port <= 0 || transport.server_rtp_port > 65535 ||
                  transport.server_rtcp_port <= 0 || transport.server_rtcp_port > 65535 ||
                  transport.server_rtp_port == transport.server_rtcp_port)) {
         rollback();
-        return BuildStatusResponse(req.cseq, "500 Internal Server Error");
+        return reject("500 Internal Server Error", "invalid_server_ports");
     }
     if (new_endpoint && !utils::EndpointManager::Instance().Add(endpoint)) {
         rollback();
-        return BuildStatusResponse(req.cseq, "500 Internal Server Error");
+        return reject("500 Internal Server Error", "endpoint_registration");
     }
 
     const bool bound = media_session->BindTrackEndpoint(track_id, endpoint_id,
@@ -711,7 +716,7 @@ std::string RtspRequest::HandleCmdSetup(RtspRequestInfo& req, const SetupTranspo
             media_session->UnbindTrackEndpoint(endpoint_id);
             utils::EndpointManager::Instance().Remove(endpoint_id);
         }
-        return BuildStatusResponse(req.cseq, "500 Internal Server Error");
+        return reject("500 Internal Server Error", "track_bind");
     }
 
     last_setup_endpoint_id_ = endpoint_id;

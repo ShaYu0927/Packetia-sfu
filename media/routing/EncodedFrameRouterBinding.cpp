@@ -15,7 +15,8 @@ EncodedFrameRouter::SubscribeResult EncodedFrameRouter::TrySubscribe(
     std::shared_ptr<IEncodedFrameSink> sink, MediaTrackRef track, MediaStreamRegistry& registry,
     std::string name, std::function<void()> on_close)
 {
-    if (!sink || !track.Valid() || name.empty()) return {SubscribeStatus::Invalid, 0};
+    if (!sink || !track.Valid() || name.empty())
+        return {SubscribeStatus::Invalid, 0};
     auto consumer = registry.AttachConsumer(track, std::move(name), std::move(on_close));
     if (!consumer) return {SubscribeStatus::SourceRejected, 0};
     try

@@ -263,7 +263,9 @@ AppConfig AppConfig::FromJson(const std::string& text) {
                          "discovery_ms", "idle_timeout_ms", "segment_ms", "reorder_ms", "index_path", "worker_count",
                          "max_stream_queue_frames", "max_stream_queue_bytes"});
         if (recording.contains("directory")) config.recording.directory = recording.at("directory").get<std::string>();
-        if (recording.contains("index_path")) config.recording.index_path = recording.at("index_path").get<std::string>();
+        // Accept the retired key so existing recording configurations still load.
+        if (recording.contains("index_path"))
+            static_cast<void>(recording.at("index_path").get_ref<const std::string&>());
 #define READ_RECORD_LIMIT(name) Number(recording, #name, config.recording.name)
         READ_RECORD_LIMIT(max_queue_frames); READ_RECORD_LIMIT(max_queue_bytes); READ_RECORD_LIMIT(max_streams);
         READ_RECORD_LIMIT(max_pending_bytes); READ_RECORD_LIMIT(idle_timeout_ms); READ_RECORD_LIMIT(worker_count);

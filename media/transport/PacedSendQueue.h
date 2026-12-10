@@ -29,6 +29,7 @@ public:
         media_latency::SendTrace trace;
         uint64_t queued_ns;
         std::optional<RtpProbePacing> probe;
+        std::optional<RtpVideoFrame> frame;
     };
     struct Stats
     {
@@ -59,7 +60,7 @@ public:
     PacedSendQueue& operator=(const PacedSendQueue&) = delete;
     Result Send(Priority priority, const uint8_t* data, std::size_t size,
                 std::function<bool()> valid = {}, std::function<void()> on_sent = {},
-                std::optional<RtpProbePacing> probe = {});
+                std::optional<RtpProbePacing> probe = {}, std::optional<RtpVideoFrame> frame = {});
     // Cancel queued packets on path changes; an existing wakeup is reused.
     void Reset();
     void Close();

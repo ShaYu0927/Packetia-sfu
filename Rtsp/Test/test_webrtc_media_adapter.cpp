@@ -61,6 +61,48 @@ public:
     size_t packets = 0;
 };
 
+TEST(WebRtcMediaAdapter, PacerPreservesFrameMetadataUntilDispatch)
+{
+    using media::transport::PacedSendQueue;
+    std::function<void()> wake;
+    std::vector<PacedSendQueue::Packet> sent;
+    uint64_t now_ms = 0;
+    PacedSendQueue pacer{
+        [&](uint32_t delay_ms, auto task) {
+            now_ms += delay_ms;
+            wake = std::move(task);
+            return true;
+        },
+        [&](auto packet) { sent.push_back(std::move(packet)); },
+        [] { return 800000; }, [&] { return now_ms; }};
+    const std::vector<uint8_t> first{0x80, 96, 0, 1, 0, 0, 0, 1, 0, 0, 0, 42, 1};
+    auto last = first;
+    last[1] |= 0x80;
+    last[3] = 2;
+
+    ASSERT_EQ(pacer.Send(PacedSendQueue::Priority::Media, first.data(), first.size(), {}, {}, {},
+                         RtpVideoFrame{42, 1, false}), PacedSendQueue::Result::Accepted);
+    ASSERT_EQ(pacer.Send(PacedSendQueue::Priority::Media, last.data(), last.size(), {}, {}, {},
+                         RtpVideoFrame{42, 1, true}), PacedSendQueue::Result::Accepted);
+    ASSERT_TRUE(wake);
+    auto first_wake = std::move(wake);
+    first_wake();
+    ASSERT_TRUE(wake);
+    auto second_wake = std::move(wake);
+    second_wake();
+
+    ASSERT_EQ(sent.size(), 2u);
+    ASSERT_TRUE(sent[0].frame && sent[1].frame);
+    EXPECT_EQ(sent[0].bytes, first);
+    EXPECT_EQ(sent[1].bytes, last);
+    EXPECT_EQ(sent[0].frame->ssrc, 42u);
+    EXPECT_EQ(sent[1].frame->ssrc, sent[0].frame->ssrc);
+    EXPECT_EQ(sent[0].frame->timestamp, 1u);
+    EXPECT_EQ(sent[1].frame->timestamp, sent[0].frame->timestamp);
+    EXPECT_FALSE(sent[0].frame->end_of_frame);
+    EXPECT_TRUE(sent[1].frame->end_of_frame);
+}
+
 TEST(WebRtcMediaAdapter, ReceivesPlaintextAndQueuesEncryptionOnSessionLoop)
 {
     std::vector<std::function<void()>> tasks;

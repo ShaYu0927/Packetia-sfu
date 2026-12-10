@@ -59,8 +59,13 @@ struct PacketSendInfo
     uint32_t ssrc = 0;
     uint16_t rtp_sequence = 0;
 
-    uint64_t send_time_ms = 0;
+    uint64_t send_time_ms = 0;   /* 发送时间，单位：毫秒 */
     uint32_t size_bytes = 0;
+
+    // 普通下行 H.264 包的帧标记和实际发送时间。
+    std::optional<uint32_t> video_frame_timestamp;
+    bool video_frame_end = false;
+    int64_t send_time_us = 0;
 
     MediaKind media_kind = MediaKind::Unknown;
 
@@ -78,6 +83,7 @@ struct PacketFeedback
     PacketSendInfo sent_packet;
     bool received = false;
     uint64_t receive_time_ms = 0;
+    int64_t receive_time_us = 0; // TWCC 接收时间，保留微秒精度和有符号偏移。
 
     uint32_t DelayMs() const
     {
@@ -151,6 +157,14 @@ struct LossReport
 {
     uint64_t lost_packets = 0;
     uint64_t received_packets = 0;
+
+    bool HasPackets() const { return lost_packets != 0 || received_packets != 0; }
+
+    void Add(const LossReport& report)
+    {
+        lost_packets += report.lost_packets;
+        received_packets += report.received_packets;
+    }
 
     double LossRate() const
     {

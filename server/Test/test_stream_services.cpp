@@ -114,7 +114,7 @@ void RecordingPolicies() {
         std::lock_guard<std::mutex> lock(events->mutex);
         Check(events->Count("bob", service::RecordingEventType::SessionStarted) == 1, "bob session should not restart");
     }
-    recording.reset(); // Close the real index; media persistence remains stubbed.
+    recording.reset();
     std::filesystem::remove_all(directory);
 }
 

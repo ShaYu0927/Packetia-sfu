@@ -1,4 +1,4 @@
-"""Verify standalone fMP4 structure and fully decode each indexed segment."""
+"""Verify standalone fMP4 structure and fully decode each completed segment."""
 import pathlib
 import struct
 import subprocess
@@ -36,7 +36,7 @@ def main():
         subprocess.run([ffmpeg, "-hide_banner", "-v", "error", "-xerror", "-i", name,
                         "-map", "0:v:0", "-map", "0:a:0", "-f", "null", "-"],
                        check=True, timeout=15)
-    print("All 12 indexed fMP4 segments decoded successfully.")
+    print("All 12 completed fMP4 segments decoded successfully.")
 
 
 if __name__ == "__main__":

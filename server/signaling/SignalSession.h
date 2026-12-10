@@ -31,10 +31,11 @@ public:
         if (result != SignalResult::Accepted) Cancel();
         return result;
     }
-    SignalResult Respond(Json body, bool initial = false, bool notification = false, uint64_t admission_generation = 0)
+    SignalResult Respond(Json body, bool initial = false, bool notification = false,
+                         uint64_t admission_generation = 0, uint64_t request_sequence = 0)
     {
         if (finished_) return SignalResult::Closed;
-        return SendResponse({std::move(body), false, initial, admission_generation}, initial, notification);
+        return SendResponse({std::move(body), false, initial, admission_generation, request_sequence}, initial, notification);
     }
     SignalResult Finish(Json body)
     {

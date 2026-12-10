@@ -19,6 +19,9 @@ struct HttpRequest
     // The adapter normalizes names to lowercase and rejects ambiguous duplicate
     // Authorization/Content-Length headers before constructing this request.
     Headers headers;
+    // Local diagnostics, assigned by the transport for each HTTP transaction.
+    std::uint64_t request_id = 0;
+    std::uint16_t listen_port = 0;
 };
 
 struct HttpResponse

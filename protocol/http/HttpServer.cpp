@@ -58,6 +58,7 @@ class HttpServer::Impl : public std::enable_shared_from_this<Impl>
         std::size_t received_body_bytes = 0;
         bool logged = false;
         const char* failure_reason = nullptr;
+        const char* rejection_reason = "";
         HttpRequest request;
         std::size_t expected_body = 0;
         bool dispatched = false;
@@ -372,8 +373,9 @@ private:
         catch (...) { respond({500, "Internal server error", {{"content-type", "text/plain"}}}); }
     }
 
-    int Error(lws* wsi, Connection& connection, std::uint16_t status)
+    int RejectRequest(Connection& connection, std::uint16_t status, const char* reason)
     {
+        connection.rejection_reason = reason;
         connection.dispatched = true;
         connection.close_after_response = true;
         Reply(connection.request_id, {status, {}, {}});
@@ -435,6 +437,8 @@ private:
         auto& connection = connections_[wsi];
         connection = {};
         connection.request_id = ++next_request_id_;
+        connection.request.request_id = connection.request_id;
+        connection.request.listen_port = options_.listen_port;
         connection.started_at = std::chrono::steady_clock::now();
         sockets_.emplace(connection.request_id, wsi);
         {
@@ -446,27 +450,29 @@ private:
         int length = 0;
         const int method = lws_http_get_uri_and_method(wsi, &uri, &length);
         static constexpr const char* methods[] = {"GET", "POST", "OPTIONS", "PUT", "PATCH", "DELETE", "CONNECT", "HEAD"};
-        if (method < 0 || method >= 8 || !uri || length < 0) return Error(wsi, connection, 400);
+        if (method < 0 || method >= 8 || !uri || length < 0)
+            return RejectRequest(connection, 400, "invalid_request_line");
         connection.request.method = methods[method];
         connection.head = method == LWSHUMETH_HEAD;
         connection.request.path.assign(uri, length);
         connection.method = connection.request.method;
         connection.path = connection.request.path.substr(0, connection.request.path.find_first_of("?#"));
-        if (!ReadHeaders(wsi, connection.request)) return Error(wsi, connection, 400);
+        if (!ReadHeaders(wsi, connection.request)) return RejectRequest(connection, 400, "invalid_headers");
         const auto& headers = connection.request.headers;
         // This bounded JSON API adapter accepts Content-Length framing. Reject
         // transfer encodings and protocol upgrades rather than misframe them.
         if (headers.count("transfer-encoding") || headers.count("upgrade") || method == LWSHUMETH_CONNECT)
-            return Error(wsi, connection, 400);
+            return RejectRequest(connection, 400, "unsupported_request_framing");
         const auto content_length = headers.find("content-length");
         if (content_length != headers.end())
         {
             const auto& value = content_length->second;
             const auto parsed = std::from_chars(value.data(), value.data() + value.size(), connection.expected_body);
             if (parsed.ec != std::errc{} || parsed.ptr != value.data() + value.size())
-                return Error(wsi, connection, 400);
+                return RejectRequest(connection, 400, "invalid_content_length");
         }
-        if (connection.expected_body > options_.max_body_bytes) return Error(wsi, connection, 413);
+        if (connection.expected_body > options_.max_body_bytes)
+            return RejectRequest(connection, 413, "request_body_limit");
         if (!connection.expected_body) Dispatch(wsi, connection);
         return stopping_ ? -1 : 0;
     }
@@ -474,7 +480,7 @@ private:
     int Complete(lws* wsi, Connection& connection)
     {
         const bool close = connection.close_after_response;
-        LogRequest(connection, true);
+        LogRequest(connection, true, connection.rejection_reason);
         Retire(connection.request_id);
         connection = {};
         if (close) return -1;
@@ -552,12 +558,20 @@ private:
         switch (reason)
         {
         case LWS_CALLBACK_FILTER_NETWORK_CONNECTION:
-            return stopping_ || network_connections_.size() >= options_.max_connections ? -1 : 0;
+            if (stopping_ || network_connections_.size() >= options_.max_connections)
+            {
+                LOG_EVENT(BaseLogger::INFO, "http_connection_rejected", "HTTP connection rejected",
+                    {{"listen_port", options_.listen_port}, {"reason", stopping_ ? "server_stopping" : "connection_limit"}});
+                return -1;
+            }
+            return 0;
         case LWS_CALLBACK_SERVER_NEW_CLIENT_INSTANTIATED:
             network_connections_.insert(wsi);
             lws_set_timer_usecs(wsi, static_cast<lws_usec_t>(options_.request_timeout_seconds) * LWS_USEC_PER_SEC);
             return 0;
         case LWS_CALLBACK_FILTER_PROTOCOL_CONNECTION:
+            LOG_EVENT(BaseLogger::INFO, "http_connection_rejected", "HTTP listener rejected a protocol upgrade",
+                {{"listen_port", options_.listen_port}, {"reason", "unsupported_upgrade"}});
             return -1; // This listener does not accept WebSocket upgrades.
         case LWS_CALLBACK_HTTP:
             return Begin(wsi);
@@ -567,7 +581,8 @@ private:
             if (it == connections_.end() || stopping_) return -1;
             auto& connection = it->second;
             if (connection.dispatched) return 0; // Error response awaiting writable.
-            if (len > connection.expected_body - connection.request.body.size()) return Error(wsi, connection, 400);
+            if (len > connection.expected_body - connection.request.body.size())
+                return RejectRequest(connection, 400, "request_body_exceeds_content_length");
             connection.request.body.append(static_cast<const char*>(in), len);
             connection.received_body_bytes += len;
             return 0;
@@ -579,7 +594,8 @@ private:
             auto& connection = it->second;
             if (!connection.dispatched)
             {
-                if (connection.request.body.size() != connection.expected_body) return Error(wsi, connection, 400);
+                if (connection.request.body.size() != connection.expected_body)
+                    return RejectRequest(connection, 400, "request_body_incomplete");
                 Dispatch(wsi, connection);
             }
             return stopping_ ? -1 : 0;

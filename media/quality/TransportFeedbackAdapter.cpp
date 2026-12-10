@@ -23,6 +23,7 @@ TransportFeedback TransportFeedbackAdapter::Build(const rtcpx::TransportFeedback
         packet_feedback.sent_packet = sent_packet;
         packet_feedback.received = item.received;
         packet_feedback.receive_time_ms = item.receive_time_ms;
+        packet_feedback.receive_time_us = item.receive_time_us;
         feedback.packet_feedbacks.push_back(packet_feedback);
     }
 

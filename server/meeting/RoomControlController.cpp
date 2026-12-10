@@ -22,7 +22,9 @@ void RoomControlController::RegisterRoutes(api::ApiRouter::Builder& builder) con
         if (result.value("type", "") == "error")
         {
             const auto code = result.value("code", "");
-            status = code == "unavailable" ? 503 : code == "stale_assignment" ? 409 : code == "participant_not_found" ? 404 : 400;
+            status = code == "unavailable" ? 503 :
+                (code == "stale_assignment" || code == "snapshot_changed") ? 409 :
+                code == "participant_not_found" ? 404 : 400;
         }
         return JsonResponse(status, std::move(result));
     }));

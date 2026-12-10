@@ -47,14 +47,14 @@ add_library(packetia_media_core STATIC
     core/EventBus.cpp
     core/MediaStream.cpp
     core/MediaStreamRegistry.cpp
-    frame/EncodedFrameRouter.cpp
-    frame/EncodedFrameDispatcher.cpp
-    frame/EncodedFrameRouterBinding.cpp
+    routing/EncodedFrameRouter.cpp
+    routing/EncodedFrameDispatcher.cpp
+    routing/EncodedFrameRouterBinding.cpp
 )
 target_include_directories(packetia_media_core PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/core
     ${CMAKE_CURRENT_SOURCE_DIR}/track
-    ${CMAKE_CURRENT_SOURCE_DIR}/frame)
+    ${CMAKE_CURRENT_SOURCE_DIR}/routing)
 target_compile_features(packetia_media_core PUBLIC cxx_std_17)
 target_link_libraries(packetia_media_core PUBLIC Threads::Threads packetia_media_types packetia_memory LOGGER)
 target_link_libraries(rtsp PUBLIC packetia_media_core)
@@ -64,7 +64,7 @@ target_include_directories(packetia_media_stats PUBLIC ${CMAKE_CURRENT_SOURCE_DI
 target_link_libraries(packetia_media_stats PUBLIC packetia_media_types Threads::Threads)
 
 add_library(media STATIC
-    frame/EncodedFrameRouter.h
+    routing/EncodedFrameRouter.h
     endpoint/SfuEndpointTypes.h
     endpoint/SfuEndpoint.h
     endpoint/SfuEndpoint.cpp
@@ -95,7 +95,7 @@ target_include_directories(media
     PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}
     ${CMAKE_CURRENT_SOURCE_DIR}/..
-    ${CMAKE_CURRENT_SOURCE_DIR}/frame
+    ${CMAKE_CURRENT_SOURCE_DIR}/routing
     ${CMAKE_CURRENT_SOURCE_DIR}/track
     ${CMAKE_CURRENT_SOURCE_DIR}/quality
     ${CMAKE_CURRENT_SOURCE_DIR}/quality/bwe

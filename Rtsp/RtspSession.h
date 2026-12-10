@@ -47,10 +47,9 @@ public:
     {
         (void)lifecycle_.Dispatch(SessionEvent::Close);
         CloseMediaTransports();
-        LOG_INFO("RtspSession destroyed, fd=" + std::to_string(conn_ ? conn_->GetSocket() : -1));
     }
 
-    void SendRaw(std::string_view s,size_t size);
+    void SendRaw(std::string_view s, size_t size);
     void OnInterleaved(int channel,const uint8_t*p, int len);
     void Dispatch(const char* p, size_t total);
 
@@ -87,6 +86,7 @@ private:
                       std::initializer_list<SessionState> allowed);
     bool HasMatchingSession(const RtspRequest::RtspRequestInfo& req) const;
     bool AuthenticateRequest(const RtspRequest::RtspRequestInfo& req);
+    void SendResponse(const RtspRequest::RtspRequestInfo& request, std::string_view response);
     struct TransportBinding
     {
         ~TransportBinding() { if (transport) transport->Close(); }

@@ -55,6 +55,7 @@ void WsSignalGateway::Receive(const std::string& connection, const std::string& 
     if (found == sessions_.end()) { ws_.CloseConnection(connection); return; }
     auto session = found->second;
     SignalRequest request;
+    request.received_at_us = Timestamp::NowUs();
     Json error;
     if (!DecodeRequest(text, request, error))
     {
@@ -79,13 +80,17 @@ void WsSignalGateway::Write(const SignalKey& key, SignalResponse response)
     if (!ws_.SendText(key.connection, response.body.dump()))
     {
         LOG_EVENT(BaseLogger::ERR, "signaling_write_failed", "WebSocket signaling response could not be queued",
-            {{"connection_id", key.connection}, {"generation", key.generation}});
+            {{"connection_id", key.connection}, {"generation", key.generation}, {"request_sequence", response.request_sequence}});
         ws_.CloseConnection(key.connection);
         return;
     }
     // 两者共用 owner；确认失败立即清空 socket 队列，晚到的首响不会写出。
     if (response.initial && !coordinator_->ConfirmInitial(key, response.admission_generation))
     { ws_.CloseConnection(key.connection); return; }
+    LOG_EVENT(BaseLogger::DEBUG, "signaling_response_queued", "WebSocket signaling response queued",
+        {{"connection_id", key.connection}, {"generation", key.generation},
+         {"request_sequence", response.request_sequence},
+         {"type", response.body.value("type", "")}, {"initial", response.initial}, {"close_after", response.close_after}});
     if (response.close_after && !ws_.DrainConnection(key.connection)) ws_.CloseConnection(key.connection);
 }
 void WsSignalGateway::Closed(const std::string& connection)

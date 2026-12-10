@@ -166,18 +166,63 @@ public:
         std::vector<uint8_t> bytes;
         std::function<bool()> valid;
         std::function<void()> complete;
+        std::optional<RtpVideoFrame> frame;
     };
     bool defer = false;
+    MediaTransportProtocol protocol = MediaTransportProtocol::Udp;
     std::vector<Pending> pending;
+    MediaTransportProtocol Protocol() const noexcept override { return protocol; }
     SendResult SendWithValidity(MediaPacketType type, const uint8_t* data, size_t size,
-        bool retry, std::function<bool()> valid, std::function<void()> complete = {}) override
+        bool retry, std::function<bool()> valid, std::function<void()> complete = {},
+        std::optional<RtpVideoFrame> frame = {}) override
     {
         if (!defer) return IMediaTransport::SendWithValidity(type, data, size, retry,
-            std::move(valid), std::move(complete));
-        pending.push_back({{data, data + size}, std::move(valid), std::move(complete)});
+            std::move(valid), std::move(complete), frame);
+        pending.push_back({{data, data + size}, std::move(valid), std::move(complete), frame});
         return SendResult::Ok;
     }
 };
+
+TEST(DownlinkBandwidth, MarksOnlyOriginalWebRtcH264PacketsWithOutgoingFrameIdentity)
+{
+    Downlinks links;
+    const auto transport = std::make_shared<DeferredBandwidthTransport>(1);
+    transport->protocol = MediaTransportProtocol::WebRtc;
+    transport->defer = true;
+    const auto video = links.Add("video", transport, 11);
+    const auto audio = links.Add("audio", transport, 12, true);
+
+    auto first = Packet(100, 9000);
+    first[1] &= 0x7f;
+    links.Input(video, first);
+    ASSERT_EQ(transport->pending.size(), 1u); // Admission does not wait for the marker.
+    links.Input(video, Packet(101, 9000));
+    links.Input(video, Packet(102, 12000));
+    links.Input(audio, Packet(200, 9000));
+    ASSERT_EQ(transport->pending.size(), 4u);
+
+    const auto& first_frame = transport->pending[0].frame;
+    const auto& end_of_frame = transport->pending[1].frame;
+    const auto& next_frame = transport->pending[2].frame;
+    ASSERT_TRUE(first_frame && end_of_frame && next_frame);
+    EXPECT_EQ(first_frame->ssrc, 11u);
+    EXPECT_EQ(end_of_frame->ssrc, first_frame->ssrc);
+    RtpHeader outgoing;
+    const auto& first_packet = transport->pending[0].bytes;
+    ASSERT_TRUE(outgoing.InputFromBuffer(first_packet.data(), first_packet.size()));
+    EXPECT_EQ(first_frame->timestamp, outgoing.getTimestamp());
+    EXPECT_EQ(end_of_frame->timestamp, first_frame->timestamp);
+    EXPECT_NE(next_frame->timestamp, first_frame->timestamp);
+    EXPECT_FALSE(first_frame->end_of_frame);
+    EXPECT_TRUE(end_of_frame->end_of_frame);
+    EXPECT_FALSE(transport->pending[3].frame);
+
+    video->sender->OnRtcpNack({outgoing.getSequence()});
+    ASSERT_TRUE(video->sender->SendPadding(120, -1));
+    ASSERT_EQ(transport->pending.size(), 6u);
+    EXPECT_FALSE(transport->pending[4].frame);
+    EXPECT_FALSE(transport->pending[5].frame);
+}
 
 TEST(DownlinkBandwidth, QueuedPaddingRemainsValidAfterTickButCannotSurviveAbortOrNewCluster)
 {

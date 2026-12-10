@@ -4,6 +4,7 @@
 #include "logger.h"
 
 #include <atomic>
+#include <chrono>
 #include <mutex>
 #include <utility>
 
@@ -12,6 +13,7 @@ namespace server::api
 namespace
 {
 
+using Clock = std::chrono::steady_clock;
 std::atomic<std::uint64_t> next_pool_id{0};
 
 protocol::http::HttpResponse Unavailable()
@@ -50,24 +52,35 @@ struct ApiServer::State
 
     static void Dispatch(const std::weak_ptr<State>& weak, protocol::http::HttpRequest request, protocol::http::IHttpServer::Respond respond)
     {
+        const auto requestId = request.request_id;
+        const auto listenPort = request.listen_port;
         const auto state = weak.lock();
         if (!state) { RespondSafely(respond, Unavailable()); return; }
         if (request.body.size() > state->max_body_bytes)
         {
+            LOG_EVENT(BaseLogger::INFO, "http_api_dispatch_rejected", "HTTP API body exceeds the worker limit",
+                {{"request_id", requestId}, {"listen_port", listenPort}, {"reason", "body_limit"},
+                 {"body_bytes", request.body.size()}, {"max_body_bytes", state->max_body_bytes}});
             RespondSafely(respond, ErrorResponse(413, "body_too_large", "Request body too large."));
             return;
         }
 
         bool admitted = false;
+        const char* failure = "worker_queue_rejected";
+        std::size_t pending = 0;
+        const auto received = Clock::now();
         {
             std::lock_guard<std::mutex> lock(state->mutex);
+            pending = state->pending;
+            if (!state->accepting) failure = "server_stopping";
+            else if (pending >= state->max_pending) failure = "pending_limit";
             if (state->accepting && state->pending < state->max_pending)
             {
                 ++state->pending;
                 try
                 {
                     admitted = WorkerService::post_fn(state->pool_name, state->next_key++,
-                        [state, request = std::move(request), respond]() mutable
+                        [state, request = std::move(request), respond, received]() mutable
                         {
                             struct Completion
                             {
@@ -80,7 +93,17 @@ struct ApiServer::State
                             } completion{state};
                             try
                             {
-                                RespondSafely(respond, state->router.Dispatch(request));
+                                const auto started = Clock::now();
+                                auto response = state->router.Dispatch(request);
+                                const auto finished = Clock::now();
+                                const auto level = response.status >= 500 ? BaseLogger::ERR :
+                                    response.status >= 400 ? BaseLogger::INFO : BaseLogger::DEBUG;
+                                LOG_EVENT(level, "http_api_request_processed", "HTTP API request processed",
+                                    {{"request_id", request.request_id}, {"listen_port", request.listen_port},
+                                     {"status", response.status},
+                                     {"queue_us", std::chrono::duration_cast<std::chrono::microseconds>(started - received).count()},
+                                     {"handler_us", std::chrono::duration_cast<std::chrono::microseconds>(finished - started).count()}});
+                                RespondSafely(respond, std::move(response));
                             }
                             catch (...)
                             {
@@ -93,7 +116,13 @@ struct ApiServer::State
                 if (!admitted) --state->pending;
             }
         }
-        if (!admitted) RespondSafely(respond, Unavailable());
+        if (!admitted)
+        {
+            LOG_EVENT(BaseLogger::INFO, "http_api_dispatch_rejected", "HTTP API request could not be queued",
+                {{"request_id", requestId}, {"listen_port", listenPort}, {"reason", failure},
+                 {"pending_requests", pending}, {"max_pending_requests", state->max_pending}});
+            RespondSafely(respond, Unavailable());
+        }
     }
 };
 

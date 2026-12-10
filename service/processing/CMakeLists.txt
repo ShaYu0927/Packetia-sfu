@@ -9,7 +9,7 @@ target_include_directories(packetia_processing_api INTERFACE
     ${CMAKE_CURRENT_SOURCE_DIR}/../TranscodeService
     ${CMAKE_CURRENT_SOURCE_DIR}/../../media/codec
     ${CMAKE_CURRENT_SOURCE_DIR}/../../media/core
-    ${CMAKE_CURRENT_SOURCE_DIR}/../../media/frame)
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../media/routing)
 target_link_libraries(packetia_processing_api INTERFACE packetia_media_types packetia_memory)
 
 # The executable selects local composition. Implementations are link dependencies,

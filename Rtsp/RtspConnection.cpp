@@ -7,7 +7,6 @@ RtspConnection::RtspConnection(std::shared_ptr<RtspServer> rtsp_server, TaskSche
     , rtsp_server_(rtsp_server)
     ,task_scheduler_(task_scheduler)
 {
-    LOG_INFO("RtspConnection created with sockfd: " + std::to_string(sockfd));
     active_ = true;
 }
 
@@ -22,12 +21,10 @@ RtspConnection::~RtspConnection()
 }
 
 
-void RtspConnection::SendRtspMessage(std::shared_ptr<char> data, uint32_t size)
+void RtspConnection::SendRtspMessage(std::shared_ptr<char>, uint32_t size)
 {
-    LOG_DEBUG("RTSP message content (" + std::to_string(size) + " bytes):");
-    LOG_DEBUG("\n" + std::string(data.get(), size));
-    LOG_DEBUG("End of RTSP message content");
-	return;
+    LOG_EVENT(BaseLogger::DEBUG, "rtsp_message_inspected", "RTSP message metadata",
+        {{"fd", GetSocket()}, {"message_bytes", size}});
 }
 
 bool RtspConnection::onRead(BufferReader &buffer)

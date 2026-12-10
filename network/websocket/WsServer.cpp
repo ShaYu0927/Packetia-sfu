@@ -12,6 +12,7 @@
 #include <iterator>
 #include "EventLoop.h"
 #include "TaskScheduler.h"
+#include "logger.h"
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -49,14 +50,19 @@ public:
 
     bool Start(const std::string& ip, uint16_t port)
     {
-        if (port == 0 || !ValidOptions()) return false;
+        const auto failed = [&](const char* reason) {
+            LOG_EVENT(BaseLogger::ERR, "ws_server_start_failed", "WebSocket listener could not start",
+                {{"listen_ip", ip}, {"listen_port", port}, {"reason", reason}});
+            return false;
+        };
+        if (port == 0 || !ValidOptions()) return failed("invalid_configuration");
         // EventLoop restart replaces its schedulers. Finish the old context
         // on its old owner before publishing a new binding.
         auto old = GetScheduler(false);
         if (old && old->IsStopped())
             old->Invoke([self = shared_from_this(), old] { self->StopOnOwner(old); });
         auto scheduler = GetScheduler(true);
-        if (!scheduler || !scheduler->IsStarted() || scheduler->IsStopped()) return false;
+        if (!scheduler || !scheduler->IsStarted() || scheduler->IsStopped()) return failed("scheduler_not_running");
         bool result = false;
         scheduler->Invoke([self = shared_from_this(), &result, &ip, port, scheduler] {
             std::lock_guard<std::recursive_mutex> lock(self->context_mutex_);
@@ -64,7 +70,7 @@ public:
             if (!scheduler->IsCurrentThread() || scheduler->IsStopped()) return;
             result = self->StartOnOwner(ip, port);
         });
-        return result;
+        return result || failed("listener_start_failed");
     }
 
     void Stop()
@@ -79,7 +85,13 @@ public:
         if (stopping_) return false;
         auto session = sessions_.GetSession(id);
         const bool accepted = session && session->SendText(message);
-        if (!accepted) ++rejected_messages_;
+        if (!accepted)
+        {
+            ++rejected_messages_;
+            LOG_EVENT(BaseLogger::INFO, "ws_send_rejected", "WebSocket message could not be queued",
+                {{"connection_id", id}, {"message_bytes", message.size()},
+                 {"reason", session ? "session_rejected" : "unknown_connection"}});
+        }
         return accepted;
     }
 
@@ -188,6 +200,7 @@ private:
         info.timeout_secs_ah_idle = options_.handshake_timeout_seconds;
         context_ = lws_create_context(&info);
         if (!context_) return false;
+        listen_port_ = port;
         const auto generation = ++generation_;
         service_posted_ = false;
         stopping_ = false;
@@ -199,6 +212,8 @@ private:
             self->ServiceOnOwner(scheduler, generation);
             return !self->stopping_ && self->generation_ == generation;
         }, options_.service_interval_ms);
+        LOG_EVENT(BaseLogger::INFO, "ws_server_started", "WebSocket listener started",
+            {{"listen_ip", bind_ip_}, {"listen_port", listen_port_}});
         return true;
     }
 
@@ -323,6 +338,8 @@ private:
         sockets_by_id_.clear();
         pending_handshakes_.clear();
         destroying_ = false;
+        LOG_EVENT(BaseLogger::INFO, "ws_server_stopped", "WebSocket listener stopped",
+            {{"listen_ip", bind_ip_}, {"listen_port", listen_port_}});
     }
 
     static int Callback(lws* wsi, lws_callback_reasons reason, void* user, void* in, size_t len)
@@ -334,7 +351,8 @@ private:
         try { return self->Handle(wsi, reason, user, in, len); }
         catch (...)
         {
-            lwsl_err("Packetia: WebSocket callback threw; closing connection\n");
+            LOG_EVENT(BaseLogger::ERR, "ws_callback_failed", "WebSocket callback failed",
+                {{"listen_port", self->listen_port_}, {"callback_reason", static_cast<int>(reason)}});
             return -1;
         }
     }
@@ -348,6 +366,10 @@ private:
                 sessions_.GetSessionCount() >= options_.limits.max_connections)
             {
                 ++rejected_connections_;
+                LOG_EVENT(BaseLogger::INFO, "ws_connection_rejected", "WebSocket connection rejected",
+                    {{"listen_port", listen_port_}, {"stage", "tcp_accept"},
+                     {"reason", stopping_ ? "server_stopping" :
+                        pending_handshakes_.size() >= options_.max_pending_handshakes ? "handshake_limit" : "connection_limit"}});
                 return -1;
             }
             return 0;
@@ -358,6 +380,9 @@ private:
             if (stopping_ || sessions_.GetSessionCount() >= options_.limits.max_connections)
             {
                 ++rejected_connections_;
+                LOG_EVENT(BaseLogger::INFO, "ws_connection_rejected", "WebSocket upgrade rejected",
+                    {{"listen_port", listen_port_}, {"stage", "upgrade"},
+                     {"reason", stopping_ ? "server_stopping" : "connection_limit"}});
                 return -1;
             }
             return 0;
@@ -371,6 +396,9 @@ private:
             if (it->second.session->IsDraining()) return 0;
             if (lws_frame_is_binary(wsi))
             {
+                LOG_EVENT(BaseLogger::INFO, "ws_message_rejected", "WebSocket binary message rejected",
+                    {{"connection_id", it->second.session->GetSessionId()}, {"reason", "unsupported_binary"},
+                     {"fragment_bytes", len}});
                 lws_close_reason(wsi, LWS_CLOSE_STATUS_UNACCEPTABLE_OPCODE, nullptr, 0);
                 return -1;
             }
@@ -378,6 +406,9 @@ private:
             if (!it->second.session->ReceiveFragment(in, len, final))
             {
                 ++rejected_messages_;
+                LOG_EVENT(BaseLogger::INFO, "ws_message_rejected", "Invalid WebSocket message",
+                    {{"connection_id", it->second.session->GetSessionId()}, {"reason", "receive_limit_or_invalid_fragment"},
+                     {"fragment_bytes", len}});
                 lws_close_reason(wsi, LWS_CLOSE_STATUS_MESSAGE_TOO_LARGE, nullptr, 0);
                 return -1;
             }
@@ -449,6 +480,8 @@ private:
             return -1;
         }
         ++accepted_connections_;
+        LOG_EVENT(BaseLogger::INFO, "ws_connection_opened", "WebSocket connected",
+            {{"connection_id", id}, {"listen_port", listen_port_}});
         WsConnectionInfo info;
         info.connId = id;
         const int path_size = lws_hdr_total_length(wsi, WSI_TOKEN_GET_URI);
@@ -479,6 +512,9 @@ private:
         if (!write_expired && !drain_expired) return false;
         if (write_expired) ++write_timeouts_;
         if (drain_expired && !connection.drain_completed) ++drain_timeouts_;
+        LOG_EVENT(BaseLogger::INFO, "ws_write_timeout", "WebSocket send deadline exceeded",
+            {{"connection_id", connection.session->GetSessionId()},
+             {"write_expired", write_expired}, {"drain_expired", drain_expired}});
         connection.write_deadline = connection.drain_deadline = 0;
         connection.session->Close();
         lws_set_timer_usecs(wsi, LWS_SET_TIMER_USEC_CANCEL);
@@ -551,7 +587,12 @@ private:
                                       static_cast<lws_write_protocol>(flags));
         // lws buffers a short socket write internally and returns the accepted
         // length. A smaller return here is an error, not a retryable fragment.
-        if (written < 0 || static_cast<std::size_t>(written) < count) return -1;
+        if (written < 0 || static_cast<std::size_t>(written) < count)
+        {
+            LOG_EVENT(BaseLogger::ERR, "ws_write_failed", "WebSocket write failed",
+                {{"connection_id", connection.session->GetSessionId()}, {"fragment_bytes", count}, {"accepted_bytes", written}});
+            return -1;
+        }
         connection.offset += count;
         if (connection.offset == connection.outgoing.Size())
         {
@@ -572,6 +613,9 @@ private:
         auto it = connections_.find(wsi);
         if (it == connections_.end()) return;
         auto session = it->second.session;
+        LOG_EVENT(BaseLogger::INFO, "ws_connection_closed", "WebSocket disconnected",
+            {{"connection_id", session->GetSessionId()}, {"listen_port", listen_port_},
+             {"drain_completed", it->second.drain_completed}});
         connections_.erase(it);
         sockets_by_id_.erase(session->GetSessionId());
         session->OnClosed();
@@ -595,6 +639,7 @@ private:
 
     static constexpr std::size_t kChunkBytes = 16 * 1024;
     const WsServerOptions options_;
+    uint16_t listen_port_ = 0; // owner thread
     lws_protocols protocols_[2]{};
     lws_retry_bo_t idle_policy_{};
     EventLoop* event_loop_ = nullptr; // must outlive the public WsServer

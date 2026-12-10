@@ -47,6 +47,12 @@ private:
         bool resumed = false;
         uint64_t admission_generation = 0;
         std::size_t shard = kUnbound;
+        uint64_t next_request_sequence = 0;
+    };
+    struct RequestTiming
+    {
+        uint64_t sequence, started_us, queue_us;
+        uint64_t owner_wait_us = 0, handler_us = 0;
     };
     struct Snapshot
     {
@@ -58,7 +64,7 @@ private:
     Entry* Find(const SignalKey& key);
     void Receive(const SignalKey& key, SignalRequest request, Complete complete);
     void Finish(const SignalKey&, SignalRequest::Type, bool admission, bool validated,
-                uint64_t started, Json response, Complete complete);
+                RequestTiming timing, Json response, Complete complete);
     bool Emit(std::size_t shard, const std::string& connection, Json body, bool close);
     void Expire(Entry& entry);
     bool Detach(const Entry& entry);

@@ -1,6 +1,5 @@
 #include "Mp4Recorder.h"
 #include "LocalFileIO.h"
-#include "RecordingCatalog.h"
 #include "logger.h"
 #include "TimeUtil.h"
 #include <algorithm>
@@ -30,27 +29,23 @@ void Mp4Recorder::DiscardPending() {
     pending_.clear();
 }
 
-void Mp4Recorder::Store() {
-    if (context_.catalog) context_.catalog->Store(info_);
-}
-
 bool Mp4Recorder::OpenSegment(int64_t origin_us) 
 {
     if (segment_.failed_) return false;
     info_ = {};
-    info_.recording_id = std::to_string(instance_.run_id) + "-" + std::to_string(instance_.generation);
-    info_.sequence = ++segment_sequence_;
-    info_.segment_id = info_.recording_id + "-" + std::to_string(info_.sequence);
-    info_.session_id = instance_.session.session_id;
-    info_.stream_id = instance_.session.stream_id;
-    info_.relative_path = info_.segment_id + ".mp4";
-    info_.media_start_us = origin_us - recording_origin_us_;
-    info_.media_end_us = info_.media_start_us;
-    info_.started_at_ms = wall_anchor_ms_ + (origin_us - media_anchor_us_) / 1000;
-    segment_.origin_us = origin_us;
-    segment_.frames = 0;
+    info_.recording_id              = std::to_string(instance_.run_id) + "-" + std::to_string(instance_.generation);
+    info_.sequence                  = ++segment_sequence_;
+    info_.segment_id                = info_.recording_id + "-" + std::to_string(info_.sequence);
+    info_.session_id                = instance_.session.session_id;
+    info_.stream_id                 = instance_.session.stream_id;
+    info_.relative_path             = info_.segment_id + ".mp4";
+    info_.media_start_us            = origin_us - recording_origin_us_;
+    info_.media_end_us              = info_.media_start_us;
+    info_.started_at_ms             = wall_anchor_ms_ + (origin_us - media_anchor_us_) / 1000;
+    segment_.origin_us              = origin_us;
+    segment_.frames                 = 0;
     written_tracks_.clear();
-    segment_.terminal_event_sent = false;
+    segment_.terminal_event_sent    = false;
     segment_.path = (std::filesystem::path(context_.options.directory) / info_.relative_path).string();
     segment_.tmp_path = (std::filesystem::path(context_.options.directory) / ("." + info_.relative_path)).string();
     std::vector<media::EncodedFrameEvent> formats;
@@ -64,9 +59,7 @@ bool Mp4Recorder::OpenSegment(int64_t origin_us)
             f.video.width, f.video.height, static_cast<int>(f.sample_rate), static_cast<int>(f.channels)});
     }
     try {
-        // Write intent before creating a file. Interrupted Writing records are
-        // never exposed as playable. Opaque generated names contain no user input.
-        Store();
+        // Write to a hidden temporary file until the segment is ready to publish.
         if (std::filesystem::exists(segment_.path) || std::filesystem::exists(segment_.tmp_path))
             throw std::runtime_error("recording filename collision");
         auto file = std::make_unique<LocalFileIO>();
@@ -100,11 +93,10 @@ bool Mp4Recorder::FinalizeSegment()
     segment_.writer_.reset();
     try 
     {
+        info_.size_bytes = std::filesystem::file_size(segment_.tmp_path);
         std::filesystem::rename(segment_.tmp_path, segment_.path);
-        info_.size_bytes = std::filesystem::file_size(segment_.path);
         info_.ended_at_ms = info_.started_at_ms + (info_.media_end_us - info_.media_start_us + 999) / 1000;
         info_.status = SegmentStatus::Completed;
-        Store(); // Publish completion only after both file and index succeed.
         segment_.state_ = RecordingSegmentState::Completed;
         segment_.terminal_event_sent = true;
         ++context_.completed;
@@ -134,16 +126,10 @@ void Mp4Recorder::Fail(const std::string& message)
         info_.stream_id = instance_.session.stream_id;
         info_.started_at_ms = static_cast<int64_t>(Timestamp::WallNowMs());
     }
-    // Retain failed temporary files for diagnosis; never publish as Completed.
-    if (!info_.segment_id.empty()) 
-    {
-        info_.status = SegmentStatus::Failed;
-        info_.error = message;
-        info_.ended_at_ms = std::max(info_.started_at_ms + 1, static_cast<int64_t>(Timestamp::WallNowMs()));
-        try { Store(); } catch (const std::exception& error) {
-            LOG_ERROR("[RECORD] failed to persist segment failure: ", error.what());
-        }
-    }
+    // Retain failed temporary files for diagnosis and report the failure via the event sink.
+    info_.status = SegmentStatus::Failed;
+    info_.error = message;
+    info_.ended_at_ms = std::max(info_.started_at_ms + 1, static_cast<int64_t>(Timestamp::WallNowMs()));
     if (!segment_.terminal_event_sent) 
     {
         segment_.terminal_event_sent = true;

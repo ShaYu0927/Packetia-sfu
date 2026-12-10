@@ -40,8 +40,6 @@ public:
     // Never call from a recording event/worker callback.
     bool StartRecording(const config::StreamKey& stream) override;
     bool StopRecording(const config::StreamKey& stream) override;
-    std::vector<SegmentInfo> QuerySegments(const SegmentQuery& query) const override;
-    std::vector<RecordedStream> ListRecordedStreams(const std::string& session_id) const override;
 private:
     std::shared_ptr<media::EncodedFrameRouter> router_;
     RecordingOptions options_;
@@ -50,7 +48,6 @@ private:
     std::mutex lifecycle_mutex_;
     mutable std::mutex mutex_;
     std::shared_ptr<RecordingDispatcher> dispatcher_;
-    std::shared_ptr<RecordingCatalog> catalog_;
     media::EncodedFrameRouter::SubscriptionId subscription_ = 0;
     std::atomic<ServiceState> state_{ServiceState::Created};
     std::atomic<uint64_t> accepted_{0}, written_{0}, dropped_{0}, completed_{0}, errors_{0};

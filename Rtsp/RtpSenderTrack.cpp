@@ -130,7 +130,13 @@ bool RtpSenderTrack::InputRtpPacket(const uint8_t* data, size_t len)
         return false;
     }
 
-    if (!SendRtpPacket(packet, false, transport_sequence, out_seq))
+    const size_t header_size = RtpPayloadOffset(packet);
+    // 有媒体负载且带 TWCC 的下行视频包才携带帧采样信息。
+    std::optional<RtpVideoFrame> frame;
+    if (_config.sample_video_frames && transport_sequence.extended_sequence >= 0 && header_size < packet.size() &&
+        (!in_header.getPadding() || (packet.back() && packet.back() < packet.size() - header_size)))
+        frame = RtpVideoFrame{_config.local_ssrc, out_timestamp, in_header.getMarker()};
+    if (!SendRtpPacket(packet, false, transport_sequence, out_seq, -1, media::MediaKind::Unknown, 0, frame))
     {
         return false;
     }
@@ -141,7 +147,6 @@ bool RtpSenderTrack::InputRtpPacket(const uint8_t* data, size_t len)
     _retransmission_cache.Store(out_seq, packet.data(), packet.size(), _clock());
     ++_packet_count;
 
-    const size_t header_size = RtpPayloadOffset(packet);
     if (packet.size() > header_size)
     {
         _octet_count += packet.size() - header_size;
@@ -540,30 +545,40 @@ bool RtpSenderTrack::PrepareTransportCc(common::ByteVector& packet, media::Trans
 
 bool RtpSenderTrack::SendRtpPacket(const common::ByteVector& packet, bool retransmit,
                                    const media::TransportSequenceNumber& sequence, uint16_t rtp_sequence,
-                                   int probe_cluster_id, media::MediaKind kind, double probe_interval_ms)
+                                   int probe_cluster_id, media::MediaKind kind, double probe_interval_ms,
+                                   std::optional<RtpVideoFrame> frame)
 {
     const auto transport = _transport.lock();
     if (!transport || packet.empty() || !transport->IsWritable()) return false;
 
     std::function<void()> on_sent;
-    // RR-only transports still need real socket-completion throughput counters.
-    // PacketHistory ignores the negative transport sequence when TWCC is absent.
+
     if (_send_controller || (_config.transport_cc_extension_id != 0 && sequence.extended_sequence >= 0))
     {
         media::PacketSendInfo info;
-        info.transport_sequence = sequence.extended_sequence;
-        info.ssrc = _config.local_ssrc;
-        info.rtp_sequence = rtp_sequence;
-        info.size_bytes = static_cast<uint32_t>(packet.size());
-        info.media_kind = kind;
-        info.is_probe = probe_cluster_id >= 0;
-        info.probe_cluster_id = probe_cluster_id;
-        const auto controller = _send_controller;
-        const auto epoch = controller ? controller->PathEpoch() : 0;
-        const auto clock = _clock;
-        const auto callback = _packet_sent_cb;
+        info.transport_sequence                          = sequence.extended_sequence;
+        info.ssrc                                        = _config.local_ssrc;
+        info.rtp_sequence                                = rtp_sequence;
+        info.size_bytes                                  = static_cast<uint32_t>(packet.size());
+        info.media_kind                                  = kind;
+        info.is_probe                                    = probe_cluster_id >= 0;
+        info.probe_cluster_id                            = probe_cluster_id;
+        if (frame)
+        {
+            info.video_frame_timestamp = frame->timestamp;
+            info.video_frame_end = frame->end_of_frame;
+        }
+        const auto controller                            = _send_controller;
+        const auto epoch                 = controller ? controller->PathEpoch() : 0;
+        const auto clock                    = _clock;
+        const auto callback    = _packet_sent_cb;
+
         on_sent = [controller, epoch, clock, callback, info, sequence]() mutable {
             info.send_time_ms = clock();
+            // 在发送完成时记录微秒时间，供 TWCC 按帧计算带宽样本。
+            if (info.video_frame_timestamp)
+                info.send_time_us = std::chrono::duration_cast<std::chrono::microseconds>(
+                    std::chrono::steady_clock::now().time_since_epoch()).count();
             if (controller && !controller->OnPacketSentForPath(info, epoch)) return;
             if (callback && sequence.extended_sequence >= 0) callback(sequence.extended_sequence, sequence.wire_sequence,
                 info.ssrc, info.rtp_sequence, info.send_time_ms, info.size_bytes);

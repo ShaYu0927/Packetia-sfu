@@ -1,12 +1,34 @@
 #include "RecordingFixture.h"
-#include "RecordingCatalog.h"
 #include "RecordingService.h"
 #include <fstream>
-#include <set>
-#include <sqlite3.h>
+#include <mutex>
 
 using namespace recording_test;
 namespace {
+class SegmentEvents final : public service::IRecordingEventSink
+{
+public:
+    void OnRecordingEvent(const service::RecordingEvent& event) override
+    {
+        if (!event.segment) return;
+        std::lock_guard<std::mutex> lock(mutex_);
+        segments_.emplace_back(event.type, *event.segment);
+    }
+
+    std::vector<service::SegmentInfo> Segments(service::RecordingEventType type, const std::string& stream) const
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        std::vector<service::SegmentInfo> result;
+        for (const auto& [event_type, segment] : segments_)
+            if (event_type == type && segment.stream_id == stream) result.push_back(segment);
+        return result;
+    }
+
+private:
+    mutable std::mutex mutex_;
+    std::vector<std::pair<service::RecordingEventType, service::SegmentInfo>> segments_;
+};
+
 std::vector<TimedFrame> Frames(const std::vector<TimedFrame>& fixture, const char* stream,
                                uint64_t endpoint, int64_t offset = 0) {
     auto result = fixture;
@@ -70,7 +92,8 @@ void TestService(const std::vector<TimedFrame>& fixture, const std::filesystem::
     cfg.stream_defaults.recording = false;
     auto config = std::make_shared<config::ConfigStore>(cfg);
     auto router = std::make_shared<media::EncodedFrameRouter>();
-    auto recorder = std::make_shared<service::RecordingService>(router, cfg.recording, nullptr, config);
+    auto events = std::make_shared<SegmentEvents>();
+    auto recorder = std::make_shared<service::RecordingService>(router, cfg.recording, events, config);
     CHECK(recorder->Init() && recorder->Start());
     const config::StreamKey a{"meeting-A", "zhangsan-camera"}, b{"meeting-A", "lisi-camera"};
     CHECK(recorder->StartRecording(a) && recorder->StartRecording(b));
@@ -81,9 +104,7 @@ void TestService(const std::vector<TimedFrame>& fixture, const std::filesystem::
         CHECK(router->Publish(b0[i].event) == 1);
     }
     CHECK(recorder->StopRecording(a));
-    service::SegmentQuery q;
-    q.session_id = "meeting-A"; q.stream_id = a.stream_id;
-    auto a_first = recorder->QuerySegments(q);
+    const auto a_first = events->Segments(service::RecordingEventType::SegmentCompleted, a.stream_id);
     CHECK(a_first.size() == 2);
     VerifySegments(root, a_first, a0, manifest);
     for (auto& f : Frames(fixture, b.stream_id.c_str(), 102, 2000000)) {
@@ -102,28 +123,15 @@ void TestService(const std::vector<TimedFrame>& fixture, const std::filesystem::
     CHECK(recorder->StopRecording(a) && recorder->StopRecording(b));
     CHECK(recorder->Stats().errors == 0 && recorder->Stats().dropped == 0);
     CHECK(recorder->Stats().written == fixture.size() * 5);
-    const auto streams = recorder->ListRecordedStreams("meeting-A");
-    CHECK(streams.size() == 3); // Two generations for Zhangsan, one for Lisi.
-    q.stream_id.clear();
-    for (const auto& stream : streams) {
-        if (stream.recording_id == a_first.front().recording_id) continue;
-        q.recording_id = stream.recording_id;
-        auto segments = recorder->QuerySegments(q);
-        CHECK(segments.size() == (stream.stream_id == a.stream_id ? 2 : 6));
-        VerifySegments(root, segments, stream.stream_id == a.stream_id ? a2 : b0, manifest);
-    }
-    recorder->Stop(); recorder.reset();
-    service::RecordingCatalog reopened((root / ".index/recordings.sqlite").string());
-    q.recording_id.clear();
-    CHECK(reopened.Query(q).size() == 10);
-    q.limit = 3; q.offset = 3;
-    CHECK(reopened.Query(q).size() == 3);
-    q.offset = 0; q.limit = 100;
-    q.stream_id = a.stream_id; q.recording_id = a_first.front().recording_id;
-    q.from_ms = a_first.front().started_at_ms; q.to_ms = q.from_ms + 500;
-    CHECK(reopened.Query(q).size() == 1);
-    q.session_id = "other-meeting";
-    CHECK(reopened.Query(q).empty());
+    const auto a_segments = events->Segments(service::RecordingEventType::SegmentCompleted, a.stream_id);
+    const auto b_segments = events->Segments(service::RecordingEventType::SegmentCompleted, b.stream_id);
+    CHECK(a_segments.size() == 4 && b_segments.size() == 6);
+    const std::vector<service::SegmentInfo> a_second(a_segments.begin() + a_first.size(), a_segments.end());
+    CHECK(a_second.front().recording_id != a_first.front().recording_id);
+    VerifySegments(root, a_second, a2, manifest);
+    VerifySegments(root, b_segments, b0, manifest);
+    recorder->Stop();
+    CHECK(!std::filesystem::exists(root / ".index"));
 }
 
 void TestLiveOrdering(const std::vector<TimedFrame>& fixture, const std::filesystem::path& root, std::ofstream& manifest) {
@@ -132,8 +140,8 @@ void TestLiveOrdering(const std::vector<TimedFrame>& fixture, const std::filesys
     options.directory = root.string(); options.segment_ms = 1000;
     options.discovery_ms = 80; options.reorder_ms = 100;
     std::atomic<uint64_t> written{0}, dropped{0}, completed{0}, errors{0};
-    service::RecordingContext context(options, 200, written, dropped, completed, errors);
-    context.catalog = std::make_shared<service::RecordingCatalog>((root / ".index/recordings.sqlite").string());
+    auto events = std::make_shared<SegmentEvents>();
+    service::RecordingContext context(options, 200, written, dropped, completed, errors, events);
     service::Mp4Recorder recorder(context, {{"meeting-A", "delayed-video"}, 200, 1});
     auto frames = Frames(fixture, "delayed-video", 201);
     auto expected = frames;
@@ -155,77 +163,51 @@ void TestLiveOrdering(const std::vector<TimedFrame>& fixture, const std::filesys
         recorder.InputFrame(f.event, now);
         CHECK(!recorder.Tick(now, false));
     }
-    service::SegmentQuery q; q.session_id = "meeting-A";
-    CHECK(context.catalog->Query(q).size() == 1); // Query completed segment while next is still recording.
-    q.completed_only = false;
-    CHECK(context.catalog->Query(q).size() == 2);
+    const auto active = events->Segments(service::RecordingEventType::SegmentStarted, "delayed-video");
+    const auto published = events->Segments(service::RecordingEventType::SegmentCompleted, "delayed-video");
+    CHECK(active.size() == 2 && published.size() == 1);
+    CHECK(std::filesystem::is_regular_file(root / published.front().relative_path));
+    CHECK(!std::filesystem::exists(root / active.back().relative_path));
     recorder.Close();
     CHECK(errors == 0 && dropped == 0 && written == fixture.size() && context.pending_bytes == 0);
-    q.completed_only = true;
-    VerifySegments(root, context.catalog->Query(q), expected, manifest);
+    VerifySegments(root, events->Segments(service::RecordingEventType::SegmentCompleted, "delayed-video"), expected, manifest);
 }
 
 void TestFailure(const std::vector<TimedFrame>& fixture, const std::filesystem::path& root) {
     std::filesystem::create_directories(root);
     service::RecordingOptions options; options.directory = root.string(); options.discovery_ms = 60000;
     std::atomic<uint64_t> written{0}, dropped{0}, completed{0}, errors{0};
-    service::RecordingContext context(options, 300, written, dropped, completed, errors);
-    context.catalog = std::make_shared<service::RecordingCatalog>((root / ".index/recordings.sqlite").string());
+    auto events = std::make_shared<SegmentEvents>();
+    service::RecordingContext context(options, 300, written, dropped, completed, errors, events);
     service::Mp4Recorder recorder(context, {{"meeting-A", "bad-stream"}, 300, 1});
     const auto frames = Frames(fixture, "bad-stream", 301);
     const auto delta = std::find_if(frames.begin(), frames.end(), [](const TimedFrame& f) { return f.event.frame->frame_type == media::EncodedFrameType::Delta; });
     CHECK(delta != frames.end());
     recorder.InputFrame(delta->event, 1000); recorder.Close();
     CHECK(recorder.HasFailed() && errors == 1 && completed == 0);
-    service::SegmentQuery q; q.session_id = "meeting-A";
-    CHECK(context.catalog->Query(q).empty());
-    q.completed_only = false;
-    auto failed = context.catalog->Query(q);
+    CHECK(events->Segments(service::RecordingEventType::SegmentCompleted, "bad-stream").empty());
+    auto failed = events->Segments(service::RecordingEventType::SegmentFailed, "bad-stream");
     CHECK(failed.size() == 1 && failed.front().status == service::SegmentStatus::Failed && !failed.front().error.empty());
-
-    // File close/rename succeeds but the completion transaction fails. The
-    // segment must remain excluded from playback and the recorder must fail.
-    sqlite3* fault_db = nullptr;
-    CHECK(sqlite3_open((root / ".index/recordings.sqlite").string().c_str(), &fault_db) == SQLITE_OK);
-    CHECK(sqlite3_exec(fault_db,
-        "CREATE TRIGGER reject_completion BEFORE UPDATE OF status ON segments "
-        "WHEN NEW.stream_id='index-failure' AND NEW.status=1 "
-        "BEGIN SELECT RAISE(ABORT,'injected index write failure'); END;", nullptr, nullptr, nullptr) == SQLITE_OK);
-    sqlite3_close(fault_db);
-    service::Mp4Recorder failed_index(context, {{"meeting-A", "index-failure"}, 300, 2});
-    for (const auto& f : Frames(fixture, "index-failure", 302)) failed_index.InputFrame(f.event, 2000);
-    failed_index.Close();
-    CHECK(failed_index.HasFailed() && errors == 2 && completed == 0 && context.pending_bytes == 0);
-    q.stream_id = "index-failure"; q.completed_only = true;
-    CHECK(context.catalog->Query(q).empty());
-    q.completed_only = false;
-    failed = context.catalog->Query(q);
-    CHECK(failed.size() == 1 && failed.front().status == service::SegmentStatus::Failed);
-    CHECK(std::filesystem::exists(root / failed.front().relative_path));
 
     // A fragment finalization error must not be reset when rotating to the next segment.
     auto rename_options = options;
     rename_options.discovery_ms = 50; rename_options.segment_ms = 1000;
-    service::RecordingContext rename_context(rename_options, 300, written, dropped, completed, errors);
-    rename_context.catalog = context.catalog;
+    service::RecordingContext rename_context(rename_options, 300, written, dropped, completed, errors, events);
     service::Mp4Recorder failed_rename(rename_context, {{"meeting-A", "rename-failure"}, 300, 3});
     bool obstructed = false;
     for (const auto& f : Frames(fixture, "rename-failure", 303)) {
         failed_rename.InputFrame(f.event, 3000 + f.time_us / 1000);
         if (failed_rename.IsOpen() && !obstructed) {
-            q.stream_id = "rename-failure"; q.completed_only = false;
-            const auto active = context.catalog->Query(q);
+            const auto active = events->Segments(service::RecordingEventType::SegmentStarted, "rename-failure");
             CHECK(active.size() == 1);
             std::filesystem::create_directory(root / active.front().relative_path);
             obstructed = true;
         }
     }
     failed_rename.Close();
-    CHECK(obstructed && failed_rename.HasFailed() && errors == 3 && completed == 0);
-    q.completed_only = true;
-    CHECK(context.catalog->Query(q).empty());
-    q.completed_only = false;
-    failed = context.catalog->Query(q);
+    CHECK(obstructed && failed_rename.HasFailed() && errors == 2 && completed == 0 && rename_context.pending_bytes == 0);
+    CHECK(events->Segments(service::RecordingEventType::SegmentCompleted, "rename-failure").empty());
+    failed = events->Segments(service::RecordingEventType::SegmentFailed, "rename-failure");
     CHECK(failed.size() == 1 && failed.front().status == service::SegmentStatus::Failed);
 }
 }
@@ -239,7 +221,7 @@ int main(int argc, char** argv) {
         TestService(fixture, root / "service", manifest);
         TestLiveOrdering(fixture, root / "live", manifest);
         TestFailure(fixture, root / "failed");
-        std::cout << "Passed: media-time cuts, cross-track ordering, packet identity/timestamps, independent streams, restart, persistent queries and failure exclusion\n";
+        std::cout << "Passed: media-time cuts, cross-track ordering, packet identity/timestamps, independent streams, restart and file publication\n";
         return 0;
     } catch (const std::exception& e) {
         std::cerr << "Segment regression failed: " << e.what() << '\n';

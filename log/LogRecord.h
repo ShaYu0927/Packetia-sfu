@@ -93,6 +93,42 @@ inline void AppendJsonString(std::string& out, std::string_view value)
     out += '"';
 }
 
+inline void AppendTextToken(std::string& out, std::string_view value)
+{
+    constexpr std::string_view plain = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-.@/:+";
+    if (!value.empty() && value.find_first_not_of(plain) == std::string_view::npos)
+        out.append(value);
+    else
+        AppendJsonString(out, value);
+}
+
+inline void AppendLogValue(std::string& out, const LogField::Value& field, LogFormat format)
+{
+    std::visit([&out, format](const auto& value) {
+        using T = std::decay_t<decltype(value)>;
+        if constexpr (std::is_same_v<T, std::nullptr_t>) out += "null";
+        else if constexpr (std::is_same_v<T, bool>) out += value ? "true" : "false";
+        else if constexpr (std::is_same_v<T, std::string>)
+        {
+            if (format == LogFormat::Json) AppendJsonString(out, value);
+            else AppendTextToken(out, value);
+        }
+        else if constexpr (std::is_floating_point_v<T>)
+        {
+            if (!std::isfinite(value)) out += "null";
+            else
+            {
+                std::ostringstream stream;
+                stream.imbue(std::locale::classic());
+                stream.precision(15);
+                stream << value;
+                out += stream.str();
+            }
+        }
+        else out += std::to_string(value);
+    }, field);
+}
+
 inline std::string FieldsJson(const LogFields& fields)
 {
     std::string out = "{";
@@ -102,18 +138,7 @@ inline std::string FieldsJson(const LogFields& fields)
         if (!first) out += ',';
         first = false;
         AppendJsonString(out, field.key); out += ':';
-        std::visit([&out](const auto& value) {
-            using T = std::decay_t<decltype(value)>;
-            if constexpr (std::is_same_v<T, std::nullptr_t>) out += "null";
-            else if constexpr (std::is_same_v<T, bool>) out += value ? "true" : "false";
-            else if constexpr (std::is_same_v<T, std::string>) AppendJsonString(out, value);
-            else if constexpr (std::is_floating_point_v<T>)
-            {
-                if (!std::isfinite(value)) out += "null";
-                else { std::ostringstream stream; stream.imbue(std::locale::classic()); stream.precision(15); stream << value; out += stream.str(); }
-            }
-            else out += std::to_string(value);
-        }, field.value);
+        AppendLogValue(out, field.value, LogFormat::Json);
     }
     out += '}';
     return out;
@@ -157,10 +182,14 @@ inline std::string FormatRecord(LogFormat format, const std::string& service, co
     }
     else
     {
-        out = Timestamp() + " [" + LevelName(level) + "] [service=";
-        AppendJsonString(out, service);
-        out += " node_id="; AppendJsonString(out, node_id);
-        out += " pid=" + std::to_string(pid) + " tid=" + tid + "] [";
+        out = Timestamp() + " [" + LevelName(level) + "] [";
+        AppendTextToken(out, service);
+        if (!node_id.empty())
+        {
+            out += " node=";
+            AppendTextToken(out, node_id);
+        }
+        out += "] [";
         out.append(source);
         out += ':' + std::to_string(line) + "] ";
         if (event) { out += "[event="; out += event; out += "] "; }
@@ -169,7 +198,13 @@ inline std::string FormatRecord(LogFormat format, const std::string& service, co
         AppendJsonString(out, message);
         out.erase(begin, 1);
         out.pop_back();
-        if (!fields.empty()) out += " data=" + FieldsJson(fields);
+        for (const auto& field : fields)
+        {
+            out += ' ';
+            AppendTextToken(out, field.key);
+            out += '=';
+            AppendLogValue(out, field.value, LogFormat::Text);
+        }
     }
     return out;
 }

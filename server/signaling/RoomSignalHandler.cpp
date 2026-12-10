@@ -37,7 +37,16 @@ namespace
 using namespace protocol::webrtc;
 namespace auth = service::auth;
 constexpr uint64_t kNegotiationTimeoutMs = 30000;
+constexpr std::size_t kMaxOfferRequestIdBytes = 128;
 constexpr utils::ChannelLimits kDatagramQueueLimits{4 * 1024 * 1024, 4096};
+
+Json MediaAnswer(const server::WebRtcSessionContext& session, std::string sdp)
+{
+    Json reply{{"type", "answer"}, {"session_id", session.id}, {"sdp", std::move(sdp)}};
+    if (session.sdp_revisioned) reply["sdp_revision"] = session.sdp_revision;
+    return reply;
+}
+
 int AddressFamily(const std::string& ip)
 {
     in_addr v4{};
@@ -93,7 +102,7 @@ struct RoomSignalHandler::Membership
     /* 断线后的恢复截止时间，0 表示当前未处于重连等待 */
     uint64_t reconnect_deadline_ms = 0;
     /* 该成员的轨道通知版本，用于判断是否需要推送新列表 */
-    uint64_t notified_track_revision = 0;
+    std::optional<uint64_t> notified_track_revision = 0;
     /* 该成员的成员列表通知版本，用于判断是否需要提示刷新 */
     uint64_t notified_participant_revision = 0;
     /* 是否已占用参与者名额，退房时据此释放 */
@@ -239,26 +248,49 @@ std::optional<Json> RoomSignalHandler::AuthorizeMessage(const std::string& conne
     return AuthError(decision.error);
 }
 
+packetia::logging::LogFields RoomSignalHandler::SdpLogFields(const std::string& connection,
+    const char* operation, packetia::logging::LogFields fields, const Session* session) const
+{
+    fields.emplace_back("connection_id", connection);
+    fields.emplace_back("operation", operation);
+    if (const auto member = memberships_.find(connection); member != memberships_.end())
+        fields.emplace_back("room_id", member->second->room->Id());
+    if (session)
+    {
+        fields.emplace_back("session_id", session->id);
+        fields.emplace_back("sdp_revision", session->sdp_revision);
+        fields.emplace_back("sdp_revisioned", session->sdp_revisioned);
+        fields.emplace_back("role", session->subscriber ? "subscribe" : "publish");
+    }
+    return fields;
+}
+
 /* 按 negotiation_id 处理 answer 或 rollback */
 Json RoomSignalHandler::HandleNegotiationReply(
     const std::string& connection, Session& session, const SignalRequest& request)
 {
     const auto& body = request.body;
+    const bool isAnswer = request.type == SignalRequest::Type::Answer;
+    const char* operation = isAnswer ? "answer" : "rollback";
+    const auto reject = [&](const char* stage, const std::string& message) {
+        LOG_EVENT(BaseLogger::INFO, "room_sdp_rejected", "SDP negotiation reply rejected",
+            SdpLogFields(connection, operation, {{"stage", stage}}, &session));
+        return Error(message);
+    };
     // 用 negotiation_id 将 answer 或 rollback 对应到服务端尚未完成的 offer。
     if (session.pending_offer_id.empty() || !body.contains("negotiation_id") ||
         !body["negotiation_id"].is_string() || body["negotiation_id"] != session.pending_offer_id)
-        return Error("Answer or rollback does not match the pending offer");
-    const bool isAnswer = request.type == SignalRequest::Type::Answer;
+        return reject("negotiation_id", "Answer or rollback does not match the pending offer");
     if (isAnswer)
     {
         if (!body.contains("sdp") || !body["sdp"].is_string())
         {
-            return Error("Expected an SDP answer");
+            return reject("answer_input", "Expected an SDP answer");
         }
         const auto& answer = body["sdp"].get_ref<const std::string&>();
         if (answer.empty() || answer.size() > kMaxSdpBytes)
         {
-            return Error("Invalid SDP answer size");
+            return reject("answer_input", "Invalid SDP answer size");
         }
         if (!session.rtc->ApplyRemoteAnswer(answer))
         {
@@ -268,7 +300,7 @@ Json RoomSignalHandler::HandleNegotiationReply(
                 session.pending_offer_id.clear();
                 session.negotiation_deadline_ms = 0;
             }
-            return Error(error);
+            return reject("apply_answer", error);
         }
     }
     else
@@ -280,54 +312,142 @@ Json RoomSignalHandler::HandleNegotiationReply(
     session.negotiation_deadline_ms = 0;
     if (isAnswer && session.room_managed)
     {
-        if (const auto failure = SyncRenegotiatedPublication(connection, session)) return Error(*failure);
+        if (const auto failure = SyncRenegotiatedPublication(connection, session))
+            return reject("track_sync", *failure);
     }
-    return Json{{"type", isAnswer ? "negotiated" : "rolled_back"},
+    if (isAnswer)
+    {
+        ++session.sdp_revision;
+        session.completed_offer.reset();
+    }
+    LOG_EVENT(BaseLogger::INFO, isAnswer ? "room_sdp_committed" : "room_sdp_rolled_back",
+        isAnswer ? "SDP negotiation committed" : "SDP negotiation rolled back",
+        SdpLogFields(connection, operation, {{"negotiation_id", id}}, &session));
+    Json reply{{"type", isAnswer ? "negotiated" : "rolled_back"},
         {"session_id", session.id}, {"negotiation_id", id}};
+    if (session.sdp_revisioned) reply["sdp_revision"] = session.sdp_revision;
+    return reply;
 }
 
 /* 处理发布、订阅、重协商和 ICE 重启的 offer */
 Json RoomSignalHandler::HandleMediaOffer(const std::string& connection, const SignalRequest& request)
 {
     const auto& body = request.body;
-    if (!body.contains("sdp") || !body["sdp"].is_string()) return Error("Expected an SDP offer");
+    using Type = SignalRequest::Type;
+    const char* operation = request.type == Type::Offer ? "offer" :
+        request.type == Type::RestartIce ? "restart_ice" : request.type == Type::Publish ? "publish" : "subscribe";
+    const auto reject = [&](const char* stage, const char* message) {
+        LOG_EVENT(BaseLogger::INFO, "room_sdp_rejected", "SDP offer rejected",
+            SdpLogFields(connection, operation, {{"stage", stage}}));
+        return Error(message);
+    };
+    if (!body.contains("sdp") || !body["sdp"].is_string()) return reject("offer_input", "Expected an SDP offer");
     const auto& offer = body["sdp"].get_ref<const std::string&>();
-    if (offer.empty() || offer.size() > kMaxSdpBytes) return Error("SDP must be between 1 and 65536 bytes");
-    if (request.type == SignalRequest::Type::Offer)
+    if (offer.empty() || offer.size() > kMaxSdpBytes) return reject("offer_size", "SDP must be between 1 and 65536 bytes");
+    const bool reoffer = request.type == SignalRequest::Type::Offer;
+    if (reoffer || request.type == SignalRequest::Type::RestartIce)
     {
-        if (!body.contains("session_id")) return Error("Expected the publication session_id for renegotiation");
+        if (reoffer && !body.contains("session_id"))
+            return reject("session_id", "Expected the publication session_id for renegotiation");
         Json error;
         const auto session = SelectSession(connection, request, error);
         if (!session) return error;
-        if (session->subscriber) return Error("Track renegotiation requires a publication session");
-
-        // 先在原会话完成 SDP 协商，提交成功后再更新房间轨道。
-        WebRtcSessionDescription answer;
-        if (!session->rtc->ApplyRemoteOffer(offer)) return Error(session->rtc->LastError());
-        if (!session->rtc->CreateLocalAnswer(answer))
-        {
-            const auto detail = session->rtc->LastError();
-            session->rtc->RollbackNegotiation();
-            return Error(detail);
-        }
-        if (const auto failure = SyncRenegotiatedPublication(connection, *session)) return Error(*failure);
-        return Json{{"type", "answer"}, {"session_id", session->id}, {"sdp", sdp::Sdp::Serialize(answer)}};
-    }
-    if (request.type == SignalRequest::Type::RestartIce)
-    {
-        Json error;
-        const auto selected = SelectSession(connection, request, error);
-        if (!selected) return error;
-        auto& session = *selected;
-        WebRtcSessionDescription answer;
-        if (!session.rtc->RestartIce(offer, answer)) return Error(session.rtc->LastError());
-        return Json{{"type", "answer"}, {"session_id", session.id},
-            {"sdp", sdp::Sdp::Serialize(answer)}};
+        if (reoffer && session->subscriber) return Error("Track renegotiation requires a publication session");
+        return ApplyMediaOffer(connection, *session, request, offer);
     }
     if (FindSession(connection, request.type == SignalRequest::Type::Subscribe))
         return Error("Stop the current session of this role before starting another");
-    if (request.type == SignalRequest::Type::Publish) return CreateSession(connection, offer);
+    if (request.type == SignalRequest::Type::Publish)
+    {
+        const auto revisioned = body.find("sdp_revisioned");
+        if (revisioned != body.end() && !revisioned->is_boolean())
+            return reject("revision_mode", "Expected boolean sdp_revisioned");
+        return CreateSession(connection, offer, {}, revisioned != body.end() && revisioned->get<bool>());
+    }
     return HandleSubscribe(connection, request, offer);
+}
+
+Json RoomSignalHandler::ApplyMediaOffer(const std::string& connection, Session& session,
+    const SignalRequest& request, const std::string& offer)
+{
+    const bool iceRestart = request.type == SignalRequest::Type::RestartIce;
+    const char* operation = iceRestart ? "restart_ice" : "offer";
+    const auto reject = [&](const char* stage, const std::string& message) {
+        LOG_EVENT(BaseLogger::INFO, "room_sdp_rejected", "SDP offer rejected",
+            SdpLogFields(connection, operation, {{"stage", stage}, {"offer_bytes", offer.size()}}, &session));
+        return Error(message);
+    };
+    std::optional<Session::CompletedOffer> completed;
+    if (session.sdp_revisioned)
+    {
+        const auto& body = request.body;
+        if (!body.contains("session_id")) return reject("session_id", "Expected session_id for versioned SDP negotiation");
+        const auto base = body.find("base_revision");
+        if (base == body.end() || !base->is_number_integer() ||
+            (base->is_number_unsigned() ? base->get<uint64_t>() == 0 : base->get<int64_t>() <= 0))
+            return reject("base_revision", "Expected a positive integer base_revision");
+        const auto requestId = body.find("request_id");
+        if (requestId == body.end() || !requestId->is_string()) return reject("request_id", "Expected request_id");
+        const auto& id = requestId->get_ref<const std::string&>();
+        if (id.empty() || id.size() > kMaxOfferRequestIdBytes) return reject("request_id", "Invalid request_id size");
+
+        const auto baseRevision = base->get<uint64_t>();
+        const auto& previous = session.completed_offer;
+        if (previous && previous->request_id == id)
+        {
+            if (previous->base_revision == baseRevision && previous->ice_restart == iceRestart && previous->offer == offer)
+            {
+                LOG_EVENT(BaseLogger::INFO, "room_sdp_answer_replayed", "Replayed committed SDP answer",
+                    SdpLogFields(connection, operation, {{"base_revision", baseRevision}}, &session));
+                return MediaAnswer(session, previous->answer);
+            }
+            LOG_EVENT(BaseLogger::INFO, "room_sdp_rejected", "SDP request ID conflict",
+                SdpLogFields(connection, operation, {{"stage", "request_id"}, {"base_revision", baseRevision},
+                    {"code", "sdp_request_id_conflict"}}, &session));
+            return Json{{"type", "error"}, {"code", "sdp_request_id_conflict"}, {"session_id", session.id},
+                {"sdp_revision", session.sdp_revision}, {"error", "request_id is already bound to a different offer"}};
+        }
+        if (baseRevision != session.sdp_revision)
+        {
+            LOG_EVENT(BaseLogger::INFO, "room_sdp_rejected", "SDP version conflict",
+                SdpLogFields(connection, operation, {{"stage", "base_revision"}, {"base_revision", baseRevision},
+                    {"code", "sdp_revision_conflict"}}, &session));
+            return Json{{"type", "error"}, {"code", "sdp_revision_conflict"}, {"session_id", session.id},
+                {"sdp_revision", session.sdp_revision}, {"error", "Offer is based on a different SDP revision"}};
+        }
+        completed.emplace(Session::CompletedOffer{id, baseRevision, iceRestart, offer, {}});
+    }
+
+    WebRtcSessionDescription answer;
+    if (iceRestart)
+    {
+        if (!session.rtc->RestartIce(offer, answer)) return reject("restart_ice", session.rtc->LastError());
+    }
+    else
+    {
+        // 先提交 SDP，再同步房间轨道。两步都完成后才推进信令版本。
+        if (!session.rtc->ApplyRemoteOffer(offer)) return reject("apply_offer", session.rtc->LastError());
+        if (!session.rtc->CreateLocalAnswer(answer))
+        {
+            const auto detail = session.rtc->LastError();
+            session.rtc->RollbackNegotiation();
+            return reject("create_answer", detail);
+        }
+        if (const auto failure = SyncRenegotiatedPublication(connection, session)) return reject("track_sync", *failure);
+    }
+    ++session.sdp_revision;
+    session.completed_offer.reset();
+    auto sdp = sdp::Sdp::Serialize(answer);
+    LOG_EVENT(BaseLogger::INFO, "room_sdp_committed", "SDP negotiation committed",
+        SdpLogFields(connection, operation, {{"previous_sdp_revision", session.sdp_revision - 1},
+            {"offer_bytes", offer.size()}, {"answer_bytes", sdp.size()}, {"media_sections", answer.medias.size()}}, &session));
+    if (completed)
+    {
+        completed->answer = std::move(sdp);
+        session.completed_offer = std::move(completed);
+        return MediaAnswer(session, session.completed_offer->answer);
+    }
+    return MediaAnswer(session, std::move(sdp));
 }
 
 /* 按会话方向停止发布或订阅 */
@@ -459,11 +579,13 @@ std::optional<sdp::SdpMedia> RoomSignalHandler::FindPublishedMedia(const std::st
 
 /* 创建发布或订阅会话并生成 SDP answer */
 Json RoomSignalHandler::CreateSession(
-    const std::string& connection, const std::string& offerSdp, const std::vector<Subscription>& subscriptions)
+    const std::string& connection, const std::string& offerSdp,
+    const std::vector<Subscription>& subscriptions, bool sdpRevisioned)
 {
     WebRtcSessionDescription offer;
     WebRtcSessionOptions options;
     std::string error;
+    const char* operation = subscriptions.empty() ? "publish" : "subscribe";
     options.ice.candidates = {"1 1 UDP 2130706431 " + config_.webrtc.public_ip + " " + std::to_string(udp_port_) + " typ host"};
     options.ice.endOfCandidates = true;
     options.singleCodecPerMedia = true;
@@ -472,8 +594,8 @@ Json RoomSignalHandler::CreateSession(
     if (!sdp::Sdp::Parse(offerSdp, sdp::SdpProfile::WebRtc, SdpType::Offer, offer, error))
     {
         LOG_EVENT(BaseLogger::INFO, "room_media_session_failed", "Room media offer could not be parsed",
-            {{"connection_id", connection}, {"role", subscriptions.empty() ? "publish" : "subscribe"},
-             {"stage", "sdp_parse"}});
+            SdpLogFields(connection, operation, {{"role", operation}, {"stage", "sdp_parse"},
+                {"offer_bytes", offerSdp.size()}}));
         return Error("Invalid SDP offer");
     }
 
@@ -497,6 +619,7 @@ Json RoomSignalHandler::CreateSession(
     entry->ufrag = options.ice.ufrag;
     entry->room_managed = memberships_.count(connection) != 0;
     entry->subscriber = !subscriptions.empty();
+    entry->sdp_revisioned = sdpRevisioned;
 
     // 先登记发布或订阅归属，后续失败时按当前方向回收会话资源。
     const bool subscriber = entry->subscriber;
@@ -507,8 +630,7 @@ Json RoomSignalHandler::CreateSession(
     const auto fail = [&](const char* stage, std::string detail)
     {
         LOG_EVENT(BaseLogger::ERR, "room_media_session_failed", "Room media session could not be created",
-            {{"connection_id", connection}, {"session_id", session.id},
-             {"role", subscriber ? "subscribe" : "publish"}, {"stage", stage}});
+            SdpLogFields(connection, operation, {{"stage", stage}, {"offer_bytes", offerSdp.size()}}, &session));
         RemoveMediaSession(connection, subscriber);
         return Error(detail);
     };
@@ -550,7 +672,12 @@ Json RoomSignalHandler::CreateSession(
             {"room_id", owner != memberships_.end() ? owner->second->room->Id() : std::string{}},
             {"participant_id", owner != memberships_.end() ? owner->second->participant->Id() : std::string{}}});
     }
-    return Json{{"type", "answer"}, {"session_id", session.id}, {"sdp", sdp::Sdp::Serialize(answer)}};
+    session.sdp_revision = 1;
+    auto answerSdp = sdp::Sdp::Serialize(answer);
+    LOG_EVENT(BaseLogger::INFO, "room_sdp_committed", "Initial SDP negotiation committed",
+        SdpLogFields(connection, operation, {{"offer_bytes", offerSdp.size()}, {"answer_bytes", answerSdp.size()},
+            {"media_sections", answer.medias.size()}}, &session));
+    return MediaAnswer(session, std::move(answerSdp));
 }
 
 /* 注册 ICE 分流并绑定选路和重启回调 */
@@ -877,6 +1004,10 @@ void RoomSignalHandler::OnSignalingClosed(const std::string& connection)
         for (const auto& media : {session->second.publish, session->second.subscribe})
         {
             if (!media) continue;
+            if (!media->pending_offer_id.empty())
+                LOG_EVENT(BaseLogger::INFO, "room_sdp_rolled_back", "Pending SDP offer rolled back on signaling disconnect",
+                    SdpLogFields(connection, "rollback", {{"stage", "signaling_disconnect"},
+                        {"negotiation_id", media->pending_offer_id}}, media.get()));
             media->rtc->RollbackNegotiation();
             media->pending_offer_id.clear();
             media->negotiation_deadline_ms = 0;
@@ -934,8 +1065,13 @@ Json RoomSignalHandler::ResumeRoom(const std::string& connection, const std::str
         {"ice_restart", media != sessions_.end()}, {"media_sessions", Json::array()}};
     if (media != sessions_.end())
         for (const auto& session : {media->second.publish, media->second.subscribe})
-            if (session) response["media_sessions"].push_back({{"session_id", session->id},
-                {"role", session->subscriber ? "subscribe" : "publish"}, {"ice_restart", true}});
+            if (session)
+            {
+                Json mediaSession{{"session_id", session->id},
+                    {"role", session->subscriber ? "subscribe" : "publish"}, {"ice_restart", true}};
+                if (session->sdp_revisioned) mediaSession["sdp_revision"] = session->sdp_revision;
+                response["media_sessions"].push_back(std::move(mediaSession));
+            }
     // 先预留两个映射项再迁移归属，分配失败后原参与者仍可重试恢复。
     memberships_.reserve(memberships_.size() + 1);
     if (media != sessions_.end()) sessions_.emplace(connection, media->second);
@@ -950,7 +1086,7 @@ Json RoomSignalHandler::ResumeRoom(const std::string& connection, const std::str
     member.binding = std::move(nextBinding);
     member.reconnect_deadline_ms = 0;
     // 旧连接已经入队的通知未必送达；新连接在 resumed 响应后重新获得当前快照。
-    member.notified_track_revision = 0;
+    member.notified_track_revision.reset();
     member.participant->SetState(room::ParticipantState::Joined);
     member.room->NotifyParticipantChanged(member.participant->Id());
     member.notified_participant_revision = member.room->ParticipantRevision();
@@ -981,7 +1117,9 @@ Json RoomSignalHandler::ListTracks(const std::string& connection) const
                 {"muted", info.muted}});
         }
     std::sort(tracks.begin(), tracks.end(), [](const auto& a, const auto& b) { return a.at("track_id") < b.at("track_id"); });
-    return Json{{"type", "tracks"}, {"tracks", tracks}};
+    const auto& room = member->second->room;
+    const auto revision = room_observations_.at(room->Id())->revision->load();
+    return Json{{"type", "tracks"}, {"room_id", room->Id()}, {"revision", revision}, {"tracks", std::move(tracks)}};
 }
 
 /* 订阅房间轨道和成员版本变更 */
@@ -1043,16 +1181,14 @@ void RoomSignalHandler::NotifyTrackChanges()
         {
             auto message = ListTracks(item.first);
             message["type"] = "tracks_changed";
-            message["room_id"] = member.room->Id();
-            message["revision"] = revision;
             snapshot = snapshots.emplace(member.room->Id(), std::move(message)).first;
         }
         if (emit_(item.first, snapshot->second, false))
         {
-            member.notified_track_revision = revision;
+            member.notified_track_revision = snapshot->second.at("revision").get<uint64_t>();
             LOG_EVENT(BaseLogger::DEBUG, "room_tracks_notification_queued", "Room track notification queued",
                 {{"room_id", member.room->Id()}, {"participant_id", member.participant->Id()},
-                 {"connection_id", item.first}, {"revision", revision}});
+                 {"connection_id", item.first}, {"revision", *member.notified_track_revision}});
         }
         // 队列拒绝时不推进版本；关闭由现有通道负责，仍可写的连接会在后续 Tick 重试最新快照。
     }
@@ -1449,6 +1585,8 @@ bool RoomSignalHandler::Renegotiate(
         WebRtcSessionDescription offer;
         if (!session.rtc->CreateLocalOffer(medias, offer))
         {
+            LOG_EVENT(BaseLogger::INFO, "room_sdp_rejected", "Could not create local SDP offer",
+                SdpLogFields(connection, "server_offer", {{"stage", "create_offer"}}, &session));
             error = session.rtc->LastError();
             return;
         }
@@ -1457,13 +1595,19 @@ bool RoomSignalHandler::Renegotiate(
         {
             const auto sdp = sdp::Sdp::Serialize(offer);
             if (sdp.size() > kMaxSdpBytes) throw std::length_error("SDP offer too large");
-            const auto message = Json{{"type", "offer"}, {"session_id", session.id},
+            Json message{{"type", "offer"}, {"session_id", session.id},
                 {"negotiation_id", offer.origin.sess_version}, {"sdp", sdp}};
+            if (session.sdp_revisioned) message["base_revision"] = session.sdp_revision;
             session.pending_offer_id = offer.origin.sess_version;
             if (!emit_ || !emit_(connection, message, false)) throw std::runtime_error("Could not queue SDP offer");
+            LOG_EVENT(BaseLogger::INFO, "room_sdp_offer_queued", "Server SDP offer queued",
+                SdpLogFields(connection, "server_offer", {{"negotiation_id", session.pending_offer_id},
+                    {"offer_bytes", sdp.size()}, {"media_sections", offer.medias.size()}}, &session));
         }
         catch (const std::exception&)
         {
+            LOG_EVENT(BaseLogger::INFO, "room_sdp_rejected", "Could not queue local SDP offer",
+                SdpLogFields(connection, "server_offer", {{"stage", "queue_offer"}}, &session));
             session.rtc->RollbackNegotiation();
             session.pending_offer_id.clear();
             session.negotiation_deadline_ms = 0;
@@ -1610,7 +1754,6 @@ Json RoomSignalHandler::JoinRoom(const std::string& connection, const Participan
     }
     ObserveRoom(target);
     auto member = std::make_unique<Membership>();
-    member->notified_track_revision = room_observations_.at(roomId)->revision->load();
     member->caller = caller; member->room = target;
     member->participant = std::make_shared<room::Participant>(room::ParticipantIdentity{
         id, init.participant.identity.name, member->caller.subject_id}, init.participant.properties,
@@ -1695,7 +1838,8 @@ void RoomSignalHandler::Tick()
                 session.negotiation_deadline_ms = 0;
                 ++stats_.negotiation_timeouts;
                 LOG_EVENT(BaseLogger::INFO, "room_negotiation_timed_out", "Pending SDP negotiation timed out",
-                    {{"connection_id", item.first}, {"session_id", session.id}});
+                    SdpLogFields(item.first, "server_offer", {{"negotiation_id", id},
+                        {"timeout_ms", kNegotiationTimeoutMs}}, &session));
                 if (!emit_ || !emit_(item.first, Json{{"type", "error"}, {"session_id", session.id},
                     {"error", "Negotiation timed out; previous media retained"}, {"negotiation_id", id}}, false))
                     expired.insert(item.first);
@@ -1718,7 +1862,10 @@ void RoomSignalHandler::Tick()
         const auto member = memberships_.find(connection);
         const bool suspended = member != memberships_.end() && member->second->reconnect_deadline_ms != 0;
         RemoveSession(connection);
-        if (!suspended && emit_) emit_(connection, Error("WebRTC connection closed or timed out"), true);
+        if (!suspended && emit_)
+        {
+            emit_(connection, Error("WebRTC connection closed or timed out"), true);
+        }
     }
     NotifyTrackChanges();
     NotifyParticipantChanges();
@@ -1732,7 +1879,10 @@ void RoomSignalHandler::ObserveMediaRegistry()
 {
     const std::weak_ptr<std::atomic<bool>> dirty = core_tracks_dirty_;
     const auto changed = [dirty](const auto&) {
-        if (const auto flag = dirty.lock()) flag->store(true);
+        if (const auto flag = dirty.lock())
+        {
+            flag->store(true);
+        }
     };
     auto& events = media::MediaStreamRegistry::Instance().Events();
     core_track_changed_ = events.Subscribe<media::MediaTrackStateEvent>(changed);

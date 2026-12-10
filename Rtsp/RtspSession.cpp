@@ -7,6 +7,7 @@
 #include "RtspUtil.h"
 #include "HttpUtil.h"
 #include <algorithm>
+#include <charconv>
 #include <limits>
 #include <unordered_set>
 #include <vector>
@@ -14,6 +15,41 @@
 
 namespace rtsp 
 {
+namespace
+{
+const char* StateName(RtspSession::SessionState state)
+{
+    using State = RtspSession::SessionState;
+    switch (state)
+    {
+        case State::Initial: return "initial";
+        case State::Announced: return "announced";
+        case State::Ready: return "ready";
+        case State::Recording: return "recording";
+        case State::Closed: return "closed";
+    }
+    return "unknown";
+}
+
+const char* RequestMethod(std::string_view method)
+{
+    for (const char* name : {"OPTIONS", "DESCRIBE", "ANNOUNCE", "SETUP", "PLAY", "PAUSE", "TEARDOWN", "RECORD"})
+        if (name == method) return name;
+    return "unknown";
+}
+
+int ResponseStatus(std::string_view response)
+{
+    constexpr std::string_view prefix = "RTSP/1.0 ";
+    if (response.size() < prefix.size() + 3 || response.substr(0, prefix.size()) != prefix) return 0;
+    const auto first = response.data() + prefix.size();
+    const auto end = first + 3;
+    int status = 0;
+    const auto parsed = std::from_chars(first, end, status);
+    return parsed.ec == std::errc{} && parsed.ptr == end ? status : 0;
+}
+}
+
 RtspSession::RtspSession(RtspConnection::Ptr conn, std::shared_ptr<service::auth::RtspDigestAuthenticator> digest)
     : task_scheduler_(conn->GetTaskScheduler()), conn_(std::move(conn)),
       rtsp_request_(std::make_unique<RtspRequest>()), digest_(std::move(digest))
@@ -41,7 +77,12 @@ bool RtspSession::OnRead(TcpConnection::Ptr conn, BufferReader& buffer)
 
         auto r = TryConsumeOneFrame(buffer);
         if (r == ParseResult::NEED_MORE) break;
-        if (r == ParseResult::ERROR) return false;
+        if (r == ParseResult::ERROR)
+        {
+            LOG_EVENT(BaseLogger::INFO, "rtsp_frame_rejected", "Invalid RTSP frame",
+                {{"fd", conn_->GetSocket()}, {"buffered_bytes", before}});
+            return false;
+        }
 
         const size_t after = buffer.ReadableBytes();
 
@@ -58,27 +99,35 @@ bool RtspSession::OnRead(TcpConnection::Ptr conn, BufferReader& buffer)
 
 void RtspSession::Start()
 {
-    LOG_INFO("RtspSession started for sockfd: " + std::to_string(conn_->GetSocket()));
+    LOG_EVENT(BaseLogger::DEBUG, "rtsp_session_started", "RTSP session started", {{"fd", conn_->GetSocket()}});
 }
 
 void RtspSession::OnClosed(int reason)
 {
-    (void)reason;
+    LOG_EVENT(BaseLogger::INFO, "rtsp_connection_closed", "RTSP signaling disconnected",
+        {{"fd", conn_->GetSocket()}, {"state", StateName(CurrentState())}, {"reason", reason}});
     (void)lifecycle_.Dispatch(SessionEvent::Close);
     CloseMediaTransports();
     media_session_.reset();
     rtsp_request_.reset();
 }
 
-void RtspSession::SendRaw(std::string_view s,size_t size)
+void RtspSession::SendRaw(std::string_view response, size_t)
+{
+    SendResponse({}, response);
+}
+
+void RtspSession::SendResponse(const RtspRequest::RtspRequestInfo& request, std::string_view response)
 {
     if (!conn_) return;
-
-    if (conn_->Send(s.data(), s.size()) != TcpConnection::SendResult::Queued)
-    {
-        LOG_ERROR("RTSP response could not be queued; closing connection");
-        conn_->Disconnect();
-    }
+    const auto status = ResponseStatus(response);
+    const bool queued = conn_->Send(response.data(), response.size()) == TcpConnection::SendResult::Queued;
+    const int level = !queued ? BaseLogger::ERR : request.method == "OPTIONS" && status < 400 ?
+        BaseLogger::DEBUG : BaseLogger::INFO;
+    LOG_EVENT(level, queued ? "rtsp_response_queued" : "rtsp_response_queue_failed", "RTSP signaling response",
+        {{"fd", conn_->GetSocket()}, {"method", RequestMethod(request.method)}, {"cseq", request.cseq},
+         {"status", status}, {"state", StateName(CurrentState())}, {"response_bytes", response.size()}});
+    if (!queued) conn_->Disconnect();
 }
 
 void RtspSession::OnInterleaved(int channel,const uint8_t*p, int len)
@@ -106,15 +155,20 @@ void RtspSession::Dispatch(const char* p, size_t total)
     if (!rtsp_request_->ParseRequest(p, total, req)) 
     {
         const auto response = RtspRequest::BuildStatusResponse(req.cseq, "400 Bad Request");
-        SendRaw(response, response.size());
+        SendResponse(req, response);
         return;
     }
 
     if (req.cseq < 0) 
     {
+        LOG_EVENT(BaseLogger::INFO, "rtsp_request_rejected", "RTSP request is missing a valid CSeq",
+            {{"fd", conn_->GetSocket()}, {"method", RequestMethod(req.method)}, {"reason", "invalid_cseq"}});
         return;
     }
 
+    LOG_EVENT(BaseLogger::DEBUG, "rtsp_request_parsed", "RTSP request parsed",
+        {{"fd", conn_->GetSocket()}, {"cseq", req.cseq}, {"method", RequestMethod(req.method)},
+         {"request_bytes", total}, {"state", StateName(CurrentState())}});
 
     if (!AuthenticateRequest(req)) return;
     if (req.method == "OPTIONS")  { HandleCmdOptions(req);  return; }
@@ -126,16 +180,21 @@ void RtspSession::Dispatch(const char* p, size_t total)
     if (req.method == "TEARDOWN") { HandleCmdTeardown(req); return; }
     if (req.method == "RECORD")   { HandleCmdRecord(req);   return; }
     const auto response = RtspRequest::BuildStatusResponse(req.cseq, "405 Method Not Allowed");
-    SendRaw(response, response.size());
+    SendResponse(req, response);
 }
 
 bool RtspSession::AuthenticateRequest(const RtspRequest::RtspRequestInfo& req)
 {
     namespace auth = service::auth;
     if (!auth_ || req.method == "OPTIONS") return true;
-    const auto status = [&](const char* value) {
+    const auto rejected = [&](const char* reason) {
+        LOG_EVENT(BaseLogger::INFO, "rtsp_auth_rejected", "RTSP authentication or authorization rejected",
+            {{"fd", conn_->GetSocket()}, {"cseq", req.cseq}, {"method", RequestMethod(req.method)}, {"reason", reason}});
+    };
+    const auto status = [&](const char* value, const char* reason) {
+        rejected(reason);
         const auto response = RtspRequest::BuildStatusResponse(req.cseq, value);
-        SendRaw(response, response.size()); return false;
+        SendResponse(req, response); return false;
     };
     try
     {
@@ -144,33 +203,39 @@ bool RtspSession::AuthenticateRequest(const RtspRequest::RtspRequestInfo& req)
         if (!verified.Succeeded())
         {
             if (verified.error == auth::AuthError::NotConfigured || verified.error == auth::AuthError::InternalError)
-                return status("500 Internal Server Error");
+                return status("500 Internal Server Error", "authenticator_unavailable");
+            rejected(verified.error == auth::AuthError::ExpiredToken ? "nonce_expired" :
+                header.empty() ? "authorization_missing" : "invalid_credentials");
             const auto response = "RTSP/1.0 401 Unauthorized\r\nCSeq: " + std::to_string(req.cseq) +
                 "\r\nWWW-Authenticate: " + digest_->Challenge(verified.error == auth::AuthError::ExpiredToken) +
                 "\r\nContent-Length: 0\r\n\r\n";
-            SendRaw(response, response.size());
+            SendResponse(req, response);
             return false;
         }
         const auto& caller = *verified.context;
-        if (!authenticated_user_.empty() && authenticated_user_ != caller.subject_id) return status("403 Forbidden");
+        if (!authenticated_user_.empty() && authenticated_user_ != caller.subject_id)
+            return status("403 Forbidden", "identity_changed");
         const auto stream = RtspUtil::GetSuffixFromSetupUrl(req.url);
-        if (!auth::IsValidStreamPath(stream)) return status("400 Bad Request");
+        if (!auth::IsValidStreamPath(stream)) return status("400 Bad Request", "invalid_stream_path");
         // 活跃会话不能借用同一 Session ID 操作另一条流。
-        if (CurrentState() != SessionState::Initial && authorized_stream_ != stream) return status("403 Forbidden");
+        if (CurrentState() != SessionState::Initial && authorized_stream_ != stream)
+            return status("403 Forbidden", "stream_changed");
         auth::Action action;
         if (req.method == "ANNOUNCE" || req.method == "SETUP" || req.method == "RECORD" || req.method == "TEARDOWN")
             action = auth::Action::Publish; // 当前 SETUP 仅实现推流接收端。
         else if (req.method == "DESCRIBE" || req.method == "PLAY" || req.method == "PAUSE")
             action = auth::Action::Subscribe;
-        else return status("405 Method Not Allowed");
+        else return status("405 Method Not Allowed", "unsupported_method");
         auth::ResourceContext resource;
         resource.type = auth::ResourceType::Stream; resource.id = stream; resource.stream_id = stream;
-        if (!auth_->Authorize(caller, action, resource).Allowed()) return status("403 Forbidden");
+        if (!auth_->Authorize(caller, action, resource).Allowed()) return status("403 Forbidden", "forbidden");
         authenticated_user_ = caller.subject_id;
         authorized_stream_ = stream;
+        LOG_EVENT(BaseLogger::DEBUG, "rtsp_auth_passed", "RTSP request authorized",
+            {{"fd", conn_->GetSocket()}, {"cseq", req.cseq}, {"method", RequestMethod(req.method)}});
         return true;
     }
-    catch (...) { return status("500 Internal Server Error"); }
+    catch (...) { return status("500 Internal Server Error", "auth_exception"); }
 }
 
 RtspSession::ParseResult RtspSession::TryConsumeOneFrame(BufferReader &buffer)
@@ -304,14 +369,13 @@ void RtspSession::OnRtspResponse(const char *p, size_t total)
 void RtspSession::HandleCmdOptions(RtspRequest::RtspRequestInfo& req)
 {
     std::string res  = rtsp_request_->HandleCmdOptions(req);
-    LOG_INFO("Handling OPTIONS request, response size: " + std::to_string(res.size()));
-    this->SendRaw(res,(size_t)res.size());
+    SendResponse(req, res);
 }
 
 void RtspSession::HandleCmdDescribe(RtspRequest::RtspRequestInfo& req)
 {
     const auto response = RtspRequest::BuildStatusResponse(req.cseq, "501 Not Implemented");
-    SendRaw(response, response.size());
+    SendResponse(req, response);
 }
 
 bool RtspSession::RequireState(const RtspRequest::RtspRequestInfo& req,
@@ -319,7 +383,7 @@ bool RtspSession::RequireState(const RtspRequest::RtspRequestInfo& req,
 {
     if (std::find(allowed.begin(), allowed.end(), CurrentState()) != allowed.end()) return true;
     const auto response = RtspRequest::BuildStatusResponse(req.cseq, "455 Method Not Valid in This State");
-    SendRaw(response, response.size());
+    SendResponse(req, response);
     return false;
 }
 
@@ -336,7 +400,7 @@ void RtspSession::HandleCmdANNOUNCE(RtspRequest::RtspRequestInfo& req)
     std::string res  = rtsp_request_->HandleCmdANNOUNCE(req);
     if (res.empty()) res = RtspRequest::BuildStatusResponse(req.cseq, "400 Bad Request");
     if (res.rfind("RTSP/1.0 200 ", 0) == 0) (void)lifecycle_.Dispatch(SessionEvent::AnnounceOk);
-    this->SendRaw(res,(size_t)res.size());
+    SendResponse(req, res);
 }
 
 void RtspSession::HandleCmdSetup(RtspRequest::RtspRequestInfo& req)
@@ -344,23 +408,26 @@ void RtspSession::HandleCmdSetup(RtspRequest::RtspRequestInfo& req)
     if (!RequireState(req, {SessionState::Initial, SessionState::Announced, SessionState::Ready})) return;
     if (CurrentState() == SessionState::Ready && !req.GetHeader("session").empty() && !HasMatchingSession(req)) {
         const auto response = RtspRequest::BuildStatusResponse(req.cseq, "454 Session Not Found");
-        SendRaw(response, response.size());
+        SendResponse(req, response);
         return;
     }
     std::shared_ptr<TransportBinding> pending;
     RtspTransport negotiated;
+    const char* transportFailure = nullptr;
+    const char* transportType = "";
     const auto response = rtsp_request_->HandleCmdSetup(req,
         [&](uint64_t endpoint_id, RtspTransport& transport) {
+            transportType = transport.lower_transport == "TCP" ? "tcp_interleaved" : "udp_unicast";
             pending = std::make_shared<TransportBinding>();
             pending->endpoint_id = endpoint_id;
             const auto description = rtsp_request_->GetMediaSession()->GetTrackDescription(req.GetControlFromUrl());
-            if (!description) return false;
+            if (!description) { transportFailure = "track_description_missing"; return false; }
             pending->track_id = std::to_string(description->getTrackIndex());
             if (transport.lower_transport == "TCP") {
                 const auto rtp_channel = static_cast<uint8_t>(transport.interleaved_rtp);
                 const auto rtcp_channel = static_cast<uint8_t>(transport.interleaved_rtcp);
                 if (media_transports_.count(rtp_channel) || media_transports_.count(rtcp_channel))
-                    return false;
+                { transportFailure = "interleaved_channel_in_use"; return false; }
                 pending->interleaved = std::make_shared<media::transport::RtspInterleavedTransport>(
                     endpoint_id, conn_, rtp_channel, rtcp_channel);
                 pending->transport = pending->interleaved;
@@ -370,7 +437,7 @@ void RtspSession::HandleCmdSetup(RtspRequest::RtspRequestInfo& req)
                     SocketUtil::GetSocketIp(conn_->GetSocket()), conn_->GetIp(),
                     static_cast<uint16_t>(transport.client_rtp_port),
                     static_cast<uint16_t>(transport.client_rtcp_port));
-                if (!udp) return false;
+                if (!udp) { transportFailure = "udp_bind_failed"; return false; }
                 transport.server_rtp_port = udp->LocalPort(MediaPacketType::Rtp);
                 transport.server_rtcp_port = udp->LocalPort(MediaPacketType::Rtcp);
                 pending->transport = std::move(udp);
@@ -401,37 +468,60 @@ void RtspSession::HandleCmdSetup(RtspRequest::RtspRequestInfo& req)
             });
         }
         (void)lifecycle_.Dispatch(SessionEvent::SetupOk);
+        LOG_EVENT(BaseLogger::INFO, "rtsp_transport_bound", "RTSP track transport bound", [&] {
+            packetia::logging::LogFields fields{
+                {"fd", conn_->GetSocket()}, {"cseq", req.cseq}, {"session_id", media_session_->GetId()},
+                {"endpoint_id", endpoint_id}, {"track_id", pending->track_id}, {"transport", transportType}};
+            if (negotiated.lower_transport == "TCP")
+            {
+                fields.emplace_back("rtp_channel", negotiated.interleaved_rtp);
+                fields.emplace_back("rtcp_channel", negotiated.interleaved_rtcp);
+            }
+            else
+            {
+                fields.emplace_back("server_rtp_port", negotiated.server_rtp_port);
+                fields.emplace_back("server_rtcp_port", negotiated.server_rtcp_port);
+            }
+            return fields;
+        }());
     }
-    SendRaw(response, response.size());
+    else
+    {
+        LOG_EVENT(BaseLogger::INFO, "rtsp_setup_rejected", "RTSP SETUP could not bind the track",
+            {{"fd", conn_->GetSocket()}, {"cseq", req.cseq}, {"status", ResponseStatus(response)},
+             {"stage", rtsp_request_->GetLastSetupFailure()}, {"transport", transportType},
+             {"reason", transportFailure ? transportFailure : rtsp_request_->GetLastSetupFailure()}});
+    }
+    SendResponse(req, response);
 }
 void RtspSession::HandleCmdRecord(RtspRequest::RtspRequestInfo& req)
 {
     if (!RequireState(req, {SessionState::Ready, SessionState::Recording})) return;
     if (!HasMatchingSession(req)) {
         const auto response = RtspRequest::BuildStatusResponse(req.cseq, "454 Session Not Found");
-        SendRaw(response, response.size());
+        SendResponse(req, response);
         return;
     }
     std::string res  = rtsp_request_->HandleCmdRecord(req);
     if (res.empty()) res = RtspRequest::BuildStatusResponse(req.cseq, "454 Session Not Found");
     if (res.rfind("RTSP/1.0 200 ", 0) == 0) (void)lifecycle_.Dispatch(SessionEvent::RecordOk);
-    this->SendRaw(res,(size_t)res.size());
+    SendResponse(req, res);
 }
 void RtspSession::HandleCmdPlay(RtspRequest::RtspRequestInfo& req)
 {
     const auto response = RtspRequest::BuildStatusResponse(req.cseq, "501 Not Implemented");
-    SendRaw(response, response.size());
+    SendResponse(req, response);
 }
 void RtspSession::HandleCmdPause(RtspRequest::RtspRequestInfo& req)
 {
     const auto response = RtspRequest::BuildStatusResponse(req.cseq, "501 Not Implemented");
-    SendRaw(response, response.size());
+    SendResponse(req, response);
 }
 void RtspSession::HandleCmdTeardown(RtspRequest::RtspRequestInfo& req)
 {
     if (!HasMatchingSession(req)) {
         const auto response = RtspRequest::BuildStatusResponse(req.cseq, "454 Session Not Found");
-        SendRaw(response, response.size());
+        SendResponse(req, response);
         return;
     }
     if (!RequireState(req, {SessionState::Ready, SessionState::Recording})) return;
@@ -440,7 +530,7 @@ void RtspSession::HandleCmdTeardown(RtspRequest::RtspRequestInfo& req)
     rtsp_request_ = rtsp_request_->CreateNextPublication();
     (void)lifecycle_.Dispatch(SessionEvent::Teardown);
     const auto response = RtspRequest::BuildStatusResponse(req.cseq, "200 OK");
-    SendRaw(response, response.size());
+    SendResponse(req, response);
 }
 
 void RtspSession::CloseMediaTransports()

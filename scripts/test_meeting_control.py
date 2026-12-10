@@ -342,9 +342,17 @@ def run(control, sfu, media_node=None, media_report=None, agent_worker=None, age
             check(agent_member['subject_id'] == agent['agent_id'] and
                 not agent_member['permissions']['can_publish'] and not agent_member['permissions']['can_subscribe'],
                 'SFU participant did not have the agent identity and signaling-only grant')
+            first_page = manage(rooms[0], 'participants', {'limit': 1})
+            continuation = {'limit': 1, 'revision': first_page['revision'], 'cursor': first_page['next_cursor']}
+            second_page = manage(rooms[0], 'participants', continuation)
+            check(first_page['assignment_id'] == second_page['assignment_id'] == a['assignment_id'] and
+                first_page['participants'][0]['participant_id'] != second_page['participants'][0]['participant_id'],
+                'room owner pagination did not keep the same assignment and revision')
             check(post(public, agent_path + '/stop', agent_session, owner_token)['state'] == 'stopping',
                 'agent stop did not send leave')
             eventually(lambda: manage(rooms[0], 'participants')['total'] == 1)
+            check(manage(rooms[0], 'participants', continuation, 409).get('code') == 'snapshot_changed',
+                'room owner pagination did not detect a changed roster')
             wait_for_agent_removal(agent_session)
             closing_agent = start_agent(rooms[1])
             other, other_joined = connect(b)
@@ -382,6 +390,15 @@ def run(control, sfu, media_node=None, media_report=None, agent_worker=None, age
             next_route = eventually(lambda: (lambda value: value if value['assignment_id'] != a['assignment_id'] else None)(admit(rooms[0], bob_token)))
             fresh, new_join = connect(next_route)
             check(new_join['type'] == 'joined' and not new_join['participant']['permissions']['can_publish'], 'new join ignored persistent role')
+            new_owner, new_owner_joined = connect(admit(rooms[0]))
+            check(new_owner_joined['type'] == 'joined', 'owner could not join the new assignment')
+            new_page = manage(rooms[0], 'participants', {'limit': 1})
+            check(new_page['revision'] == first_page['revision'] and new_page['assignment_id'] != first_page['assignment_id'],
+                'test did not recreate a roster at the same revision under a new assignment')
+            stale_page = manage(rooms[0], 'participants', continuation, 409)
+            check(stale_page.get('error', {}).get('code') == 'snapshot_changed',
+                'old cursor crossed room assignments at the same revision')
+            new_owner.request({'type': 'leave'})
             released = post(internal, '/internal/v1/rooms/release', dict(node_id=a['node_id'], instance_id=a['instance_id'],
                 room_id=rooms[0], assignment_id=a['assignment_id']), credentials[a['node_id']])
             check(not released['released'] and admit(rooms[0], bob_token)['assignment_id'] == next_route['assignment_id'], 'old release cleared new binding')

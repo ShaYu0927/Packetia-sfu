@@ -24,10 +24,9 @@ struct SignalRequest
                       RemoveParticipant, Publish, Subscribe, Unpublish, Unsubscribe, Offer, Answer, Rollback, RestartIce,
                       SetAudioSubscription, SetTrackMuted };
 
-    static Type ParseType(std::string_view name)
-    {
-        static constexpr std::pair<std::string_view, Type> types[] = {
-            {"close", Type::Leave}, {"leave", Type::Leave},
+private:
+    inline static constexpr std::pair<const char*, Type> types[] = {
+            {"leave", Type::Leave}, {"close", Type::Leave},
             {"join", Type::Join}, {"resume", Type::Resume}, {"tracks", Type::Tracks},
             {"participants", Type::Participants}, {"participant", Type::Participant},
             {"update_participant", Type::UpdateParticipant}, {"remove_participant", Type::RemoveParticipant},
@@ -37,16 +36,28 @@ struct SignalRequest
             {"set_audio_subscription", Type::SetAudioSubscription}, {"set_track_muted", Type::SetTrackMuted},
             {"offer", Type::Offer}, {"answer", Type::Answer}, {"rollback", Type::Rollback},
             {"restart_ice", Type::RestartIce}
-        };
+    };
+
+public:
+    static Type ParseType(std::string_view name)
+    {
         for (const auto& type : types)
             if (type.first == name) return type.second;
         return Type::Unknown;
+    }
+
+    static const char* TypeName(Type value)
+    {
+        for (const auto& type : types)
+            if (type.second == value) return type.first;
+        return "unknown";
     }
 
     Type type = Type::Unknown;
     Json body;
     // 边界解析错误也进入同一个请求 FIFO，避免越过先前请求的响应。
     Json rejection;
+    uint64_t received_at_us = 0;
 };
 
 struct SignalResponse
@@ -55,6 +66,7 @@ struct SignalResponse
     bool close_after = false;
     bool initial = false;
     uint64_t admission_generation = 0;
+    uint64_t request_sequence = 0;
 };
 inline Json Error(const std::string& error)
 { return Json{{"type", "error"}, {"error", error}}; }

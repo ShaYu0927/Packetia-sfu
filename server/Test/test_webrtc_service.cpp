@@ -604,14 +604,18 @@ void RunNegotiationGuards()
     Require(client.Request(reoffer).value("type", "") == "error", "bare offer created session");
     const auto joined = Join(client, "guard-publisher", "negotiation");
     Require(client.Request(reoffer).value("type", "") == "error", "offer bypassed explicit publish admission");
-    const auto initial = client.Request({{"type", "publish"}, {"sdp", Offer()}});
+    Require(client.Request({{"type", "publish"}, {"sdp", Offer()}, {"sdp_revisioned", "true"}})
+        .value("type", "") == "error", "accepted invalid revision mode");
+    const auto initial = client.Request({{"type", "publish"}, {"sdp", Offer()}, {"sdp_revisioned", true}});
     CheckAnswer(initial, config.udp_port);
+    Require(initial.at("sdp_revision") == 1, "initial publish did not initialize the SDP revision");
     const auto sessionId = initial.at("session_id").get<uint64_t>();
     const auto publisher = joined.at("participant_id").get<std::string>();
     const auto endpoint = std::dynamic_pointer_cast<media::SfuEndpoint>(
         utils::EndpointManager::Instance().Find(sessionId));
     Require(endpoint && endpoint->PublishedTrackCount() == 2, "initial room publication missing");
-    Require(client.Request(reoffer).value("type", "") == "error", "room reoffer changed established routes");
+    Require(client.Request({{"type", "offer"}, {"session_id", sessionId}, {"sdp", Offer()}})
+        .value("type", "") == "error", "accepted an unversioned reoffer");
     Require(client.Request({{"type", "answer"}, {"negotiation_id", "unsolicited"}, {"sdp", Offer()}})
         .value("type", "") == "error", "unsolicited answer accepted");
     Require(client.Request({{"type", "rollback"}, {"negotiation_id", "unsolicited"}})
@@ -624,6 +628,7 @@ void RunNegotiationGuards()
 
     Client viewer(config.websocket_port);
     Join(viewer, "guard-viewer", "negotiation");
+    Require(viewer.ReceiveTrackChange().at("tracks").size() == 2, "initial tracks were not announced");
     auto viewerOffer = ParseDescription(reoffer, sdp::SdpType::Offer);
     viewerOffer.medias[1].port = 0;
     viewerOffer.medias[1].direction = sdp::MediaDirection::Inactive;
@@ -643,12 +648,15 @@ void RunNegotiationGuards()
     ::TrackInfo audio;
     Require(endpoint->GetPublishedTrack("a", audio), "published audio missing");
     const media::MediaTrackRef audioRef{stream->GetId(), static_cast<media::TrackId>(audio.track_index)};
-    const auto renegotiate = [&](const sdp::SdpSession& offer) {
-        return client.Request({{"type", "offer"}, {"session_id", sessionId}, {"sdp", sdp::Sdp::Serialize(offer)}});
+    uint64_t currentRevision = 1;
+    const auto makeOffer = [&](const sdp::SdpSession& offer, const std::string& requestId) {
+        return Json{{"type", "offer"}, {"session_id", sessionId}, {"sdp", sdp::Sdp::Serialize(offer)},
+            {"base_revision", currentRevision}, {"request_id", requestId}};
     };
     const auto checkAnswer = [&](const Json& reply) {
-        Require(reply.value("type", "") == "answer" && reply.value("session_id", uint64_t{0}) == sessionId,
-            reply.dump().c_str());
+        Require(reply.value("type", "") == "answer" && reply.value("session_id", uint64_t{0}) == sessionId &&
+            reply.at("sdp_revision") == currentRevision + 1, reply.dump().c_str());
+        ++currentRevision;
     };
     auto offer = ParseDescription(reoffer, sdp::SdpType::Offer);
     auto screen = offer.medias[1];
@@ -658,55 +666,107 @@ void RunNegotiationGuards()
     offer.medias.push_back(screen);
     offer.bundle.mids.push_back(screen.mid);
     offer.origin.sess_version = "2";
-    const auto added = renegotiate(offer);
+    const auto addOffer = makeOffer(offer, "add-screen");
+    const auto added = client.Request(addOffer);
     checkAnswer(added);
-    Require(viewer.ReceiveTrackChange().at("tracks").size() == 3 && stream->GetTracks().size() == 3 &&
+    const auto addedTracks = viewer.ReceiveTrackChange();
+    Require(addedTracks.at("tracks").size() == 3 && stream->GetTracks().size() == 3 &&
         endpoint->PublishedTrackCount() == 3, "screen was not added to the existing publication");
     const auto updated = ParseDescription(added, sdp::SdpType::Answer);
     Require(updated.ice.ufrag == ParseDescription(initial, sdp::SdpType::Answer).ice.ufrag &&
         downstream->SubscriptionCount() == 1 && streams.FindTrack(audioRef)->consumers.size() == 1,
         "adding a track replaced ICE or the existing audio route");
 
+    Require(client.Request(addOffer) == added, "replayed offer generated a different Answer");
+    auto stale = offer;
+    stale.origin.sess_version = "3";
+    stale.medias[2].direction = sdp::MediaDirection::Inactive;
+    auto staleOffer = makeOffer(stale, "stale-offer");
+    staleOffer["base_revision"] = 1;
+    const auto conflict = client.Request(staleOffer);
+    Require(conflict.value("code", "") == "sdp_revision_conflict" && conflict.at("sdp_revision") == 2,
+        "a fresh SDP origin bypassed the base revision");
+    staleOffer["request_id"] = "add-screen";
+    Require(client.Request(staleOffer).value("code", "") == "sdp_request_id_conflict",
+        "an existing request ID accepted different SDP");
+    const auto currentTracks = viewer.Request({{"type", "tracks"}});
+    Require(currentTracks.at("revision") == addedTracks.at("revision") && viewer.PendingTrackChanges() == 0 &&
+        currentTracks.at("tracks") == addedTracks.at("tracks"), "retry or stale offer changed the room tracks");
+
     auto invalid = offer;
     invalid.origin.sess_version = "3";
     invalid.medias[2].ssrcs = invalid.medias[0].ssrcs;
-    Require(renegotiate(invalid).value("type", "") == "error" && endpoint->PublishedTrackCount() == 3 &&
+    Require(client.Request(makeOffer(invalid, "invalid")).value("type", "") == "error" && endpoint->PublishedTrackCount() == 3 &&
         stream->GetTracks().size() == 3 && downstream->SubscriptionCount() == 1,
         "rejected reoffer changed an existing track or route");
     offer.origin.sess_version = "3";
     offer.medias[2].direction = sdp::MediaDirection::Inactive;
-    checkAnswer(renegotiate(offer));
+    checkAnswer(client.Request(makeOffer(offer, "remove-screen")));
+    Require(client.Request(addOffer).value("code", "") == "sdp_revision_conflict",
+        "replayed an Answer from an obsolete revision");
     Require(viewer.ReceiveTrackChange().at("tracks").size() == 2 && stream->GetTracks().size() == 2 &&
         endpoint->PublishedTrackCount() == 2 && downstream->SubscriptionCount() == 1,
         "removing screen affected the retained audio route");
 
     offer.origin.sess_version = "4";
     offer.medias[2].direction = sdp::MediaDirection::SendOnly;
-    checkAnswer(renegotiate(offer));
+    checkAnswer(client.Request(makeOffer(offer, "restore-screen")));
     Require(viewer.ReceiveTrackChange().at("tracks").size() == 3, "screen MID could not be resumed");
 
     std::string error;
     auto serverMedia = updated.medias;
     Require(service->Renegotiate(sessionId, serverMedia, error), error.c_str());
     const auto localOffer = client.Receive();
-    Require(localOffer.value("type", "") == "offer", localOffer.dump().c_str());
-    Require(client.Request({{"type", "rollback"}, {"session_id", sessionId},
-        {"negotiation_id", localOffer.at("negotiation_id")}}).value("type", "") == "rolled_back" &&
+    Require(localOffer.value("type", "") == "offer" && localOffer.at("base_revision") == currentRevision,
+        localOffer.dump().c_str());
+    const auto rolledBack = client.Request({{"type", "rollback"}, {"session_id", sessionId},
+        {"negotiation_id", localOffer.at("negotiation_id")}});
+    Require(rolledBack.value("type", "") == "rolled_back" && rolledBack.at("sdp_revision") == currentRevision &&
         endpoint->PublishedTrackCount() == 3, "rollback changed the room's active publication");
 
     offer.origin.sess_version = "5";
     for (auto& media : offer.medias) media.direction = sdp::MediaDirection::Inactive;
-    checkAnswer(renegotiate(offer));
+    checkAnswer(client.Request(makeOffer(offer, "pause-all")));
     Require(viewer.ReceiveTrackChange().at("tracks").empty() && stream->GetTracks().empty() &&
         utils::EndpointManager::Instance().Find(sessionId) == endpoint, "empty publication removed the session");
     offer.origin.sess_version = "6";
     offer.medias[0].direction = sdp::MediaDirection::SendOnly;
-    checkAnswer(renegotiate(offer));
+    const auto restoreOffer = makeOffer(offer, "restore-audio");
+    const auto restored = client.Request(restoreOffer);
+    checkAnswer(restored);
     Require(viewer.ReceiveTrackChange().at("tracks").size() == 1 && streams.FindTrack(audioRef),
         "audio could not resume in the original session");
 
+    client.Close();
+    const auto deadline = std::chrono::steady_clock::now() + 2s;
+    while (!service->GetStats().reconnecting_participants && std::chrono::steady_clock::now() < deadline)
+        std::this_thread::sleep_for(5ms);
+    Require(service->GetStats().reconnecting_participants == 1, "publisher did not wait for signaling recovery");
+    Client recovered(config.websocket_port);
+    const auto resume = recovered.Request({{"type", "resume"}, {"room_id", "negotiation"},
+        {"token", RoomToken("guard-publisher", "negotiation")}, {"participant_id", publisher},
+        {"resume_token", joined.at("resume_token")}});
+    Require(resume.value("type", "") == "resumed" && resume.at("media_sessions").size() == 1 &&
+        resume.at("media_sessions")[0].at("sdp_revision") == currentRevision, "resume lost the committed version");
+    Require(recovered.Request(restoreOffer) == restored, "resume lost the last committed Answer");
+
+    offer.origin.sess_version = "7";
+    offer.ice.ufrag = "revision";
+    offer.ice.pwd = "revisiontesticerestartpwd";
+    for (auto& media : offer.medias) media.ice = offer.ice;
+    auto restart = makeOffer(offer, "ice-restart");
+    restart["type"] = "restart_ice";
+    auto missingSession = restart;
+    missingSession.erase("session_id");
+    Require(recovered.Request(missingSession).value("type", "") == "error", "versioned ICE restart inferred a session");
+    const auto restarted = recovered.Request(restart);
+    checkAnswer(restarted);
+    Require(recovered.Request(restart) == restarted, "ICE restart retry changed the negotiated credentials");
+    Require(recovered.Request(restoreOffer).value("code", "") == "sdp_revision_conflict",
+        "ICE restart retained a replay from an older SDP revision");
+
     Require(viewer.Request({{"type", "close"}}).value("type", "") == "closed", "viewer close failed");
-    Require(client.Request({{"type", "close"}}).value("type", "") == "closed", "room close failed");
+    Require(recovered.Request({{"type", "close"}}).value("type", "") == "closed", "room close failed");
     WaitForEndpoints(baseline);
     service->Stop();
     loop.Stop();
@@ -1012,6 +1072,15 @@ void RunMembers()
         "revoked self-update permission remained effective");
     const auto ownerPublication = admin.Request({{"type", "publish"}, {"sdp", Offer()}});
     CheckAnswer(ownerPublication, config.udp_port);
+    Client lateViewer(config.websocket_port);
+    lateViewer.Send(1, Json{{"type", "join"}, {"room_id", "members"}, {"token", RoomToken("late-viewer", "members")}}.dump());
+    Require(lateViewer.ReceiveFrame().value("type", "") == "joined", "initial reply did not precede track snapshot");
+    const auto initialTracks = lateViewer.ReceiveTrackChange();
+    const auto queriedTracks = lateViewer.Request({{"type", "tracks"}});
+    Require(initialTracks.at("room_id") == "members" && initialTracks.at("tracks").size() == 2 &&
+        initialTracks.at("revision") == queriedTracks.at("revision") &&
+        initialTracks.at("tracks") == queriedTracks.at("tracks"), "late join missed the existing track snapshot");
+    lateViewer.Request({{"type", "leave"}});
     auto browser = ParseDescription({{"sdp", Offer()}}, sdp::SdpType::Offer);
     Json bindings = Json::array();
     for (auto& media : browser.medias)
@@ -1036,6 +1105,8 @@ void RunMembers()
     };
     user.Close(); waitReconnecting(1);
     Require(query(userId).at("participant").at("state") == "reconnecting", "member query lost recovery state");
+    Require(admin.Request({{"type", "unpublish"}, {"session_id", ownerPublication.at("session_id")}})
+        .value("type", "") == "unpublished", "could not remove tracks during disconnect");
     Client resumed(config.websocket_port);
     const Json resume = {{"type", "resume"}, {"room_id", "members"}, {"token", userToken},
         {"participant_id", userId}, {"resume_token", userJoined.at("resume_token")}};
@@ -1043,6 +1114,9 @@ void RunMembers()
     Require(recovered.value("type", "") == "resumed" && !recovered.at("participant").at("permissions").at("can_publish").get<bool>() &&
         recovered.at("participant").at("name") == "Alice" && recovered.at("ice_restart") == false,
         "resume restored stale token grants or discarded profile");
+    const auto recoveredTracks = resumed.ReceiveTrackChange();
+    Require(recoveredTracks.at("tracks").empty() && recoveredTracks.at("revision") > initialTracks.at("revision"),
+        "resume failed to clear obsolete tracks");
     Require(resumed.Request({{"type", "subscribe"}, {"sdp", Offer()}, {"tracks", bindings}}).value("code", "") == "forbidden",
         "resume restored revoked subscription permission");
     Require(admin.Request({{"type", "remove_participant"}, {"participant_id", userId}}).value("type", "") == "participant_removed",

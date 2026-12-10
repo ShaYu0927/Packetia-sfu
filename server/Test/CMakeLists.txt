@@ -50,7 +50,7 @@ add_executable(test_stream_services
     ${PACKETIA_SERVER_ROOT}/service/AIService/AIService.cpp
     ${PACKETIA_SERVER_ROOT}/service/AIService/AIOrchestrator.cpp
     ${PACKETIA_SERVER_ROOT}/service/AIService/UnavailableModelProvider.cpp
-    ${PACKETIA_SERVER_ROOT}/media/frame/EncodedFrameRouter.cpp
+    ${PACKETIA_SERVER_ROOT}/media/routing/EncodedFrameRouter.cpp
     ${PACKETIA_SERVER_ROOT}/utils/WorkerRegistry.cpp
     ${PACKETIA_SERVER_ROOT}/utils/ShardedWorkerPool.cpp
     ${PACKETIA_SERVER_ROOT}/utils/MediaLatency.cpp
@@ -61,13 +61,10 @@ target_include_directories(test_stream_services PRIVATE
 target_include_directories(test_stream_services PRIVATE
     ${PACKETIA_SERVER_ROOT}/service/core
     ${PACKETIA_SERVER_ROOT}/service/AIService
-    ${PACKETIA_SERVER_ROOT}/media/frame
+    ${PACKETIA_SERVER_ROOT}/media/routing
     ${PACKETIA_SERVER_ROOT}/media/types
     ${PACKETIA_SERVER_ROOT}/Common/memory)
-if(NOT TARGET packetia_recording_index)
-    add_subdirectory("${PACKETIA_SERVER_ROOT}/service/RecordService/Index" recording-index)
-endif()
-target_link_libraries(test_stream_services PRIVATE packetia_config packetia_recording_index packetia_threads packetia_monitoring)
+target_link_libraries(test_stream_services PRIVATE packetia_config packetia_threads packetia_monitoring)
 add_test(NAME stream_services COMMAND test_stream_services)
 set_tests_properties(stream_services PROPERTIES TIMEOUT 30)
 

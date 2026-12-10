@@ -37,7 +37,10 @@ public:
     uint64_t Id() const noexcept override { return transport_->Id(); }
     MediaTransportProtocol Protocol() const noexcept override { return transport_->Protocol(); }
     MediaTransportState State() const noexcept override
-    { const auto route = route_.lock(); return !route || route->Closed() ? MediaTransportState::Closed : transport_->State(); }
+    {
+        const auto route = route_.lock();
+        return !route || route->Closed() ? MediaTransportState::Closed : transport_->State();
+    }
     SendResult Send(MediaPacketType type, const uint8_t* data, size_t size, bool retransmit) override
     {
         const auto route = route_.lock();
@@ -54,11 +57,19 @@ public:
         const auto route = route_.lock();
         if (!route || route->Closed()) return SendResult::Closed;
         if (!route->CanDeliver()) return SendResult::NotWritable;
-        if (!route->CanSendMedia() &&
-            !(route->probe_cluster_id.load() >= 0 && !retransmit && IsPadding(data, size)))
+        const bool padding = !retransmit && IsPadding(data, size);
+        if (!route->CanSendMedia() && !(route->probe_cluster_id.load() >= 0 && padding))
             return SendResult::NotWritable;
+
+        std::optional<RtpVideoFrame> frame;
+        if (!retransmit && !padding && route->codec == CodecId::H264 && Protocol() == MediaTransportProtocol::WebRtc)
+        {
+            RtpHeader header;
+            if (header.InputFromBuffer(data, size))
+                frame = RtpVideoFrame{header.getSSRC(), header.getTimestamp(), header.getMarker()};
+        }
         return transport_->SendWithValidity(MediaPacketType::Rtp, data, size, retransmit,
-            Validity(MediaPacketType::Rtp, !retransmit && IsPadding(data, size)), std::move(on_sent));
+            Validity(MediaPacketType::Rtp, padding), std::move(on_sent), frame);
     }
     SendResult SendProbeRtp(const uint8_t* data, size_t size, RtpProbePacing probe,
                             std::function<bool()> valid, std::function<void()> on_sent) override
@@ -170,7 +181,9 @@ bool DownlinkTrackManager::Subscribe(const std::string& id, const ::TrackInfo& s
         route->codec = source_info.codec_id;
         route->audio = source_info.codec_id != CodecId::H264 && source_info.codec_id != CodecId::H265;
         route->send_transport = std::make_shared<ConsumerTransport>(transport, route);
-        route->sender = std::make_shared<rtsp::RtpSenderTrack>(params->second.config, route->send_transport);
+        auto config = params->second.config;
+        config.sample_video_frames = route->codec == CodecId::H264 && transport->Protocol() == MediaTransportProtocol::WebRtc;
+        route->sender = std::make_shared<rtsp::RtpSenderTrack>(config, route->send_transport);
         route->sender->SetKeyFrameRequestCallback(std::move(callbacks.request_keyframe));
         route->sender->SetRetransmitScheduler(std::move(callbacks.schedule_retransmit));
         subscriptions_.emplace(id, route);

@@ -114,6 +114,10 @@ bool SignalSessionCoordinator::ConfirmInitial(const SignalKey& key, uint64_t adm
 void SignalSessionCoordinator::Expire(Entry& entry)
 {
     if (entry.closing) return;
+    const auto& key = entry.session->Key();
+    LOG_EVENT(BaseLogger::INFO, "room_signal_admission_timed_out", "Room signaling admission timed out",
+        {{"connection_id", key.connection}, {"generation", key.generation}, {"timeout_ms", timeout_ms_},
+         {"stage", entry.initial_pending ? "initial_response" : entry.admitting ? "room_binding" : "waiting_for_join"}});
     ++stats_.admission_timeouts;
     entry.closing = true;
     if (entry.initial_pending || entry.admitting)
@@ -128,11 +132,17 @@ void SignalSessionCoordinator::Receive(const SignalKey& key, SignalRequest reque
     auto entry = Find(key);
     if (!entry || stopped_ || entry->closing || entry->session->IsCancelled()) { complete(); return; }
     if (entry->deadline && Timestamp::NowMs() >= entry->deadline) { Expire(*entry); complete(); return; }
-    if (!request.rejection.is_null()) { entry->session->Respond(std::move(request.rejection)); complete(); return; }
     using Type = SignalRequest::Type;
     const auto type = request.type;
     const bool admission = type == Type::Join || type == Type::Resume;
     const auto started = Timestamp::NowUs();
+    const RequestTiming timing{++entry->next_request_sequence, started,
+        request.received_at_us && request.received_at_us <= started ? started - request.received_at_us : 0};
+    if (!request.rejection.is_null())
+    {
+        Finish(key, type, false, false, timing, std::move(request.rejection), std::move(complete));
+        return;
+    }
     std::optional<ParticipantInit> init;
     if (admission)
     {
@@ -142,12 +152,12 @@ void SignalSessionCoordinator::Receive(const SignalKey& key, SignalRequest reque
             auto result = validator_.Validate(request);
             if (!result.init)
             {
-                Finish(key, type, true, false, started, std::move(result.error), std::move(complete));
+                Finish(key, type, true, false, timing, std::move(result.error), std::move(complete));
                 return;
             }
             init = std::move(result.init);
         }
-        catch (...) { Finish(key, type, true, false, started, Error("Invalid signaling request"), std::move(complete)); return; }
+        catch (...) { Finish(key, type, true, false, timing, Error("Invalid signaling request"), std::move(complete)); return; }
         if (entry->shard == kUnbound) entry->shard = SelectOwner(init->room_id, rooms_.size());
         entry->admitting = true;
         // 已入房后的重复入房失败不能把原成员当成本次资源回滚。
@@ -156,45 +166,64 @@ void SignalSessionCoordinator::Receive(const SignalKey& key, SignalRequest reque
     }
     if (entry->shard == kUnbound)
     {
-        entry->session->Respond(type == Type::Leave ? Json{{"type", "closed"}} : AuthError(service::auth::AuthError::Unauthenticated));
-        complete(); return;
+        Finish(key, type, false, false, timing,
+            type == Type::Leave ? Json{{"type", "closed"}} : AuthError(service::auth::AuthError::Unauthenticated),
+            std::move(complete));
+        return;
     }
     const auto shard = entry->shard;
     const auto room = rooms_[shard];
     const auto session = entry->session;
     const auto weak = weak_from_this();
     const auto front = owner_;
+    const auto posted = Timestamp::NowUs();
     auto task = [weak, front, room, shard, session, key, request = std::move(request), init = std::move(init),
-                 type, admission, started, complete]() mutable {
+                 type, admission, timing, posted, complete]() mutable {
+        auto measured = timing;
+        const auto handling = Timestamp::NowUs();
+        measured.owner_wait_us = handling - posted;
         Json response;
         if (!session->IsCancelled()) response = room.handler->Handle(key.connection, request, init ? &*init : nullptr);
+        measured.handler_us = Timestamp::NowUs() - handling;
         const auto participants = room.handler->ParticipantCount();
         const auto reconnecting = room.handler->ReconnectingCount();
         const auto counters = *room.stats;
-        auto finish = [weak, shard, key, type, admission, started, response = std::move(response),
+        auto finish = [weak, shard, key, type, admission, measured, response = std::move(response),
                        participants, reconnecting, counters, complete]() mutable {
             if (auto self = weak.lock())
             {
                 self->Refresh(shard, participants, reconnecting, counters);
-                self->Finish(key, type, admission, true, started, std::move(response), std::move(complete));
+                self->Finish(key, type, admission, true, measured, std::move(response), std::move(complete));
             }
             else complete();
         };
         if (front->IsCurrentThread()) finish();
-        else if (!front->Post(std::move(finish))) { session->Cancel(); complete(); }
+        else if (!front->Post(std::move(finish)))
+        {
+            LOG_EVENT(BaseLogger::ERR, "room_signal_dispatch_failed", "Could not return signaling response to the network thread",
+                {{"connection_id", key.connection}, {"generation", key.generation},
+                 {"request_sequence", measured.sequence}, {"operation", SignalRequest::TypeName(type)}, {"stage", "return_to_network"}});
+            session->Cancel(); complete();
+        }
     };
     try { PostRoom(shard, std::move(task)); }
-    catch (...) { entry->session->Cancel(); complete(); }
+    catch (...)
+    {
+        LOG_EVENT(BaseLogger::ERR, "room_signal_dispatch_failed", "Could not dispatch signaling request to the room",
+            {{"connection_id", key.connection}, {"generation", key.generation},
+             {"request_sequence", timing.sequence}, {"operation", SignalRequest::TypeName(type)}, {"stage", "post_to_room"}});
+        session->Cancel(); complete();
+    }
 }
 void SignalSessionCoordinator::Finish(const SignalKey& key, SignalRequest::Type type, bool admission,
-    bool validated, uint64_t started, Json response, Complete complete)
+    bool validated, RequestTiming timing, Json response, Complete complete)
 {
     auto entry = Find(key);
     const bool resume = type == SignalRequest::Type::Resume;
     const bool success = response.is_object() && response.value("type", "") == (resume ? "resumed" : "joined");
     if (admission)
     {
-        const auto duration = Timestamp::NowUs() - started;
+        const auto duration = Timestamp::NowUs() - timing.started_us;
         auto& total = resume ? stats_.resume_duration_us_total : stats_.join_duration_us_total;
         auto& maximum = resume ? stats_.resume_duration_us_max : stats_.join_duration_us_max;
         total += duration; maximum = std::max(maximum, duration);
@@ -206,10 +235,12 @@ void SignalSessionCoordinator::Finish(const SignalKey& key, SignalRequest::Type 
             LOG_EVENT(BaseLogger::INFO, "room_signal_admission_rejected", "Room signaling admission rejected",
                 {{"connection_id", key.connection}, {"generation", key.generation},
                  {"operation", resume ? "resume" : "join"}, {"stage", validated ? "binding" : "validation"},
+                 {"request_sequence", timing.sequence},
                  {"code", response.is_object() ? response.value("code", "") : std::string{}}, {"duration_us", duration}});
         }
     }
     if (!entry || stopped_ || entry->closing || entry->session->IsCancelled()) { complete(); return; }
+    const auto shard = entry->shard;
     if (admission)
     {
         entry->admitting = false;
@@ -223,7 +254,7 @@ void SignalSessionCoordinator::Finish(const SignalKey& key, SignalRequest::Type 
         else if (!entry->admitted)
         { entry->shard = kUnbound; UnregisterEmission(key); }
     }
-    if (type == SignalRequest::Type::Leave && response.value("type", "") == "closed")
+    if (validated && type == SignalRequest::Type::Leave && response.value("type", "") == "closed")
     {
         entry->deadline = Timestamp::NowMs() + timeout_ms_;
         ++entry->admission_generation;
@@ -232,7 +263,18 @@ void SignalSessionCoordinator::Finish(const SignalKey& key, SignalRequest::Type 
         UnregisterEmission(key);
         entry->session->ResetAdmission();
     }
-    entry->session->Respond(std::move(response), admission && success, false, entry->admission_generation);
+    const auto responseType = response.value("type", "");
+    const auto code = response.value("code", "");
+    const auto responseResult = entry->session->Respond(std::move(response), admission && success, false,
+        entry->admission_generation, timing.sequence);
+    const bool queued = responseResult == SignalResult::Accepted;
+    LOG_EVENT(!queued ? BaseLogger::ERR : responseType == "error" ? BaseLogger::INFO : BaseLogger::DEBUG,
+        "room_signal_request_processed", "Room signaling request processed",
+        {{"connection_id", key.connection}, {"generation", key.generation}, {"request_sequence", timing.sequence},
+         {"operation", SignalRequest::TypeName(type)}, {"response_type", responseType}, {"code", code}, {"response_queued", queued},
+         {"room_owner", shard == kUnbound ? std::optional<std::size_t>{} : std::optional<std::size_t>{shard}},
+         {"request_queue_us", timing.queue_us}, {"owner_wait_us", timing.owner_wait_us}, {"handler_us", timing.handler_us},
+         {"duration_us", Timestamp::NowUs() - timing.started_us + timing.queue_us}});
     complete();
 }
 bool SignalSessionCoordinator::Emit(std::size_t shard, const std::string& connection, Json body, bool close)

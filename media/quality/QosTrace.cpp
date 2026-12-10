@@ -122,6 +122,19 @@ void QosTrace::Observe(uint64_t id, const TransportDiagnostics& snapshot,
     add("rr_reports_total", snapshot.rr_reports_total); add("matched_feedback_packets_total", snapshot.matched_feedback_packets_total);
     add("received_feedback_packets_total", snapshot.received_feedback_packets_total);
     add("unmatched_twcc_packets_total", snapshot.unmatched_twcc_packets_total);
+    add("confirmed_media_lost_packets_total", snapshot.confirmed_media_lost_packets_total);
+    add("frame_bandwidth_bps", snapshot.frame_bandwidth_bps);
+    if (const auto& frame = snapshot.frame_bandwidth_sample)
+    {
+        add("frame_ssrc", frame->ssrc);
+        add("frame_rtp_timestamp", frame->rtp_timestamp);
+        add("frame_size_bytes", frame->size_bytes);
+        add("frame_first_send_us", frame->first_send_us);
+        add("frame_last_receive_us", frame->last_receive_us);
+        add("frame_min_one_way_delay_us", frame->min_one_way_delay_us);
+        add("frame_duration_us", frame->duration_us);
+        add("frame_sampled_at_ms", frame->sampled_at_ms);
+    }
     add("corrected_probe_packets_total", snapshot.corrected_probe_packets_total);
     add("active_probe_cluster_id", snapshot.active_probe ? std::optional<int>(snapshot.active_probe->cluster_id) : std::nullopt);
     add("pacing_bitrate_bps", queue ? std::optional<uint32_t>(queue->pacing_bitrate_bps) : std::nullopt);

@@ -44,8 +44,6 @@ public:
     bool ServiceEnabled(service::ServiceType type) const;
     bool StartRecording(const config::StreamKey& stream);
     bool StopRecording(const config::StreamKey& stream);
-    std::vector<service::SegmentInfo> QueryRecordingSegments(const service::SegmentQuery& query) const;
-    std::vector<service::RecordedStream> ListRecordedStreams(const std::string& session_id) const;
     void SetStreamConfig(config::StreamKey stream, config::StreamOverrides overrides);
     void RemoveStreamConfig(const config::StreamKey& stream);
     void SetStreamDefaults(config::StreamFeatures defaults);

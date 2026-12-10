@@ -169,6 +169,7 @@ public:
     }
     RtspMediaSession::Ptr GetMediaSession() const { return media_session; }
     uint64_t GetLastSetupEndpointId() const { return last_setup_endpoint_id_; }
+    const char* GetLastSetupFailure() const { return last_setup_failure_; }
     uint8_t GetLastSetupRtpChannel() const { return last_setup_rtp_channel_; }
     uint8_t GetLastSetupRtcpChannel() const { return last_setup_rtcp_channel_; }
    
@@ -265,6 +266,7 @@ private:
 
     RtspMediaSession::Ptr media_session;
     uint64_t last_setup_endpoint_id_ = 0;
+    const char* last_setup_failure_ = "";
     uint64_t media_endpoint_id_ = 0;
     uint32_t setup_media_session_id_ = 0;
     uint8_t last_setup_rtp_channel_ = 0;

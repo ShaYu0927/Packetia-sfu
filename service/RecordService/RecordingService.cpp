@@ -1,7 +1,6 @@
 #include "RecordingService.h"
 #include "RecordingTypes.h"
 #include "RecordingDispatcher.h"
-#include "RecordingCatalog.h"
 #include "logger.h"
 #include <chrono>
 #include <filesystem>
@@ -33,18 +32,6 @@ bool RecordingService::Init()
         state_ = ServiceState::Failed;
         return false;
     }
-    try {
-        const auto path = options_.index_path.empty()
-            ? (std::filesystem::path(options_.directory) / ".index" / "recordings.sqlite").string()
-            : options_.index_path;
-        auto catalog = std::make_shared<RecordingCatalog>(path);
-        std::lock_guard<std::mutex> lock(mutex_);
-        catalog_ = std::move(catalog);
-    } catch (const std::exception& e) {
-        LOG_ERROR("[RECORD] index initialization failed: ", e.what());
-        state_ = ServiceState::Failed;
-        return false;
-    }
     state_ = ServiceState::Initialized;
     return true;
 }
@@ -59,7 +46,6 @@ bool RecordingService::Start()
         auto context = std::make_shared<RecordingContext>(options_,
             std::chrono::system_clock::now().time_since_epoch().count(),
             written_, dropped_, completed_, errors_, event_sink_);
-        context->catalog = catalog_;
         dispatcher = std::make_shared<RecordingDispatcher>(options_, context, accepted_, dropped_, errors_, config_);
         dispatcher->Start();
         {
@@ -175,19 +161,4 @@ bool RecordingService::StopRecording(const config::StreamKey& stream)
     return dispatcher->DrainStream(stream, disable);
 }
 
-std::vector<SegmentInfo> RecordingService::QuerySegments(const SegmentQuery& query) const
-{
-    std::shared_ptr<RecordingCatalog> catalog;
-    { std::lock_guard<std::mutex> lock(mutex_); catalog = catalog_; }
-    if (!catalog) throw std::logic_error("recording index is not initialized");
-    return catalog->Query(query);
-}
-
-std::vector<RecordedStream> RecordingService::ListRecordedStreams(const std::string& session_id) const
-{
-    std::shared_ptr<RecordingCatalog> catalog;
-    { std::lock_guard<std::mutex> lock(mutex_); catalog = catalog_; }
-    if (!catalog) throw std::logic_error("recording index is not initialized");
-    return catalog->Streams(session_id);
-}
 }

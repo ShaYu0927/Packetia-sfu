@@ -67,6 +67,10 @@ struct TransportPacketsFeedbackMessage
     TransportFeedback feedback;
     // Positive receipts for probe packets already counted missing by BWE.
     std::vector<PacketFeedback> probe_corrections{};
+    // A supplied report carries finalized loss counts. An empty report means
+    // that this event has no new loss sample. Legacy callers use packet status.
+    std::optional<LossReport> confirmed_loss{};
+    bool has_newly_missing_media = false;
 };
 
 /**

@@ -15,6 +15,7 @@
 - [日志](#日志)
 - [近期改动与验证](#近期改动与验证)
 - [处理组件与构建目标](#处理组件与构建目标)
+- [录制与会议合成](#录制与会议合成)
 - [测试](#测试)
 - [后续拆分方向](#后续拆分方向)
 - [详细文档](#详细文档)
@@ -27,7 +28,7 @@
 | RTP / RTCP | 接收排序、H264 组帧、NACK、PLI/FIR、TWCC/RR、发送侧带宽控制与 WebRTC 有界 Pacer | simulcast/SVC 选层和 FEC 尚未接入；其他视频格式的完整 RTP 接入需分别完善 |
 | 断线恢复 | 信令恢复、参与者保留、同会话 ICE restart | 同进程内恢复，不包含服务重启或跨节点媒体迁移 |
 | TURN / STUN | UDP 中继、长期凭证认证、权限与通道、IPv4/IPv6 | 不支持 TURN TCP/TLS；TLS 传输组件尚未接入 WSS/TURN 监听 |
-| 录制 | H264/AAC fMP4 切片、逐流启停、SQLite 索引与查询 | 原始流录制与处理输出的保存需要分别组装 |
+| 录制 | H264/AAC fMP4 切片直接落盘、逐流启停、切片完成事件 | 原始流录制与处理输出的保存需要分别组装 |
 | 视频转码 | FFmpeg 软件编解码，支持 H264/H265/VP8/VP9/AV1，一次解码生成多档输出 | 依赖本机 FFmpeg 实现；尚无远程任务 API、派生流 RTP 输出与浏览器播放闭环 |
 | 混流 | 输入配置、任务生命周期、有界队列及输出接口 | 实际拼画面、混音和编解码后端需要实现 `IMixBackend` |
 | AI | 模型提供者接口、请求编排与帧处理入口 | 默认提供者未配置模型，不会执行实际推理 |
@@ -70,11 +71,12 @@ RTP 接收 / 解包 → 完整编码帧 → EncodedFrameRouter
 | `service/core/` | 通用服务生命周期 |
 | `service/meeting/`、`service/Cluster/` | 会议业务、节点租约和房间调度 |
 | `service/processing/` | 处理组件接口集合、工厂类型和默认本地组装 |
-| `service/RecordService/` | 录制、文件、切片及索引 |
+| `service/RecordService/` | 逐流录制、fMP4 封装与切片完成通知 |
 | `service/AIService/` | 模型接口、AI 编排、帧入口和语音 Agent 会话框架 |
 | `service/ConferenceMixService/` | 混流任务和后端接口 |
 | `service/TranscodeService/` | 转码任务、队列和运行时 |
 | `media/` | 媒体类型、流与轨道、帧路由、端点、质量控制和 codec 适配 |
+| `media/routing/`、`media/types/` | 编码帧分发与订阅、公共媒体帧类型 |
 | `Rtsp/`、`protocol/` | 协议、RTP/RTCP、ICE、WebRTC、TURN 等实现 |
 | `network/`、`utils/` | 网络传输、EventLoop、线程与有界队列 |
 | `config/`、`monitoring/` | 配置快照与运行指标 |
@@ -119,6 +121,12 @@ Control 记录会议和房主权限，并签发入房凭证。SFU 在收到 `joi
 当前使用房间哈希固定 Owner，Owner 内串行，多个 Owner 和媒体 Worker 并行；WebRTC 共用 UDP 收发入口。
 
 客户端信令进入每条 WebSocket 对应的有界请求队列。房间状态变更通过进程内 `EventBus` 通知信令层，房间线程在 `Tick()` 中按版本将更新放进各成员的响应队列。`tracks_changed` 携带当前房间的轨道快照，`participants_changed` 携带房间 ID 和成员版本，详细成员资料通过 `participant` 或 `participants` 查询。[信令通道](server/signaling/SignalSession.h) · [房间事件与通知](server/signaling/RoomSignalHandler.cpp)
+
+已有轨道的房间在 `joined` 后补发轨道快照，`resumed` 后也会补发当前快照，空列表用于清除客户端缓存。主动查询 `tracks` 和推送 `tracks_changed` 使用相同的 `room_id` 和轨道 `revision`。
+
+客户端可在 `publish` 请求设置 `"sdp_revisioned": true`，首次成功时收到 `sdp_revision: 1`。该会话后续提交 `offer` 或 `restart_ice` 时，携带 `session_id`、已应用的 `base_revision` 和本次协商的 `request_id`。同一轮重试原样重发请求。SFU 保留产生当前版本的 Answer，版本过期时返回 `sdp_revision_conflict` 和当前版本。信令恢复时，`resumed.media_sessions` 带回启用此协议的会话版本。
+
+房主经 Control 调用 `POST /api/v1/rooms/participants` 时，Control 从房间所属 SFU 读取成员快照。翻页时原样回传 `next_cursor` 为 `cursor`，并带上同页的 `revision`。房间重新分配或成员版本变更时返回 HTTP 409 `snapshot_changed`，客户端从第一页重新读取。响应的 `assignment_id` 标识快照所属的分配代次。
 
 后续重点是“单个逻辑房间跨多个 SFU”，先面向少量发布者、大量观众设计。以下为目标结构，尚未实现：
 
@@ -369,6 +377,7 @@ PACKETIA_LOG_MODE=console PACKETIA_LOG_FORMAT=json PACKETIA_LOG_LEVEL=info \
 ```
 
 原生程序默认使用 `both`（控制台和文件）、`text`、`info`；本地集群启动器固定使用控制台输出并保存各进程日志。
+文本日志用单行展示时间、级别、服务名、源码位置和事件，事件字段使用 `key=value`。JSON 日志在 `data` 中保留类型化字段，并提供进程和线程标识。
 Docker Compose 默认使用控制台 JSON 日志，交给 Docker 保存和轮转。
 `PACKETIA_LOG_MODE` 决定写入控制台（`console`）、应用文件（`file`）还是两者（`both`）；
 应用文件默认为进程工作目录下的 `app.log`，可用 `PACKETIA_LOG_FILE` 指定路径。
@@ -383,7 +392,15 @@ HTTP 适配器复用该日志器，记录启动/停止、关键运行失败和�
 
 房间日志记录 Control 建房和入房分配，以及 SFU 成员进退房、重连、媒体会话和轨道变更。
 在 JSON 日志里可以用 `room_id` 和 `assignment_id` 关联 Control 与 SFU，再用 `participant_id`、`connection_id` 或 `session_id` 跟踪具体会话。
-查看 WebSocket 连接和房间版本通知入队时，设置 `PACKETIA_LOG_LEVEL=debug`。
+排查信令时，可用以下字段关联同一次请求的日志。
+
+| 协议 | 关联字段 | 日志事件 |
+| --- | --- | --- |
+| RTSP | `fd`、`cseq` | `rtsp_auth_rejected` 给出鉴权原因，`rtsp_setup_rejected` 给出 SETUP 失败阶段，`rtsp_transport_bound` 给出轨道和 RTP/RTCP 传输参数。 |
+| WebSocket | `connection_id`、`generation`、`request_sequence` | `room_signal_request_processed` 记录信令队列、等待房间线程和处理耗时。用同一序号查 `signaling_response_queued`，确认响应进入了 WebSocket 发送队列。 |
+| HTTP | `listen_port`、`request_id` | `http_api_dispatch_rejected` 记录业务队列拒绝，`http_api_route_rejected` 记录路由或请求校验失败。对照 `http_api_request_processed` 的队列和处理耗时，以及 `http_request_completed` 的总耗时。 |
+
+设置 `PACKETIA_LOG_LEVEL=debug` 可查看成功请求在各阶段的记录。鉴权、路由、队列或传输失败在 INFO 或 ERROR 可见。
 
 Docker 部署设置 `PACKETIA_HOST_LOG_DIR=/var/log/packetia` 后，Control、SFU A 和 SFU B 分别挂载宿主机的 `control/`、`sfu-a/` 和 `sfu-b/` 子目录，容器内统一使用 `/var/log/packetia`。每次启动创建一个以 UTC 时间戳命名的 `.log` 文件。服务就绪时写入 `process_ready`，建房和轨道日志在相应操作发生时写入。[挂载配置](deploy/cluster/compose.logs.yaml) · [部署步骤](deploy/cluster/README.md#日志格式文件输出与导出)
 
@@ -392,7 +409,18 @@ Docker 部署设置 `PACKETIA_HOST_LOG_DIR=/var/log/packetia` 后，Control、SF
 浏览器示例默认开启，原生与集群入口默认关闭；示例目录中运行 `npm run qos:summary` 可汇总日志。
 字段口径和与浏览器报告的关联方法见[媒体质量诊断日志](docs/media-quality-diagnostics.md)。
 
+H.264 下行发送在 RTP 包上保留帧边界，`SendSideController` 用发送历史和 TWCC 回执匹配完整帧。对至少含两个 RTP 包且全部收到回执的帧，样本按 `frame_size_bytes × 8,000,000 / frame_duration_us` 计算，单位为 bit/s。`frame_duration_us` 是最后一个包的到达时间减去第一个包的发送时间，再扣除近期观测到的最小时延。`qos_sample` 同时记录计算所用的时间和字节数，供弱网实验核对。目前该样本用于诊断，拥塞控制仍走现有反馈链路。[采样实现](media/quality/SendSideController.cpp) · [日志字段](media/quality/QosTrace.cpp)
+
 ## 近期改动与验证
+
+### 2026-12-10 SDP 版本、下行反馈与文件录制
+
+- 发布会话支持 SDP 版本校验和重试回放。入房与恢复后可以收到轨道快照。房主查询成员时使用带版本的游标分页。[信令与分页](#集群现状与演进方向)
+- RTSP、WebSocket 与 HTTP 增加结构化事件，记录鉴权、路由、请求排队与处理耗时。[日志](#日志)
+- 下行 TWCC 对首次报告缺失的普通媒体包保留 100 ms 补报窗口，修正结果归入原报告，窗口结算后将收包与丢包计数交给带宽控制器。探测包保留独立的补报处理。QoS 日志增加 H.264 帧级带宽样本。[发送侧控制器](media/quality/SendSideController.cpp)
+- 编码帧路由迁入 `media/routing/`，公用帧类型迁入 `media/types/`。录制改为由 fMP4 文件和切片完成事件提供结果。[录制与会议合成](#录制与会议合成)
+
+本机构建通过 `Packetia`、`PacketiaControl`、`PacketiaSfu` 和 `PacketiaAgentWorker`。选跑的 24 组主工程 CTest 与 8 项独立录制测试全部通过，包括 WebRTC、房间控制、信令、日志、合成框架及弱网回归。12 月 7 日记录的三个 TWCC 用例也已通过本次 `test_weak_network_manual` 回归。
 
 ### 2026-12-07 动态发布轨道、Agent 派发与集群日志
 
@@ -751,6 +779,16 @@ server::ServerApp app(config, {}, service::CreateLocalMediaProcessingServices);
 这些接口用于进程内控制。`EncodedFrameRouter` 和 `unique_ptr<IMixBackend>` 等本地对象不能直接跨进程传输；
 后续远程任务 API 需要独立的数据协议和媒体连接。
 
+## 录制与会议合成
+
+原始流录制由 `RecordingService` 订阅编码帧路由，通过 `StartRecording(stream)` 和 `StopRecording(stream)` 控制指定发布流。录制器将 H.264/AAC 编码帧封装成 fMP4，输出到 `recording.directory`，默认是 `recordings/`。切片完成后通过 `SegmentCompleted` 事件提供文件路径。录制 SQLite 索引及查询接口已移除，旧配置中的 `recording.index_path` 为兼容读取保留。[录制接口](service/RecordService/IRecordingService.h) · [录制实现](service/RecordService/Mp4Recorder.cpp)
+
+`RoomRecordingManager` 已有按 `room_id` 和 `StreamKey` 创建单流任务、按 `recording_id` 停止的代码。任务记录保存在内存中，应用和构建目标仍待接入。[房间录制任务](service/RecordService/RoomRecordingManager.cpp)
+
+会议合成服务默认关闭。启动时可用 `PACKETIA_CONFERENCE_MIX=1` 启用服务，再调用 `ServerApp::StartConference(config, backend)` 显式创建会议任务。`MixConfig.inputs` 指定各参会人的端点、轨道及发布流标识。任务从输入路由筛选轨道，在独立线程通过有界队列向 `IMixBackend` 交付帧，应用可通过 `MixedFrameRouter()` 获取合成输出路由。[应用入口](server/ServerApp.cpp) · [任务实现](service/ConferenceMixService/ConferenceMixer.cpp)
+
+`IMixBackend` 的启动、帧处理、定时调用和停止在同一工作线程串行执行。实时解码、时间对齐、拼画面、混音和重编码仍需实际后端。合成录制还需要让录制服务订阅合成输出路由。启停顺序是先启动录制订阅再启动合成，结束时先停止合成并排空尾帧，再停止录制写入。[后端接口](service/ConferenceMixService/IMixBackend.h) · [默认组件组装](service/processing/MediaProcessingServices.cpp)
+
 ## 测试
 
 完整默认测试需要先完成测试目标构建：
@@ -814,6 +852,5 @@ ctest --test-dir build/dev --output-on-failure -R 'recording|mp4_reader'
 - [FFmpeg 源码构建](third/ffmpeg/README.md)：本地编译、codec 组件选择、统一 CMake 接入及录制 / 转码验证。
 - [NACK 业务场景与代码阅读](docs/nack-recovery.md)：上行请求、下行重传、批次调度、恢复期限与当前边界。
 - [RR 回退实现](media/quality/NetworkController.cpp)：内置比例调整、TWCC 目标接入与 Pacer 输出。
-- [会议混流](service/ConferenceMixService/README.md)：任务、后端契约与输出边界。
 - [录像合成示例](service/RecordService/examples/README.md)：离线拼画面与混音实验。
 - [解包与弱网测试](Common/Depacketizer/Test/README.md)：H264 接收与恢复实验。

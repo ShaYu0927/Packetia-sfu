@@ -82,7 +82,7 @@ include_directories(
     ${CMAKE_SOURCE_DIR}/media/core
     ${CMAKE_SOURCE_DIR}/media/track
     ${CMAKE_SOURCE_DIR}/media/types
-    ${CMAKE_SOURCE_DIR}/media/frame
+    ${CMAKE_SOURCE_DIR}/media/routing
     ${CMAKE_SOURCE_DIR}/media/transport
     ${CMAKE_SOURCE_DIR}/media/quality
     ${CMAKE_SOURCE_DIR}/media/quality/bwe
