@@ -281,18 +281,14 @@ NetworkControlUpdate SendSideController::ProcessTransportFeedbackLocked(const rt
         const auto sequence = sent.transport_sequence;
         if (sent.is_probe)
         {
+            // The probe cluster accounts for Padding loss and late receipts.
+            // Keep first receipts in the timing feedback without changing media loss.
             if (!packet.received)
-            {
-                if (!history_.MarkReportedMissing(sequence)) return true;
-                ++confirmed_loss.lost_packets;
-                return false;
-            }
+                return !history_.MarkReportedMissing(sequence);
             const bool is_correction = history_.WasReportedMissing(sequence);
             history_.RemovePacket(sequence);
             if (is_correction)
                 probe_corrections.push_back(packet);
-            else
-                ++confirmed_loss.received_packets;
             return is_correction;
         }
 
@@ -566,11 +562,12 @@ std::optional<ProbePlan> SendSideController::StartProbe(ProbePlan plan, uint64_t
     if (!available_ || !plan.bitrate_bps || !plan.duration_ms || plan.max_bytes < 300 ||
         path_epoch != path_epoch_ || plan.generation != controller_.ProbeGeneration() ||
         next_probe_cluster_id_ == std::numeric_limits<int>::max() || ProbeActiveLocked(now_ms)) return std::nullopt;
+
+    
     plan.bitrate_bps = std::min(plan.bitrate_bps, config_.bitrate.max_bitrate_bps);
     plan.duration_ms = std::min<uint32_t>(plan.duration_ms, 500);
     plan.max_bytes = std::min<uint64_t>(plan.max_bytes, 128 * 1024);
-    plan.pacing_bitrate_bps = std::min(config_.bitrate.max_bitrate_bps,
-        std::max(plan.bitrate_bps, plan.pacing_bitrate_bps));
+    plan.pacing_bitrate_bps = std::min(config_.bitrate.max_bitrate_bps,std::max(plan.bitrate_bps, plan.pacing_bitrate_bps));
     plan.cluster_id = next_probe_cluster_id_++;
     active_probe_ = ActiveProbe{plan, now_ms, path_epoch_};
     controller_.OnProbeEvent({ProbeEventType::Started, plan, path_epoch_, now_ms, 0});

@@ -622,7 +622,7 @@ TEST(SendSideTransportDiagnostics, LateProbeReceiptRepairsClusterWithoutAddingAn
     EXPECT_EQ(diagnostics.received_feedback_packets_total, 1U);
     EXPECT_EQ(diagnostics.corrected_probe_packets_total, 1U);
     EXPECT_EQ(diagnostics.controller.twcc_time_ms, 1060U);
-    EXPECT_DOUBLE_EQ(diagnostics.controller.loss_rate.value_or(-1), 1.0);
+    EXPECT_DOUBLE_EQ(diagnostics.controller.loss_rate.value_or(-1), 0.0);
     send_feedback(0, {true}, 1090);
     EXPECT_EQ(controller.GetDiagnostics(1090).unmatched_twcc_packets_total, 1U);
 
@@ -634,7 +634,7 @@ TEST(SendSideTransportDiagnostics, LateProbeReceiptRepairsClusterWithoutAddingAn
     EXPECT_EQ(result->evidence.lost, 0U);
 }
 
-TEST(SendSideTransportDiagnostics, CorrectionOnlyFeedbackCanCompleteAFinishedProbe)
+TEST(SendSideTransportDiagnostics, CorrectedProbeLossDoesNotBlockAValidEstimate)
 {
     media::NetworkControllerConfig config;
     config.bitrate = {80000, 100000, 2000000};
@@ -656,10 +656,11 @@ TEST(SendSideTransportDiagnostics, CorrectionOnlyFeedbackCanCompleteAFinishedPro
         ASSERT_TRUE(controller.OnPacketSentForPath(packet, epoch));
     }
 
-    std::vector<bool> received(22, true);
-    received.back() = false;
-    const auto initial_feedback = Twcc(0, received);
+    const auto initial_feedback = Twcc(0, std::vector<bool>(21, true));
     ASSERT_TRUE(controller.OnRtcpPacket(initial_feedback.data(), initial_feedback.size(), 1250));
+    // The last Padding packet is reported missing in a separate TWCC report.
+    const auto missing_feedback = Twcc(21, {false});
+    ASSERT_TRUE(controller.OnRtcpPacket(missing_feedback.data(), missing_feedback.size(), 1260));
     controller.OnProbeEvent({media::ProbeEventType::Finished, *plan, epoch, 1300, 22 * 300});
     ASSERT_FALSE(controller.LastProbeResult());
     const auto previous_budget = controller.GetBandwidthBudget();
@@ -674,10 +675,10 @@ TEST(SendSideTransportDiagnostics, CorrectionOnlyFeedbackCanCompleteAFinishedPro
     const auto budget = controller.GetBandwidthBudget();
     EXPECT_TRUE(budget.estimate_valid);
     EXPECT_GT(budget.target_bps, previous_budget.target_bps);
-    EXPECT_EQ(budget.measured_at_ms, 1250U);
+    EXPECT_EQ(budget.measured_at_ms, 1260U);
     const auto diagnostics = controller.GetDiagnostics(1310);
-    EXPECT_EQ(diagnostics.controller.twcc_time_ms, 1250U);
-    EXPECT_DOUBLE_EQ(diagnostics.controller.loss_rate.value_or(-1), 1.0 / 22.0);
+    EXPECT_EQ(diagnostics.controller.twcc_time_ms, 1260U);
+    EXPECT_DOUBLE_EQ(diagnostics.controller.loss_rate.value_or(-1), 0.0);
 }
 
 TEST(SendSideTransportDiagnostics, RrOnlySenderCountsActualCompletionsWithoutInventingTwcc)

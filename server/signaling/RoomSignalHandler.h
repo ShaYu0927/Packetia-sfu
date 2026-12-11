@@ -197,6 +197,9 @@ private:
 
     /* 向有权限的成员推送最新轨道快照 */
     void NotifyTrackChanges();
+    
+    /* 通知订阅状态变化 */
+    void NotifySubscriptionStates(const std::string& connection, Session& session);
 
     /* 通知成员刷新已经过期的成员列表 */
     void NotifyParticipantChanges();

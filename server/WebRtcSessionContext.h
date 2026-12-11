@@ -1,6 +1,7 @@
 #ifndef PACKETIA_SERVER_WEBRTC_SESSION_CONTEXT_H_
 #define PACKETIA_SERVER_WEBRTC_SESSION_CONTEXT_H_
 
+#include "SfuEndpointTypes.h"
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -59,6 +60,7 @@ struct WebRtcSessionContext
     // 仅记录本次媒体创建的房间资源，失败回滚不得移除已有参与者。
     std::vector<std::string> room_tracks;
     std::vector<std::string> room_subscriptions;
+    std::unordered_map<std::string, media::endpoint::DownlinkBandwidthState> notified_subscription_states; /* 已通知的下行订阅状态 */
 };
 
 } // namespace server

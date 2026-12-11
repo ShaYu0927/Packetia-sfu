@@ -1800,6 +1800,7 @@ void RoomSignalHandler::Tick()
     const auto now = Timestamp::NowMs();
     std::set<std::string> expired;
     for (const auto& item : memberships_)
+    {
         if (item.second->reconnect_deadline_ms && now >= item.second->reconnect_deadline_ms)
         {
             ++stats_.recovery_expired;
@@ -1809,7 +1810,8 @@ void RoomSignalHandler::Tick()
                  {"connection_id", item.first}});
         }
 
-    // 先收集失效会话，遍历结束后再修改会话表。
+    }
+
     struct ClosedMedia
     {
         std::string connection;
@@ -1818,6 +1820,7 @@ void RoomSignalHandler::Tick()
     };
     std::vector<ClosedMedia> closed;
     for (const auto& item : sessions_)
+    {
         for (const auto& media : {item.second.publish, item.second.subscribe})
         {
             if (!media) continue;
@@ -1844,7 +1847,16 @@ void RoomSignalHandler::Tick()
                     {"error", "Negotiation timed out; previous media retained"}, {"negotiation_id", id}}, false))
                     expired.insert(item.first);
             }
+
+            if(session.subscriber && session.rtc->State() == WebRtcSessionState::Connected)
+            {
+                NotifySubscriptionStates(item.first, session);
+            }
         }
+
+        
+
+    }
     for (const auto& media : closed)
     {
         if (expired.count(media.connection)) continue;
@@ -1867,11 +1879,43 @@ void RoomSignalHandler::Tick()
             emit_(connection, Error("WebRTC connection closed or timed out"), true);
         }
     }
+
+   
+
     NotifyTrackChanges();
     NotifyParticipantChanges();
     for (auto it = retired_assignments_.begin(); it != retired_assignments_.end();)
         if (it->second.reported && it->second.expires <= static_cast<int64_t>(std::time(nullptr))) it = retired_assignments_.erase(it);
         else ++it;
+}
+
+void RoomSignalHandler::NotifySubscriptionStates(const std::string& connection, Session& session)
+{
+    const auto member = memberships_.find(connection);
+    if(!emit_ || !session.endpoint || member == memberships_.end() || member->second->reconnect_deadline_ms)
+    {
+        return;
+    }
+
+    using Staet = media::endpoint::DownlinkBandwidthState;
+    auto& notified = session.notified_subscription_states;
+
+    for(const auto& track_id : session.room_subscriptions)
+    {
+        const auto status = session.endpoint->GetSubscriptionBandwidthStatus(track_id);
+        if (!status)
+        {
+            continue;
+        }
+
+        const auto previous = notified.find(track_id);
+        if(previous != notified.end() && previous->second == status->state)
+        {
+            continue;
+        }
+
+        notified.insert_or_assign(track_id, status->state);
+    }
 }
 
 /* 监听媒体注册表的轨道和流状态变化 */

@@ -104,6 +104,11 @@ RtpSenderTrack::~RtpSenderTrack()
 bool RtpSenderTrack::InputRtpPacket(const uint8_t* data, size_t len)
 {
     RtpHeader in_header;
+    uint16_t out_seq = 0;
+    uint32_t out_timestamp = 0;
+    int64_t source_timestamp = 0;
+    std::optional<RtpVideoFrame> frame;
+
     if (!ParseRtpHeader(data, len, in_header))
     {
         return false;
@@ -116,26 +121,42 @@ bool RtpSenderTrack::InputRtpPacket(const uint8_t* data, size_t len)
     }
 
     common::ByteVector packet(data, data + len);
-    uint16_t out_seq = 0;
-    uint32_t out_timestamp = 0;
-    int64_t source_timestamp = 0;
+    
     if (!_forwarding.Prepare(in_header.getSequence(), in_header.getTimestamp(),
-                             out_seq, out_timestamp, source_timestamp) ||
-        !RewriteRtpPacket(packet, in_header, out_seq, out_timestamp)) return false;
+                             out_seq, out_timestamp, source_timestamp))
+    {
+        return false;
+    }
+    if (!RewriteRtpPacket(packet, in_header, out_seq, out_timestamp))
+    {
+        return false;
+    }
 
     media::TransportSequenceNumber transport_sequence;
-    if (_config.rewrite_header_extensions && !RewriteHeaderExtensions(packet)) return false;
+    if (_config.rewrite_header_extensions && !RewriteHeaderExtensions(packet)) 
+    {
+        return false;
+    }
+
     if (!PrepareTransportCc(packet, transport_sequence))
     {
         return false;
     }
 
     const size_t header_size = RtpPayloadOffset(packet);
-    // 有媒体负载且带 TWCC 的下行视频包才携带帧采样信息。
-    std::optional<RtpVideoFrame> frame;
-    if (_config.sample_video_frames && transport_sequence.extended_sequence >= 0 && header_size < packet.size() &&
-        (!in_header.getPadding() || (packet.back() && packet.back() < packet.size() - header_size)))
-        frame = RtpVideoFrame{_config.local_ssrc, out_timestamp, in_header.getMarker()};
+    const bool can_sample_frame = _config.sample_video_frames && transport_sequence.extended_sequence >= 0;
+    if (can_sample_frame && header_size < packet.size())
+    {
+        const bool has_padding = in_header.getPadding();
+        const size_t padding_size = has_padding ? packet.back() : 0;
+        const size_t payload_and_padding_size = packet.size() - header_size;
+        const bool has_media_payload = !has_padding || (padding_size > 0 && padding_size < payload_and_padding_size);
+        if (has_media_payload)
+        {
+            frame = RtpVideoFrame{_config.local_ssrc, out_timestamp, in_header.getMarker()};
+        }
+    }
+
     if (!SendRtpPacket(packet, false, transport_sequence, out_seq, -1, media::MediaKind::Unknown, 0, frame))
     {
         return false;
@@ -410,21 +431,30 @@ bool RtpSenderTrack::RewriteRtpPacket(common::ByteVector& packet, const RtpHeade
 bool RtpSenderTrack::RewriteHeaderExtensions(common::ByteVector& packet)
 {
     const size_t base = RtpHeader::kSize + 4 * (packet[0] & 15);
-    if (packet.size() < base) return false;
-    if (packet[0] & 0x10) {
+    if (packet.size() < base) 
+    {
+        return false;
+    }
+    if (packet[0] & 0x10) 
+    {
         if (packet.size() < base + 4) return false;
         const size_t end = base + 4 + 4 * ((packet[base + 2] << 8) | packet[base + 3]);
-        if (end > packet.size()) return false;
+        if (end > packet.size()) 
+        {
+            return false;
+        }
         packet.erase(packet.begin() + base, packet.begin() + end);
         packet[0] &= ~0x10;
     }
     if (!_config.mid_extension_id) return _config.mid.empty();
     if (_config.mid_extension_id > 14 || _config.mid.empty() || _config.mid.size() > 16 ||
         _config.mid_extension_id == _config.transport_cc_extension_id) return false;
-    common::ByteVector extension{0xBE, 0xDE, 0, 0,
-        static_cast<uint8_t>((_config.mid_extension_id << 4) | (_config.mid.size() - 1))};
+    common::ByteVector extension{0xBE, 0xDE, 0, 0, static_cast<uint8_t>((_config.mid_extension_id << 4) | (_config.mid.size() - 1))};
     extension.insert(extension.end(), _config.mid.begin(), _config.mid.end());
-    while (extension.size() % 4) extension.push_back(0);
+    while (extension.size() % 4) 
+    {
+        extension.push_back(0);
+    }
     WriteUint16(extension.data() + 2, static_cast<uint16_t>((extension.size() - 4) / 4));
     packet.insert(packet.begin() + base, extension.begin(), extension.end());
     packet[0] |= 0x10;

@@ -214,8 +214,6 @@ add_library(rtp STATIC
     Rtsp/RtpSenderTrack.h
     Rtsp/RtpTransportCcExtension.cpp
     Rtsp/RtpTransportCcExtension.h
-    Rtsp/RtpConnection.cpp
-    Rtsp/RtpConnection.h
     Rtsp/RtpTypes.h
     Rtsp/RtpTrackAdapter.cpp
     Rtsp/RtspUtil.cpp

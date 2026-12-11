@@ -65,7 +65,7 @@ struct RoundTripTimeUpdate
 struct TransportPacketsFeedbackMessage
 {
     TransportFeedback feedback;
-    // Positive receipts for probe packets already counted missing by BWE.
+    // Positive receipts that repair a probe cluster without a second timing sample.
     std::vector<PacketFeedback> probe_corrections{};
     // A supplied report carries finalized loss counts. An empty report means
     // that this event has no new loss sample. Legacy callers use packet status.

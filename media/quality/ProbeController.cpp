@@ -79,19 +79,39 @@ ProbeDecision ProbeController::OnProcessInterval(const ProbeContext& context)
     return decision;
 }
 
+/**
+ * @brief 检查当前下行连接是否满足启动一轮带宽探测的前置条件。
+ * @param context const ProbeContext&，包含探测请求、连接码率上限和最近的带宽估计。
+ * @return ProbeDecisionReason，通过检查时返回 Planned，由 BuildPlan() 生成探测计划。
+ */
 ProbeDecisionReason ProbeController::CheckStartConditions(const ProbeContext& context) const
 {
     const auto& request = context.request;
+
+    /* 每条连接同一时间只允许一轮探测 */
     if (cluster_) return ProbeDecisionReason::InProgress;
-    if (last_completed_ms_ && (request.now_ms < *last_completed_ms_ ||
-        request.now_ms - *last_completed_ms_ < cooldown_ms_)) return ProbeDecisionReason::CoolingDown;
+
+    /* 上一轮结束后等待冷却期。先检查时间是否倒退，避免无符号减法下溢 */
+    if(last_completed_ms_)
+    {
+        if(request.now_ms < *last_completed_ms_)
+            return ProbeDecisionReason::CoolingDown;
+
+        const auto elapsed_ms = request.now_ms - *last_completed_ms_;
+        if(elapsed_ms < cooldown_ms_ && !CanStartRecoveryProbe(context))
+            return ProbeDecisionReason::CoolingDown;
+    }
+
+    /* 候选轨道有恢复需求，且连接的码率上限要能覆盖恢复门槛 */
     if (!request.candidate_bitrate_bps) return ProbeDecisionReason::NoDemand;
     if (request.required_budget_bps && *request.required_budget_bps > context.constraints.max_bitrate_bps)
         return ProbeDecisionReason::RecoveryExceedsMaximum;
+
+    /* 已在转发的媒体占满连接码率上限时，无法再加入 Padding。 */
     if (request.active_bitrate_bps >= context.constraints.max_bitrate_bps)
         return ProbeDecisionReason::NoHeadroom;
 
-    // Old congestion must not block recovery forever when paused video is silent.
+    /* 只用新近的带宽估计判断拥塞，避免视频暂停后长期受旧反馈影响。 */
     const bool fresh_estimate = context.bandwidth_estimate && context.bandwidth_estimate_time_ms &&
         request.now_ms >= *context.bandwidth_estimate_time_ms &&
         request.now_ms - *context.bandwidth_estimate_time_ms <= kEstimateFreshnessMs;
@@ -99,30 +119,74 @@ ProbeDecisionReason ProbeController::CheckStartConditions(const ProbeContext& co
     return ProbeDecisionReason::Planned;
 }
 
+/**
+ * @brief 根据视频恢复所需的预算、当前媒体码率和连接上限，生成本轮 Padding 探测计划。
+ * @param context const ProbeContext&，包含探测请求、当前目标码率和连接的码率约束。
+ * @return ProbeDecision，计划可执行时返回 Planned，附带 Padding 速率、探测时长、
+ *         字节预算和探测期间的总发送速率。无 Padding 额度时返回 NoHeadroom，
+ *         字节预算低于探测最小值时返回 TooSmall。
+ */
 ProbeDecision ProbeController::BuildPlan(const ProbeContext& context) const
 {
     const auto& request = context.request;
-    const uint64_t target = context.target_bitrate_bps ? context.target_bitrate_bps :
-        context.constraints.start_bitrate_bps;
-    const uint64_t ceiling = std::min<uint64_t>(context.constraints.max_bitrate_bps,
-        std::max(target * 3 / 2, target + 64000));
-    const uint64_t recovery_target = request.required_budget_bps.value_or(
-        request.active_bitrate_bps + request.candidate_bitrate_bps);
-    // The allocation threshold is a desired measured budget. Probe above it to
-    // leave room for measurement headroom and conservative padding accounting.
+
+    /* 有当前目标码率时以它为基准，否则使用连接配置的起始码率 */
+    const uint64_t target = context.target_bitrate_bps ? context.target_bitrate_bps : context.constraints.start_bitrate_bps;
+
+    /* 本轮总码率上限取目标码率的 1.5 倍和目标码率加 64 kbps 中的较高值 */
+    const uint64_t ceiling = std::min<uint64_t>(context.constraints.max_bitrate_bps, std::max(target * 3 / 2, target + 64000));
+
+    /* 优先使用分配器算出的恢复门槛，否则用当前媒体与候选轨道的码率之和 */
+    const uint64_t recovery_target = request.required_budget_bps.value_or(request.active_bitrate_bps + request.candidate_bitrate_bps);
+
+    /* 在恢复门槛上增加探测余量，补偿测量折扣和 Padding 记账开销。加 99 后除以 100 向上取整。 */
     const uint64_t desired = (recovery_target * kProbeOveragePercent + 99) / 100;
     uint64_t total = std::min(ceiling, desired);
-    if (max_total_probe_bps_) total = std::min<uint64_t>(total, max_total_probe_bps_);
-    if (total <= request.active_bitrate_bps) return {true, std::nullopt, ProbeDecisionReason::NoHeadroom};
+    if (max_total_probe_bps_)
+    {
+        total = std::min<uint64_t>(total, max_total_probe_bps_);
+    }
+
+    /* 现有媒体已经用完本轮总码率时，没有额度发送 Padding */
+    if (total <= request.active_bitrate_bps) 
+    {
+        return {true, std::nullopt, ProbeDecisionReason::NoHeadroom};
+    }
 
     ProbePlan plan;
+    /* 总码率扣除正在发送的媒体，剩余部分才是 Padding 的发送速率 */
     plan.bitrate_bps = static_cast<uint32_t>(total - request.active_bitrate_bps);
     plan.duration_ms = kProbeDurationMs;
+
+    /* bit/s 乘以毫秒再除以 8000，换算成字节，并限制单轮 Padding 的总字节数。 */
     plan.max_bytes = std::min<uint64_t>(kMaxProbeBytes, uint64_t(plan.bitrate_bps) * plan.duration_ms / 8000);
     plan.pacing_bitrate_bps = static_cast<uint32_t>(total);
-    // Tiny clusters cannot provide a useful time/rate measurement.
+
+    /* Padding 字节预算太小，无法形成足够的包列用于测量 */
     if (plan.max_bytes < kMinProbeBytes) return {true, std::nullopt, ProbeDecisionReason::TooSmall};
     return {true, plan, ProbeDecisionReason::Planned};
+}
+
+bool ProbeController::CanStartRecoveryProbe(const ProbeContext& context) const
+{
+    if(!last_probe_congested_ || early_probe_started_ || !recovery_signal_ms_)
+    {
+        return false;
+    }
+
+    const auto now_ms = context.request.now_ms;
+    const auto signal_ms = *recovery_signal_ms_;
+    if(now_ms < signal_ms || now_ms - signal_ms > kEstimateFreshnessMs)
+    {
+        return false;
+    }
+
+    const auto& estimate = context.bandwidth_estimate;
+    if(!estimate || !estimate->estimate_valid)
+    {
+        return false;
+    }
+    return true;
 }
 
 void ProbeController::OnProbeEvent(const ProbeEvent& event)
@@ -138,6 +202,17 @@ void ProbeController::OnProbeEvent(const ProbeEvent& event)
     }
     if (!cluster_ || cluster_->plan.cluster_id != event.plan.cluster_id ||
         cluster_->plan.generation != event.plan.generation) return;
+
+    /* 冷却时间判断 */
+    const bool start_during_cooldown = last_completed_ms_ &&
+        event.at_time_ms >= *last_completed_ms_ &&
+        event.at_time_ms - *last_completed_ms_ < cooldown_ms_;
+
+    if(start_during_cooldown)
+    {
+        early_probe_started_ = true;
+    }
+
     if (event.type == ProbeEventType::Aborted || event.at_time_ms < cluster_->started_ms)
         Complete(ProbeOutcome::Aborted, event.at_time_ms);
     else
@@ -152,20 +227,47 @@ void ProbeController::OnProbeEvent(const ProbeEvent& event)
 void ProbeController::OnFeedback(const TransportFeedback& feedback, const PacketGroupObservation&,
                                   const BweResult& estimate)
 {
-    // 用 SFU 收到这批反馈的本地时间，先检查本轮探测是否已超时。
+    // 用 SFU 收到反馈的本地时间推进超时检查，再确认这批反馈适用于当前轮次。
     OnTime(feedback.feedback_time_ms);
-    if (!cluster_ || feedback.feedback_time_ms < cluster_->started_ms) return;
+
+    /* 近期趋势判断 */
+    if(estimate.estimate_valid && std::isfinite(estimate.delay_trend_ms))
+    {
+        const double current_trend_ms = estimate.delay_trend_ms;
+        const bool trend_fell = previous_delay_trend_ms_ &&
+                        *previous_delay_trend_ms_ - current_trend_ms >= 3.0;
+
+        previous_delay_trend_ms_ = current_trend_ms;
+
+        if(!cluster_ && last_probe_congested_ && trend_fell && 
+            estimate.usage == BandwidthUsage::kNormal && !IsCongested(estimate))
+        {
+            recovery_signal_ms_ = feedback.feedback_time_ms;
+        }
+    }
+
+    if (!cluster_ || feedback.feedback_time_ms < cluster_->started_ms) 
+    {
+        return;
+    }
+
+    // 这两个计数只统计本批匹配到的反馈，用于记录提前结束时的判定依据。
     size_t current_packet_count = 0;
     size_t current_lost_count = 0;
     for (const auto& packet : feedback.packet_feedbacks)
     {
+        // 只接收探测发送窗口内、且实际发送时间早于或等于反馈时间的有效包。
         const auto& sent = packet.sent_packet;
         if (sent.transport_sequence < 0 || !sent.size_bytes || sent.send_time_ms < cluster_->started_ms ||
             sent.send_time_ms - cluster_->started_ms >= cluster_->plan.duration_ms ||
             sent.send_time_ms > feedback.feedback_time_ms) continue;
+
+        // 普通媒体包按发送窗口归入本轮，Padding 包还需要匹配探测轮次编号。
         if (sent.is_probe && sent.probe_cluster_id != cluster_->plan.cluster_id) continue;
         ++current_packet_count;
         if (!packet.received) ++current_lost_count;
+
+        // 按传输序号保留一条记录。迟到的正向回执可以修正此前的报缺。
         const auto known = cluster_->packets.find(sent.transport_sequence);
         if (known != cluster_->packets.end())
         {
@@ -174,6 +276,8 @@ void ProbeController::OnFeedback(const TransportFeedback& feedback, const Packet
         else if (cluster_->packets.size() < 4096)
             cluster_->packets.emplace(sent.transport_sequence, packet);
     }
+
+    // 本批有匹配反馈时，过载或无效的丢包率会使探测立即以拥塞结果结束。
     if (current_packet_count > 0 &&
         (estimate.usage == BandwidthUsage::kOverUsing || !std::isfinite(estimate.loss_rate)))
     {
@@ -184,6 +288,8 @@ void ProbeController::OnFeedback(const TransportFeedback& feedback, const Packet
              .bandwidth_loss_rate = std::isfinite(estimate.loss_rate) ? std::optional<double>(estimate.loss_rate) : std::nullopt});
         return;
     }
+
+    // 用本轮已累计的反馈检查丢包、到达跨度和带宽结算条件。
     Evaluate(feedback.feedback_time_ms);
 }
 
@@ -269,7 +375,10 @@ void ProbeController::Evaluate(uint64_t now_ms)
         bytes += sent.size_bytes;
         if (sent.send_time_ms == first && !first_send_size) first_send_size = sent.size_bytes;
         if (packet.receive_time_ms < receive_first)
-        { receive_first = packet.receive_time_ms; first_receive_size = sent.size_bytes; }
+        { 
+            receive_first = packet.receive_time_ms; 
+            first_receive_size = sent.size_bytes; 
+        }
         receive_last = std::max(receive_last, packet.receive_time_ms);
     }
     if (receive_last <= receive_first) return;
@@ -295,6 +404,10 @@ void ProbeController::Complete(ProbeOutcome outcome, uint64_t now_ms, uint32_t c
                                ProbeResultEvidence evidence)
 {
     result_ = ProbeResult{cluster_->plan.cluster_id, cluster_->plan.generation, outcome, capacity_bps, now_ms, evidence};
+
+    last_probe_congested_ = outcome == ProbeOutcome::Congested;
+    recovery_signal_ms_.reset();
+    if (outcome == ProbeOutcome::Succeeded) early_probe_started_ = false;
     cluster_.reset();
     last_completed_ms_ = now_ms;
     cooldown_ms_ = outcome == ProbeOutcome::Succeeded ? 3000 : std::min<uint32_t>(cooldown_ms_ * 2, 30000);
@@ -321,5 +434,8 @@ void ProbeController::Reset()
     last_completed_ms_.reset();
     cooldown_ms_ = 3000;
     feedback_wait_ms_ = 1000;
+    last_probe_congested_ = false;
+    early_probe_started_ = false;
+    recovery_signal_ms_.reset();
 }
 }

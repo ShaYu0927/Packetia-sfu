@@ -606,8 +606,6 @@ void DownlinkTrackManager::SendProbePadding(TransportGroup& group, uint64_t now_
         if (!route->sender->SendPadding(240, group.probe_plan->cluster_id, interval_ms)) break;
         group.probe_bytes += accounted_packet_bytes; // Includes a conservative header/crypto allowance.
     }
-    // Keep queued padding valid until the execution deadline, even when admission
-    // has exhausted the byte budget. Admission is not a socket-send completion.
 }
 
 void DownlinkTrackManager::FinishProbe(TransportGroup& group, uint64_t now_ms, ProbeEventType type)

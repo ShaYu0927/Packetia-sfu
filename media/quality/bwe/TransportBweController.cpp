@@ -1,4 +1,5 @@
 #include "TransportBweController.h"
+#include "../QosTrace.h"
 #include <algorithm>
 #include <cmath>
 #include <limits>
@@ -123,11 +124,33 @@ BweResult TransportBweController::OnLossReport(BweResult previous, double loss_r
     NotifyBweResult(result);
     return result;
 }
-
+/**
+ * @brief 根据当前拥塞状态和丢包率，决定是否采纳探测带宽。
+ *
+ * 当探测带宽大于 0、拥塞状态为 Normal，且丢包率为有限值并且不超过 5% 时，
+ * 将探测结果交给码率控制器更新目标码率，把状态切到 Hold，并通知观察者。
+ *
+ * @param result BweResult，当前带宽估计，包含目标码率、拥塞状态和丢包率。
+ * @param capacity_bps uint32_t，本轮探测测得的带宽，单位为 bit/s。
+ * @return BweResult，采纳时返回更新后的带宽估计，否则原样返回 result。
+ */
 BweResult TransportBweController::ApplyProbeEstimate(BweResult result, uint32_t capacity_bps)
 {
     if (!capacity_bps || result.usage != BandwidthUsage::kNormal ||
-        !std::isfinite(result.loss_rate) || result.loss_rate > 0.05) return result;
+        !std::isfinite(result.loss_rate) || result.loss_rate > 0.05)
+    {
+        if (media::QosTraceEnabled())
+            media::WriteQosEvent("qos_probe_estimate_rejected", {
+                {"capacity_bps", capacity_bps},
+                {"target_bps", result.target_bitrate_bps},
+                {"usage", static_cast<int>(result.usage)},
+                {"loss_rate", std::isfinite(result.loss_rate)
+                    ? std::optional<double>{result.loss_rate} : std::nullopt},
+            });
+        return result;
+    }
+
+    /* 内层控制器从当前目标和探测值中取较大值，再限制到配置的码率范围 */
     bitrate_controller_.ApplyProbeEstimate(capacity_bps);
     result.target_bitrate_bps = bitrate_controller_.target_bitrate_bps();
     result.estimate_valid = true;
