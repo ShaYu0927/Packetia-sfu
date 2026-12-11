@@ -10,6 +10,10 @@ add_library(sip STATIC
     sip/SipParse.cpp
     sip/SipParse.h
     sip/SipApplication.h
+    sip/SipNonInviteServer.cpp
+    sip/SipNonInviteServer.h
+    sip/SipProtocolState.cpp
+    sip/SipProtocolState.h
     sip/SipSession.cpp
     sip/SipSession.h
     sip/SipServer.cpp

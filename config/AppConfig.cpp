@@ -75,6 +75,21 @@ StreamFeatures AppConfig::Resolve(const StreamKey& key) const {
 }
 void AppConfig::Validate() const {
     rtsp_auth.Validate();
+    const auto& sip = sip_registration;
+    if (sip.realm.empty() || sip.realm.size() > 128 || !sip.default_expires_seconds ||
+        sip.default_expires_seconds > 86400 || sip.users.size() > 4096 ||
+        !std::all_of(sip.realm.begin(), sip.realm.end(), [](unsigned char ch) {
+            return ch >= 33 && ch <= 126 && ch != '"' && ch != '\\' && ch != ':';
+        })) throw std::invalid_argument("invalid SIP registration settings");
+    for (const auto& [id, ha1] : sip.users)
+    {
+        if (id.empty() || id.size() > 128 || !std::all_of(id.begin(), id.end(), [](unsigned char ch) {
+                return (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'z') ||
+                    (ch >= 'A' && ch <= 'Z') || ch == '-' || ch == '_' || ch == '.';
+            }) || ha1.size() != 32 || !std::all_of(ha1.begin(), ha1.end(), [](unsigned char ch) {
+                return (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f');
+            })) throw std::invalid_argument("invalid SIP registration device ID or HA1");
+    }
     if (recording.segment_ms > static_cast<uint64_t>(INT64_MAX / 1000) || recording.reorder_ms > 5000)
         throw std::invalid_argument("invalid segment duration or reorder window (0..5000 ms)");
     if (listen_ip.empty() || !rtsp_port || !sip_port || !rtmp_port || !udp_port || !websocket_port || !io_threads || io_threads > 64)
@@ -122,7 +137,7 @@ void AppConfig::Validate() const {
 }
 AppConfig AppConfig::FromJson(const std::string& text) {
     const auto root = Json::parse(text);
-    Keys(root, {"server", "workers", "account", "http", "webrtc", "rtsp_auth", "turn", "services", "recording", "stream_defaults", "streams"});
+    Keys(root, {"server", "workers", "account", "http", "webrtc", "rtsp_auth", "sip_registration", "turn", "services", "recording", "stream_defaults", "streams"});
     AppConfig config;
     if (root.contains("server")) {
         const auto& server = root.at("server");
@@ -226,6 +241,18 @@ AppConfig AppConfig::FromJson(const std::string& text) {
         if (services.contains("recording")) config.recording_enabled = Flag(services.at("recording"));
         if (services.contains("ai")) config.ai_enabled = Flag(services.at("ai"));
         if (services.contains("conference_mix")) config.conference_mix_enabled = Flag(services.at("conference_mix"));
+    }
+    if (root.contains("sip_registration")) {
+        const auto& sip = root.at("sip_registration");
+        Keys(sip, {"realm", "default_expires_seconds", "users"});
+        if (sip.contains("realm")) config.sip_registration.realm = sip.at("realm").get<std::string>();
+        Number(sip, "default_expires_seconds", config.sip_registration.default_expires_seconds);
+        if (sip.contains("users")) {
+            const auto& users = sip.at("users");
+            if (!users.is_object()) throw std::invalid_argument("SIP registration users must be an object");
+            for (auto it = users.begin(); it != users.end(); ++it)
+                config.sip_registration.users.emplace(it.key(), it.value().get<std::string>());
+        }
     }
     if (root.contains("turn")) {
         const auto& turn = root.at("turn");

@@ -3,7 +3,6 @@
 #include "logger.h"
 
 #include <algorithm>
-#include <atomic>
 #include <charconv>
 #include <cctype>
 #include <cstdlib>
@@ -19,7 +18,6 @@ constexpr char kAllowHeader[] = "Allow: INVITE, ACK, CANCEL, BYE, OPTIONS, REGIS
 constexpr uint32_t kInviteDecisionTimeoutMs = 30'000;
 constexpr uint32_t kInviteAckTimeoutMs = 64 * 500;
 constexpr size_t kMaxInviteTransactions = 128;
-std::atomic<uint64_t> next_invite_id{1};
 
 std::string ToLower(std::string s)
 {
@@ -80,7 +78,8 @@ bool ParseContentLengthFromHeader(const char* header, size_t header_len, size_t&
         {
             Trim(key);
             Trim(value);
-            if (ToLower(key) == "content-length")
+            key = ToLower(std::move(key));
+            if (key == "content-length" || key == "l")
             {
                 char* end = nullptr;
                 unsigned long len = std::strtoul(value.c_str(), &end, 10);
@@ -120,7 +119,7 @@ std::string HeaderOne(const SipHeaders& headers, const std::string& name)
 
 std::string EnsureToTag(std::string to, std::string_view local_tag)
 {
-    if (ToLower(to).find(";tag=") != std::string::npos) return to;
+    if (!ParseSipParty(to).tag.empty()) return to;
     to += ";tag=";
     to += local_tag;
     return to;
@@ -131,7 +130,7 @@ SipSession::SipSession(TcpConnection::Ptr conn, ApplicationHandler application_h
                        InviteHandler invite_handler, std::shared_ptr<TaskScheduler> application_scheduler)
     : conn_(std::move(conn)), application_handler_(std::move(application_handler)),
       invite_handler_(invite_handler ? std::make_shared<const InviteHandler>(std::move(invite_handler)) : nullptr),
-      application_scheduler_(std::move(application_scheduler))
+      application_scheduler_(std::move(application_scheduler)), non_invites_(dialogs_)
 {
 }
 
@@ -147,13 +146,17 @@ void SipSession::Start()
 
 void SipSession::OnClosed(int reason)
 {
-    for (const auto& [key, transaction] : invites_)
+    if (non_invite_timer_) conn_->GetTaskScheduler()->RemoveTimer(non_invite_timer_);
+    non_invite_timer_ = 0;
+    non_invites_.Clear();
+    while (!invites_.empty())
     {
-        conn_->GetTaskScheduler()->RemoveTimer(transaction.timer);
+        const auto entry = invites_.begin();
+        const auto& transaction = entry->second;
         if (transaction.announced && !transaction.final_response)
             PostInviteEvent({InviteEventType::TransportClosed, transaction.id});
+        ReleaseInvite(entry);
     }
-    invites_.clear();
     LOG_INFO("SipSession closed, fd=", conn_ ? conn_->GetSocket() : -1, " reason=", reason);
 }
 
@@ -307,38 +310,45 @@ void SipSession::Dispatch(SipMessage msg)
 
     if (req.method == "REGISTER")
     {
-        DispatchToApplication(req, ApplicationMethod::Register);
+        HandleNonInvite(req, ApplicationMethod::Register);
         return;
     }
 
     if (req.method == "MESSAGE")
     {
-        DispatchToApplication(req, ApplicationMethod::Message);
+        HandleNonInvite(req, ApplicationMethod::Message);
         return;
     }
 
     SendResponse(req, 501, "Not Implemented", kAllowHeader);
 }
 
-void SipSession::DispatchToApplication(const SipRequest& request, ApplicationMethod method)
+void SipSession::HandleNonInvite(const SipRequest& request, ApplicationMethod method)
 {
-    ApplicationResponse response;
-    if (application_handler_)
+    const auto key = ParseRequestIdentity(request);
+    if (!key)
     {
-        const auto from = HeaderOne(request.headers, "From");
-        const auto call_id = HeaderOne(request.headers, "Call-ID");
-        const auto content_type = HeaderOne(request.headers, "Content-Type");
-        try
-        {
-            response = application_handler_({method, request.uri, from, call_id, content_type, request.body});
-        }
-        catch (...)
-        {
-            LOG_ERROR("SIP application handler failed");
-            response = {500, "Server Internal Error"};
-        }
+        SendResponse(request, 400, "Bad Request");
+        return;
     }
 
+    const auto response = non_invites_.Handle(request, *key, method, application_handler_, FormatApplicationResponse);
+    if (!non_invite_timer_)
+    {
+        non_invite_timer_ = conn_->GetTaskScheduler()->AddTimer([weak = weak_from_this()] {
+            const auto session = weak.lock();
+            if (!session) return false;
+            if (session->non_invites_.Expire()) return true;
+            session->non_invite_timer_ = 0;
+            return false;
+        }, SipNonInviteServer::kCompletedRetention.count());
+    }
+    SendRaw(response);
+}
+
+std::string SipSession::FormatApplicationResponse(const SipRequest& request, ApplicationResponse response,
+                                                  std::string_view local_tag)
+{
     if (response.status_code < 200 || response.status_code > 699 ||
         response.reason.find_first_of("\r\n") != std::string::npos)
     {
@@ -346,10 +356,21 @@ void SipSession::DispatchToApplication(const SipRequest& request, ApplicationMet
         response = {500, "Server Internal Error"};
     }
 
-    SendResponse(request, response.status_code, response.reason, response.status_code == 501 ? kAllowHeader : "");
+    std::string extra_headers = response.status_code == 501 ? kAllowHeader : "";
+    for (const auto& header : response.headers)
+    {
+        if (header.name.empty() || header.name.find_first_not_of(
+                "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-.!%*_+`'~") != std::string::npos ||
+            header.value.find_first_of("\r\n") != std::string::npos)
+        {
+            return FormatResponse(request, 500, "Server Internal Error", "", "", local_tag);
+        }
+        extra_headers += header.name + ": " + header.value + "\r\n";
+    }
+    return FormatResponse(request, response.status_code, response.reason, extra_headers, "", local_tag);
 }
 
-std::optional<SipSession::InviteKey> SipSession::MatchInviteKey(const SipRequest& request)
+std::optional<SipRequestIdentity> SipSession::ParseRequestIdentity(const SipRequest& request)
 {
     const auto via = HeaderOne(request.headers, "Via");
     std::istringstream via_fields(via.substr(0, via.find_first_of(";,")));
@@ -379,13 +400,15 @@ std::optional<SipSession::InviteKey> SipSession::MatchInviteKey(const SipRequest
     const auto end = number.data() + number.size();
     const auto result = std::from_chars(number.data(), end, sequence);
     if (result.ec != std::errc{} || result.ptr != end || sequence >= (1u << 31)) return {};
-    return InviteKey{ToLower(sent_by), std::move(branch), std::move(call_id), sequence};
+    return SipRequestIdentity{ToLower(sent_by), std::move(branch), std::move(call_id), sequence};
 }
 
 void SipSession::HandleInvite(SipRequest request)
 {
-    const auto key = MatchInviteKey(request);
-    if (!key || HeaderOne(request.headers, "From").empty() || HeaderOne(request.headers, "To").empty())
+    const auto key = ParseRequestIdentity(request);
+    const auto from = HeaderOne(request.headers, "From");
+    const auto to = HeaderOne(request.headers, "To");
+    if (!key || from.empty() || to.empty())
     {
         SendResponse(request, 400, "Bad Request");
         return;
@@ -396,7 +419,8 @@ void SipSession::HandleInvite(SipRequest request)
     {
         const auto& response = existing->second.final_response;
         if (response) SendResponse(existing->second.request, response->status_code, response->reason,
-                                   response->status_code == 501 ? kAllowHeader : "", "", existing->second.local_tag);
+                                   response->status_code == 501 ? kAllowHeader : "", "",
+                                   existing->second.dialog.State().local_tag);
         else SendResponse(existing->second.request, 100, "Trying");
         return;
     }
@@ -407,9 +431,9 @@ void SipSession::HandleInvite(SipRequest request)
         return;
     }
 
-    const auto id = next_invite_id.fetch_add(1, std::memory_order_relaxed);
-    InviteEvent event{InviteEventType::Incoming, id, request.uri, HeaderOne(request.headers, "From"),
-        std::get<2>(*key), HeaderOne(request.headers, "Content-Type"), std::move(request.body)};
+    const auto id = NextSipTransactionId();
+    InviteEvent event{InviteEventType::Incoming, id, request.uri, from,
+        key->call_id, HeaderOne(request.headers, "Content-Type"), std::move(request.body)};
     const auto weak_session = weak_from_this();
     const auto weak_scheduler = conn_->GetTaskScheduler()->weak_from_this();
     event.reject = [weak_session, weak_scheduler, key = *key, id](ApplicationResponse response) {
@@ -419,8 +443,13 @@ void SipSession::HandleInvite(SipRequest request)
         });
     };
 
-    auto& transaction = invites_.emplace(*key, InviteTransaction{id, std::move(request),
-        "packetia-sip-" + std::to_string(id), {}}).first->second;
+    const auto remote = ParseSipParty(from);
+    const auto local = ParseSipParty(to);
+    const auto dialog = dialogs_.Attach(key->call_id,
+        {std::string(remote.tag), std::string(remote.uri), std::string(local.uri)},
+        {SipDialogType::Invite, id}, id, key->cseq);
+    auto& transaction = invites_.emplace(*key,
+        SipInviteServerTransaction{id, std::move(request), *dialog, {}}).first->second;
     ArmInviteTimer(*key, transaction, kInviteDecisionTimeoutMs);
     SendResponse(transaction.request, 100, "Trying");
     if (conn_->IsClosed()) return;
@@ -434,7 +463,7 @@ void SipSession::HandleInvite(SipRequest request)
 
 void SipSession::HandleCancel(const SipRequest& request)
 {
-    const auto key = MatchInviteKey(request);
+    const auto key = ParseRequestIdentity(request);
     const auto entry = key ? invites_.find(*key) : invites_.end();
     if (entry == invites_.end() || request.uri != entry->second.request.uri ||
         HeaderOne(request.headers, "From") != HeaderOne(entry->second.request.headers, "From") ||
@@ -446,7 +475,7 @@ void SipSession::HandleCancel(const SipRequest& request)
 
     const auto id = entry->second.id;
     const bool pending = !entry->second.final_response;
-    SendResponse(request, 200, "OK", "", "", entry->second.local_tag);
+    SendResponse(request, 200, "OK", "", "", entry->second.dialog.State().local_tag);
     if (pending && !conn_->IsClosed())
     {
         PostInviteEvent({InviteEventType::Cancelled, id});
@@ -456,15 +485,14 @@ void SipSession::HandleCancel(const SipRequest& request)
 
 void SipSession::HandleAck(const SipRequest& request)
 {
-    const auto key = MatchInviteKey(request);
+    const auto key = ParseRequestIdentity(request);
     const auto entry = key ? invites_.find(*key) : invites_.end();
     if (entry == invites_.end() || !entry->second.final_response ||
         HeaderOne(request.headers, "From") != HeaderOne(entry->second.request.headers, "From") ||
         HeaderOne(request.headers, "To") != EnsureToTag(HeaderOne(entry->second.request.headers, "To"),
-                                                       entry->second.local_tag)) return;
+                                                       entry->second.dialog.State().local_tag)) return;
 
-    conn_->GetTaskScheduler()->RemoveTimer(entry->second.timer);
-    invites_.erase(entry);
+    ReleaseInvite(entry);
 }
 
 void SipSession::FinishInvite(const InviteKey& key, uint64_t id, ApplicationResponse response)
@@ -483,10 +511,10 @@ void SipSession::FinishInvite(const InviteKey& key, uint64_t id, ApplicationResp
     const auto& final = *transaction.final_response;
     ArmInviteTimer(key, transaction, kInviteAckTimeoutMs);
     SendResponse(transaction.request, final.status_code, final.reason, final.status_code == 501 ? kAllowHeader : "",
-                 "", transaction.local_tag);
+                 "", transaction.dialog.State().local_tag);
 }
 
-void SipSession::ArmInviteTimer(const InviteKey& key, InviteTransaction& transaction, uint32_t delay_ms)
+void SipSession::ArmInviteTimer(const InviteKey& key, SipInviteServerTransaction& transaction, uint32_t delay_ms)
 {
     auto* scheduler = conn_->GetTaskScheduler();
     if (transaction.timer) scheduler->RemoveTimer(transaction.timer);
@@ -495,7 +523,7 @@ void SipSession::ArmInviteTimer(const InviteKey& key, InviteTransaction& transac
         if (!session) return false;
         const auto entry = session->invites_.find(key);
         if (entry == session->invites_.end() || entry->second.id != id) return false;
-        if (entry->second.final_response) session->invites_.erase(entry);
+        if (entry->second.final_response) session->ReleaseInvite(entry);
         else
         {
             session->PostInviteEvent({InviteEventType::TimedOut, id});
@@ -503,6 +531,13 @@ void SipSession::ArmInviteTimer(const InviteKey& key, InviteTransaction& transac
         }
         return false;
     }, delay_ms);
+}
+
+void SipSession::ReleaseInvite(InviteTransactions::iterator entry)
+{
+    conn_->GetTaskScheduler()->RemoveTimer(entry->second.timer);
+    dialogs_.Release(entry->second.dialog);
+    invites_.erase(entry);
 }
 
 bool SipSession::PostInviteEvent(InviteEvent event)
@@ -521,6 +556,13 @@ bool SipSession::PostInviteEvent(InviteEvent event)
 
 void SipSession::SendResponse(const SipRequest& req, int status_code, const std::string& reason,
                               const std::string& extra_headers, const std::string& body, std::string_view local_tag)
+{
+    SendRaw(FormatResponse(req, status_code, reason, extra_headers, body, local_tag));
+}
+
+std::string SipSession::FormatResponse(const SipRequest& req, int status_code, const std::string& reason,
+                                      const std::string& extra_headers, const std::string& body,
+                                      std::string_view local_tag)
 {
     std::ostringstream oss;
     oss << "SIP/2.0 " << status_code << ' ' << reason << "\r\n";
@@ -547,7 +589,7 @@ void SipSession::SendResponse(const SipRequest& req, int status_code, const std:
     oss << "\r\n";
     oss << body;
 
-    SendRaw(oss.str());
+    return oss.str();
 }
 
 void SipSession::SendRaw(const std::string& data)

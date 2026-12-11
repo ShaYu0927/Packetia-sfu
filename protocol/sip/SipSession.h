@@ -2,6 +2,7 @@
 #define PACKETIA_PROTOCOL_SIP_SIPSESSION_H_
 
 #include "SipApplication.h"
+#include "SipNonInviteServer.h"
 #include "TcpSession.h"
 #include "sip.h"
 
@@ -9,7 +10,6 @@
 #include <memory>
 #include <optional>
 #include <string>
-#include <tuple>
 
 namespace sip
 {
@@ -36,29 +36,26 @@ private:
         Error
     };
 
-    // Top Via sent-by and branch, Call-ID, numeric CSeq. These entries all represent INVITE.
-    using InviteKey = std::tuple<std::string, std::string, std::string, uint32_t>;
-    struct InviteTransaction
-    {
-        uint64_t id;
-        SipRequest request;
-        std::string local_tag;
-        std::optional<ApplicationResponse> final_response;
-        TimeId timer = 0;
-        bool announced = false;
-    };
+    using InviteKey = SipRequestIdentity;
+    using InviteTransactions = std::map<InviteKey, SipInviteServerTransaction>;
 
     ConsumeResult TryConsumeOne(BufferReader& buffer);
     bool ParseMessage(const char* data, size_t len, SipMessage& out);
     void Dispatch(SipMessage msg);
-    void DispatchToApplication(const SipRequest& request, ApplicationMethod method);
-    static std::optional<InviteKey> MatchInviteKey(const SipRequest& request);
+    void HandleNonInvite(const SipRequest& request, ApplicationMethod method);
+    static std::optional<SipRequestIdentity> ParseRequestIdentity(const SipRequest& request);
+    static std::string FormatApplicationResponse(const SipRequest& request, ApplicationResponse response,
+                                                 std::string_view local_tag);
     void HandleInvite(SipRequest request);
     void HandleCancel(const SipRequest& request);
     void HandleAck(const SipRequest& request);
     void FinishInvite(const InviteKey& key, uint64_t id, ApplicationResponse response);
-    void ArmInviteTimer(const InviteKey& key, InviteTransaction& transaction, uint32_t delay_ms);
+    void ArmInviteTimer(const InviteKey& key, SipInviteServerTransaction& transaction, uint32_t delay_ms);
+    void ReleaseInvite(InviteTransactions::iterator entry);
     bool PostInviteEvent(InviteEvent event);
+    static std::string FormatResponse(const SipRequest& req, int status_code, const std::string& reason,
+                                      const std::string& extra_headers, const std::string& body,
+                                      std::string_view local_tag);
     void SendResponse(const SipRequest& req, int status_code, const std::string& reason,
                       const std::string& extra_headers = "", const std::string& body = "",
                       std::string_view local_tag = "packetia-sip");
@@ -69,7 +66,10 @@ private:
     ApplicationHandler application_handler_;
     std::shared_ptr<const InviteHandler> invite_handler_;
     std::shared_ptr<TaskScheduler> application_scheduler_;
-    std::map<InviteKey, InviteTransaction> invites_;
+    SipDialogStore dialogs_;
+    InviteTransactions invites_;
+    SipNonInviteServer non_invites_;
+    TimeId non_invite_timer_ = 0;
 };
 
 } // namespace sip

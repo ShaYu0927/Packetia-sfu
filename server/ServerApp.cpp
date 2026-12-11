@@ -15,6 +15,7 @@
 #include "RtspServer.h"
 #include "MediaStreamRegistry.h"
 #include "SipServer.h"
+#include "SipRegistrar.h"
 #include "rtmp_server.h"
 #include "UdpServer.h"
 #include "UdpSession.h"
@@ -36,12 +37,6 @@ namespace server
 {
 namespace
 {
-sip::ApplicationResponse HandleSipRequest(const sip::ApplicationRequest& request)
-{
-    (void)request;
-    return {200, "OK"};
-}
-
 void HandleSipInvite(sip::InviteEvent event)
 {
     if (event.type == sip::InviteEventType::Incoming) event.reject({});
@@ -328,7 +323,12 @@ void ServerApp::AddNetworkServices()
     const auto& ip = config_.listen_ip;
     auto* loop = event_loop_.get();
     launcher_.AddIpPortService<RtspServer>(SERVICE_RTSP, ip, config_.rtsp_port, loop, config_.rtsp_auth);
-    launcher_.AddIpPortService<SipServer>(SERVICE_SIP, ip, config_.sip_port, loop, HandleSipRequest, HandleSipInvite);
+    const auto registrar = std::make_shared<SipRegistrar>(config_.sip_registration);
+    launcher_.AddIpPortService<SipServer>(SERVICE_SIP, ip, config_.sip_port, loop,
+        [registrar](const sip::ApplicationRequest& request) -> sip::ApplicationResponse {
+            if (request.method == sip::ApplicationMethod::Register) return registrar->Register(request);
+            return {200, "OK"};
+        }, HandleSipInvite);
     launcher_.AddIpPortService<protocol::rtmp::RtmpServer>(SERVICE_RTMP, ip, config_.rtmp_port, loop);
 
     if (config_.webrtc.enabled)

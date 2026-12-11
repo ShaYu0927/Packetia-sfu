@@ -1,6 +1,7 @@
 #pragma once
 
 #include "Authenticator.h"
+#include "DigestVerifier.h"
 #include "RtspAuthOptions.h"
 #include <functional>
 #include <map>
@@ -37,13 +38,6 @@ public:
     std::string Challenge(bool stale = false) const;
 private:
     const std::shared_ptr<const IRtspCredentialProvider> credentials_;
-    const std::string realm_;
-    const uint32_t ttl_;
-    const bool allow_legacy_;
-    const Clock clock_;
-    mutable std::string nonce_;
-    mutable int64_t issued_at_ = 0;
-    mutable uint32_t last_nc_ = 0;
-    mutable bool legacy_used_ = false;
+    DigestVerifier digest_;
 };
 }

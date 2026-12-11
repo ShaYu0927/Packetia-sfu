@@ -35,7 +35,7 @@ endif()
 
 # Reuse the same application runtime in the executable and integration tests.
 # Local processing is selected by the executable, not by this runtime library.
-add_library(packetia_server_app STATIC ServerApp.cpp WorkerSetup.cpp)
+add_library(packetia_server_app STATIC ServerApp.cpp SipRegistrar.cpp WorkerSetup.cpp)
 target_compile_features(packetia_server_app PUBLIC cxx_std_17)
 target_link_libraries(packetia_server_app
     PUBLIC server packetia_processing_api utils packetia_monitoring

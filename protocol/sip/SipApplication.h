@@ -1,6 +1,8 @@
 #ifndef PACKETIA_PROTOCOL_SIP_SIPAPPLICATION_H_
 #define PACKETIA_PROTOCOL_SIP_SIPAPPLICATION_H_
 
+#include "sip.h"
+
 #include <cstdint>
 #include <functional>
 #include <string>
@@ -19,12 +21,14 @@ struct ApplicationRequest
     std::string_view call_id;
     std::string_view content_type;
     std::string_view body;
+    const SipHeaders* headers = nullptr; // Borrowed for the duration of the application callback.
 };
 
 struct ApplicationResponse
 {
     int status_code = 501;
     std::string reason = "Not Implemented";
+    std::vector<SipHeader> headers;
 };
 
 using ApplicationHandler = std::function<ApplicationResponse(const ApplicationRequest&)>;

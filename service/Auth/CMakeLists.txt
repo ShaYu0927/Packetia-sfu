@@ -11,6 +11,7 @@ add_library(packetia_auth STATIC
     AuthService.h
     AuthService.cpp
     RtspDigestAuthenticator.cpp
+    DigestVerifier.cpp
     StreamAccessPolicy.cpp
 )
 

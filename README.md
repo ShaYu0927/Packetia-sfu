@@ -11,6 +11,7 @@
 - [集群现状与演进方向](#集群现状与演进方向)
 - [构建与依赖](#构建与依赖)
 - [运行方式](#运行方式)
+- [SIP 设备注册](#sip-设备注册)
 - [发送侧控制与恢复](#发送侧控制与恢复)
 - [日志](#日志)
 - [近期改动与验证](#近期改动与验证)
@@ -28,6 +29,7 @@
 | RTP / RTCP | 接收排序、H264 组帧、NACK、PLI/FIR、TWCC/RR、发送侧带宽控制与 WebRTC 有界 Pacer | simulcast/SVC 选层和 FEC 尚未接入；其他视频格式的完整 RTP 接入需分别完善 |
 | 断线恢复 | 信令恢复、参与者保留、同会话 ICE restart | 同进程内恢复，不包含服务重启或跨节点媒体迁移 |
 | TURN / STUN | UDP 中继、长期凭证认证、权限与通道、IPv4/IPv6 | 不支持 TURN TCP/TLS；TLS 传输组件尚未接入 WSS/TURN 监听 |
+| SIP | TCP 入站 `REGISTER`、Digest 鉴权、设备绑定的查询、续期和注销，以及 `INVITE` 的拒绝、取消和失败响应确认 | 注册表为进程内存，每个设备一个 `Contact`。来电入口覆盖失败响应流程，默认回 `501` |
 | 录制 | H264/AAC fMP4 切片直接落盘、逐流启停、切片完成事件 | 原始流录制与处理输出的保存需要分别组装 |
 | 视频转码 | FFmpeg 软件编解码，支持 H264/H265/VP8/VP9/AV1，一次解码生成多档输出 | 依赖本机 FFmpeg 实现；尚无远程任务 API、派生流 RTP 输出与浏览器播放闭环 |
 | 混流 | 输入配置、任务生命周期、有界队列及输出接口 | 实际拼画面、混音和编解码后端需要实现 `IMixBackend` |
@@ -298,6 +300,48 @@ python3 deploy/cluster/deploy.py up --single-sfu --recreate
 发布和订阅可分别停止、重建；推流参数、实时质量曲线、JSON 导出及算法测试入口见
 [传输实验室 README](examples/webrtc-room/README.md)。本地房间的构建和运行步骤见[示例启动说明](examples/webrtc-room/README.md#启动)。
 
+## SIP 设备注册
+
+单进程 `Packetia` 通过 `server.listen_ip` 和 `server.sip_port` 监听 SIP TCP 连接。`SipSession` 按 `Content-Length` 拆包，兼容 `v`、`f`、`t`、`i`、`m`、`l`、`c` 等短头字段。注册请求经非 INVITE 服务端事务和 Virtual Dialog 交给 `SipRegistrar`。 [服务入口](server/ServerApp.cpp) · [报文解析](protocol/sip/SipSession.cpp) · [注册器](server/SipRegistrar.cpp)
+
+### 配置注册设备
+
+在 `packetia.json` 根对象加入 `sip_registration`。`users` 以设备 ID 为键，值为 `MD5(设备ID:realm:密码)` 的 32 位小写十六进制 HA1。以下值供本机测试使用，设备密码为 `example-password`。 [配置解析](config/AppConfig.cpp)
+
+```json
+{
+  "sip_registration": {
+    "realm": "packetia-sip",
+    "default_expires_seconds": 3600,
+    "users": {
+      "34020000001320000001": "5a94a809f02294ed5236424477917d43"
+    }
+  }
+}
+```
+
+```sh
+printf '%s' '34020000001320000001:packetia-sip:example-password' | openssl dgst -md5 -r
+./build/dev/Packetia --config packetia.json --check-config
+```
+
+已配置的设备首次发送 `REGISTER` 时收到带 `WWW-Authenticate` 的 `401`。随后用新的 `Via branch`、递增的 `CSeq` 和 `Authorization` 重发，校验通过后收到 `200 OK` 和当前 `Contact`。Digest 校验与 RTSP 共用同一实现。 [Digest 校验](service/Auth/DigestVerifier.cpp)
+
+每个设备保留一个内存绑定。省略 `Contact` 可查询，提交 Contact 可登记或续期，`expires=0` 可注销对应 Contact，`Contact: *` 配合 `Expires: 0` 可清除绑定。有效期依次取 Contact 的 `expires` 参数、`Expires` 请求头和配置默认值。过期绑定在该设备下次通过鉴权的请求中清理。TCP 断开会释放连接上的事务和 Dialog，已经登记的绑定按自己的有效期保留。 [绑定管理](server/SipRegistrar.cpp)
+
+### 事务状态与日志
+
+每条 TCP 连接维护一张 Call 表，按 `Call-ID` 查找 Call，再根据对端 `From-tag` 和双方 URI 找到信令会话。`REGISTER`、`MESSAGE` 使用 Virtual Dialog，入站 `INVITE` 使用 Invite Dialog。Dialog 记录关联的事务 ID，最后一笔事务释放时逐层清理空的 Dialog、信令会话和 Call。 [状态结构](protocol/sip/SipProtocolState.h) · [生命周期](protocol/sip/SipProtocolState.cpp)
+
+`REGISTER` 和 `MESSAGE` 的服务端事务复用 `utils::StateController`，按 `Idle → Trying → Completed → Terminated` 推进。首次请求在 `Trying` 调用应用，收到最终响应后进入 `Completed`，保留响应 500 ms。重复报文命中 `Completed` 时重发原响应。响应保留时间到期或 TCP 断开时终止事务。正常注册中的 `401` 和 `200 OK` 分属两笔事务。 [状态机](utils/StateController.h) · [事务处理](protocol/sip/SipNonInviteServer.cpp)
+
+```sh
+PACKETIA_LOG_MODE=console PACKETIA_LOG_FORMAT=json PACKETIA_LOG_LEVEL=debug \
+  ./build/dev/Packetia --config packetia.json
+```
+
+筛选日志事件 `sip_transaction_state`。用 `call_id` 和 `cseq` 关联报文，用 `transaction_id` 跟踪单笔事务。`fsm_event`、`state_before` 和 `state_after` 记录触发事件和迁移前后的状态。 [状态日志](protocol/sip/SipNonInviteServer.cpp)
+
 ## 发送侧控制与恢复
 
 一个下行连接共享发送侧带宽预算，分配器再决定该连接上各条订阅是否允许转发：
@@ -397,6 +441,7 @@ HTTP 适配器复用该日志器，记录启动/停止、关键运行失败和�
 | 协议 | 关联字段 | 日志事件 |
 | --- | --- | --- |
 | RTSP | `fd`、`cseq` | `rtsp_auth_rejected` 给出鉴权原因，`rtsp_setup_rejected` 给出 SETUP 失败阶段，`rtsp_transport_bound` 给出轨道和 RTP/RTCP 传输参数。 |
+| SIP | `call_id`、`cseq`、`transaction_id` | `sip_transaction_state` 在 DEBUG 下记录非 INVITE 服务端事务的事件和状态变化。 |
 | WebSocket | `connection_id`、`generation`、`request_sequence` | `room_signal_request_processed` 记录信令队列、等待房间线程和处理耗时。用同一序号查 `signaling_response_queued`，确认响应进入了 WebSocket 发送队列。 |
 | HTTP | `listen_port`、`request_id` | `http_api_dispatch_rejected` 记录业务队列拒绝，`http_api_route_rejected` 记录路由或请求校验失败。对照 `http_api_request_processed` 的队列和处理耗时，以及 `http_request_completed` 的总耗时。 |
 
@@ -412,6 +457,11 @@ Docker 部署设置 `PACKETIA_HOST_LOG_DIR=/var/log/packetia` 后，Control、SF
 H.264 下行发送在 RTP 包上保留帧边界，`SendSideController` 用发送历史和 TWCC 回执匹配完整帧。对至少含两个 RTP 包且全部收到回执的帧，样本按 `frame_size_bytes × 8,000,000 / frame_duration_us` 计算，单位为 bit/s。`frame_duration_us` 是最后一个包的到达时间减去第一个包的发送时间，再扣除近期观测到的最小时延。`qos_sample` 同时记录计算所用的时间和字节数，供弱网实验核对。目前该样本用于诊断，拥塞控制仍走现有反馈链路。[采样实现](media/quality/SendSideController.cpp) · [日志字段](media/quality/QosTrace.cpp)
 
 ## 近期改动与验证
+
+### 2026-12-11 SIP 设备注册与事务状态机
+
+- TCP `REGISTER` 接入 Digest 鉴权、Contact 查询、续期、注销和过期处理。`REGISTER` 与 `MESSAGE` 共用非 INVITE 事务状态机。Call、信令会话、Dialog 和事务的归属按 Avatar 的分层组织。 [SIP 设备注册](#sip-设备注册)
+- 本机 TCP 验证了 `401` 与鉴权后 `200 OK` 的事务分离、重复请求重发、超时和断线清理，并检查了 `MESSAGE`、`INVITE` 与 `ACK`。状态机、鉴权、服务配置和服务启动四组 CTest 通过。
 
 ### 2026-12-10 SDP 版本、下行反馈与文件录制
 

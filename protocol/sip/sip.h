@@ -2,6 +2,7 @@
 #define PACKETIA_PROTOCOL_SIP_SIP_H_
 
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 #include <variant>
@@ -14,6 +15,15 @@ typedef struct SipHeader
     std::string name;
     std::string value;
 }SipHeader;
+
+// URI and header tag borrowed from a From or To header value.
+struct SipParty
+{
+    std::string_view uri;
+    std::string_view tag;
+};
+
+SipParty ParseSipParty(std::string_view header);
 
 
 typedef struct SipHeaders 
@@ -47,21 +57,6 @@ typedef struct SipResponse
     std::string body;
 }SipResponse;
 
-
-struct SipTransaction 
-{
-    enum State 
-    {
-        Trying,
-        Proceeding,
-        Completed,
-        Confirmed,
-        Terminated
-    } state;
-
-    std::string branch;
-    std::string call_id;
-};
 
 typedef struct SipMessage 
 {

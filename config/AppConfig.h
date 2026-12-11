@@ -5,6 +5,7 @@
 #include "HttpServerOptions.h"
 #include "TurnConstants.h"
 #include "RtspAuthOptions.h"
+#include "SipRegistrationOptions.h"
 #include <cstddef>
 #include <cstdint>
 #include <map>
@@ -99,6 +100,7 @@ struct AppConfig
     protocol::http::HttpServerOptions http;
     WebRtcOptions webrtc;
     service::auth::RtspAuthOptions rtsp_auth;
+    SipRegistrationOptions sip_registration;
     TurnOptions turn;
     bool recording_enabled = true;
     bool ai_enabled = true;
