@@ -117,11 +117,26 @@ void QosTrace::Observe(uint64_t id, const TransportDiagnostics& snapshot,
     }
     const auto add = [&fields](const char* key, const auto& value) { fields.emplace_back(key, value); };
     add("window_ms", window); add("sent_rtp_bps", sent_bps); add("sent_packets_per_second", sent_pps);
+    std::optional<uint64_t> media_received, media_lost;
+    std::optional<double> media_loss_rate;
+    if (window &&
+        snapshot.confirmed_media_received_packets_total >= previous_->confirmed_media_received_packets_total &&
+        snapshot.confirmed_media_lost_packets_total >= previous_->confirmed_media_lost_packets_total)
+    {
+        media_received = snapshot.confirmed_media_received_packets_total - previous_->confirmed_media_received_packets_total;
+        media_lost = snapshot.confirmed_media_lost_packets_total - previous_->confirmed_media_lost_packets_total;
+        const LossReport media{*media_lost, *media_received};
+        if (media.HasPackets()) media_loss_rate = media.LossRate();
+    }
+    add("media_received_packets_window", media_received);
+    add("media_lost_packets_window", media_lost);
+    add("media_loss_rate_window", media_loss_rate);
     add("sent_probe_rtp_bps", probe_bps); add("sent_packets_total", snapshot.sent_packets_total);
     add("sent_rtp_bytes_total", snapshot.sent_rtp_bytes_total); add("twcc_reports_total", snapshot.twcc_reports_total);
     add("rr_reports_total", snapshot.rr_reports_total); add("matched_feedback_packets_total", snapshot.matched_feedback_packets_total);
     add("received_feedback_packets_total", snapshot.received_feedback_packets_total);
     add("unmatched_twcc_packets_total", snapshot.unmatched_twcc_packets_total);
+    add("confirmed_media_received_packets_total", snapshot.confirmed_media_received_packets_total);
     add("confirmed_media_lost_packets_total", snapshot.confirmed_media_lost_packets_total);
     add("frame_bandwidth_bps", snapshot.frame_bandwidth_bps);
     if (const auto& frame = snapshot.frame_bandwidth_sample)

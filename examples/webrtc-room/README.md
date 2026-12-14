@@ -263,6 +263,11 @@ C++ 测试验证可重复的算法行为。`check:quality` 和 `check` 验证本
 探测包首次被报告丢失后，发送历史会保留该包，等待正向回执或历史过期。迟到回执用于修正探测簇，
 `qos_sample.corrected_probe_packets_total` 统计该连接累计修正的探测包。常规 BWE 的样本和时间戳沿用首次反馈。
 
+`qos_sample.media_loss_rate_window` 按相邻采样的 `window_ms` 统计已确认的媒体包结果，
+用 `media_lost_packets_window / (media_received_packets_window + media_lost_packets_window)` 计算。
+这两个计数来自 TWCC，媒体包首次报缺后等待 100 ms 确认，Padding 由探测器单独统计。
+首个样本、路径切换或采样区间内没有包结果时，丢包率为 `null`。`loss_rate` 记录控制器最近一次采用的丢包率。
+
 ### 音频抖动缓冲
 
 ```sh

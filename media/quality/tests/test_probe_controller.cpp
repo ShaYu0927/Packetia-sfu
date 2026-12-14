@@ -33,8 +33,8 @@ ProbePlan Start(ProbeController& controller)
 TransportFeedback Receipts(int cluster = 7)
 {
     TransportFeedback feedback;
-    feedback.feedback_time_ms = 1550;
-    for (int i = 0; i < 62; ++i)
+    feedback.feedback_time_ms = 1250;
+    for (int i = 0; i < 25; ++i)
     {
         PacketFeedback packet;
         packet.sent_packet.transport_sequence = i;
@@ -50,7 +50,7 @@ TransportFeedback Receipts(int cluster = 7)
 }
 void Finish(ProbeController& controller, const ProbePlan& plan)
 {
-    controller.OnProbeEvent({ProbeEventType::Finished, plan, 1, 1500, 62 * 300});
+    controller.OnProbeEvent({ProbeEventType::Finished, plan, 1, 1200, 25 * 300});
 }
 
 TEST(ProbeController, PlansExtraPaddingWithinTotalCapacityAndWaitsForCluster)
@@ -62,8 +62,8 @@ TEST(ProbeController, PlansExtraPaddingWithinTotalCapacityAndWaitsForCluster)
     ASSERT_TRUE(decision.plan);
     EXPECT_EQ(decision.plan->bitrate_bps, 200000U);
     EXPECT_EQ(decision.plan->pacing_bitrate_bps, 300000U);
-    EXPECT_EQ(decision.plan->duration_ms, 500U);
-    EXPECT_EQ(decision.plan->max_bytes, 12500U);
+    EXPECT_EQ(decision.plan->duration_ms, 200U);
+    EXPECT_EQ(decision.plan->max_bytes, 5000U);
     Start(controller);
     EXPECT_FALSE(controller.OnProcessInterval(Context(1200)).plan);
 }
@@ -84,8 +84,8 @@ TEST(ProbeController, RecoveryThresholdDrivesGoalAndSingleRoundGrowthRemainsBoun
     context.target_bitrate_bps = 2000000;
     decision = controller.OnProcessInterval(context);
     ASSERT_TRUE(decision.plan);
-    EXPECT_EQ(decision.plan->pacing_bitrate_bps, 2400000U); // 1.5 times the recovery threshold.
-    EXPECT_EQ(decision.plan->bitrate_bps, 1400000U);
+    EXPECT_EQ(decision.plan->pacing_bitrate_bps, 1900000U); // Active usage plus 1.5 times the missing budget.
+    EXPECT_EQ(decision.plan->bitrate_bps, 900000U);
     context.request.required_budget_bps = 3000001;
     decision = controller.OnProcessInterval(context);
     EXPECT_FALSE(decision.plan);
@@ -205,7 +205,7 @@ TEST(ProbeController, CurrentMediaFeedbackCanStopPaddingButOldMediaCannot)
     EXPECT_EQ(result->outcome, ProbeOutcome::Congested);
 }
 
-TEST(ProbeController, RawTwccLossStopsExecutionEvenIfSmoothedEstimateHasNoLoss)
+TEST(ProbeController, ConfirmedTwccLossStopsProbeEvenIfSmoothedEstimateHasNoLoss)
 {
     ProbeController controller;
     Start(controller);
@@ -215,12 +215,57 @@ TEST(ProbeController, RawTwccLossStopsExecutionEvenIfSmoothedEstimateHasNoLoss)
     feedback.packet_feedbacks[0].received = false;
     feedback.packet_feedbacks[1].received = false;
     controller.OnFeedback(feedback, {}, {});
+    controller.OnTime(1299);
+    EXPECT_FALSE(controller.TakeResult());
+    controller.OnTime(1300);
     const auto result = controller.TakeResult();
     ASSERT_TRUE(result);
     EXPECT_EQ(result->outcome, ProbeOutcome::Congested);
     EXPECT_EQ(result->evidence.reason, ProbeResultReason::FeedbackLoss);
     EXPECT_EQ(result->evidence.packets, 20U);
     EXPECT_EQ(result->evidence.lost, 2U);
+}
+
+TEST(ProbeController, ShortProbeWaitsForCorrectionBeforeFailingOnSparseLoss)
+{
+    for (const bool corrected : {false, true})
+    {
+        ProbeController controller;
+        auto context = Context();
+        context.request.active_bitrate_bps = 100000;
+        auto decision = controller.OnProcessInterval(context);
+        ASSERT_TRUE(decision.plan);
+        auto plan = *decision.plan;
+        plan.cluster_id = 7;
+        controller.OnProbeEvent({ProbeEventType::Started, plan, 1, 1000, 0});
+        controller.OnProbeEvent({ProbeEventType::Finished, plan, 1, 1200, 13 * 300});
+
+        auto feedback = Receipts();
+        feedback.packet_feedbacks.resize(13);
+        for (size_t i = 0; i < feedback.packet_feedbacks.size(); ++i)
+        {
+            feedback.packet_feedbacks[i].sent_packet.send_time_ms = 1000 + i * 13;
+            feedback.packet_feedbacks[i].receive_time_ms = 50000 + i * 13;
+        }
+        auto correction = feedback.packet_feedbacks[1];
+        feedback.packet_feedbacks[1].received = false;
+        controller.OnFeedback(feedback, {}, {});
+        EXPECT_FALSE(controller.TakeResult());
+
+        if (corrected)
+            controller.OnFeedback({1300, 0, {correction}}, {}, {});
+        else
+        {
+            controller.OnTime(1349);
+            EXPECT_FALSE(controller.TakeResult());
+            controller.OnTime(1350);
+        }
+
+        const auto result = controller.TakeResult();
+        ASSERT_TRUE(result);
+        EXPECT_EQ(result->outcome, corrected ? ProbeOutcome::Succeeded : ProbeOutcome::Congested);
+        EXPECT_EQ(result->evidence.lost, corrected ? 0U : 1U);
+    }
 }
 
 TEST(ProbeController, SmallLossReportCanBeCorrectedByLaterReceipts)
@@ -272,15 +317,15 @@ TEST(ProbeController, ExecutionWithoutReceiptsTimesOutAndBacksOff)
     auto plan = Start(controller);
     Finish(controller, plan);
     EXPECT_FALSE(controller.TakeResult());
-    controller.OnTime(2499);
+    controller.OnTime(2199);
     EXPECT_FALSE(controller.TakeResult());
-    controller.OnTime(2500);
+    controller.OnTime(2200);
     auto result = controller.TakeResult();
     ASSERT_TRUE(result);
     EXPECT_EQ(result->outcome, ProbeOutcome::TimedOut);
     EXPECT_EQ(result->capacity_bps, 0U);
-    EXPECT_FALSE(controller.OnProcessInterval(Context(8499)).plan);
-    EXPECT_TRUE(controller.OnProcessInterval(Context(8500)).plan);
+    EXPECT_FALSE(controller.OnProcessInterval(Context(5499)).plan);
+    EXPECT_TRUE(controller.OnProcessInterval(Context(5500)).plan);
 }
 
 TEST(ProbeController, MeasuresActualRateAndRequiresBothExecutionAndFeedback)
@@ -294,8 +339,150 @@ TEST(ProbeController, MeasuresActualRateAndRequiresBothExecutionAndFeedback)
     ASSERT_TRUE(result);
     EXPECT_EQ(result->outcome, ProbeOutcome::Succeeded);
     EXPECT_EQ(result->capacity_bps, 237600U); // 264 bytes / 8 ms, with 10% headroom.
-    EXPECT_FALSE(controller.OnProcessInterval(Context(4499)).plan);
-    EXPECT_TRUE(controller.OnProcessInterval(Context(4500)).plan);
+    EXPECT_FALSE(controller.OnProcessInterval(Context(3999)).plan);
+    auto next = controller.OnProcessInterval(Context(4000));
+    ASSERT_TRUE(next.plan);
+    EXPECT_EQ(next.plan->duration_ms, 300U);
+
+    next.plan->cluster_id = 8;
+    next.plan->generation = 1;
+    controller.OnProbeEvent({ProbeEventType::Started, *next.plan, 1, 4000, 0});
+    auto feedback = Receipts(next.plan->cluster_id);
+    feedback.feedback_time_ms = 4350;
+    auto packet = feedback.packet_feedbacks.front();
+    feedback.packet_feedbacks.clear();
+    for (int i = 0; i < 37; ++i)
+    {
+        packet.sent_packet.transport_sequence = i;
+        packet.sent_packet.send_time_ms = 4000 + i * 8;
+        packet.receive_time_ms = 53000 + i * 8;
+        feedback.packet_feedbacks.push_back(packet);
+    }
+    controller.OnProbeEvent({ProbeEventType::Finished, *next.plan, 1, 4300, 37 * 300});
+    EXPECT_EQ(controller.OnProcessInterval(Context(4300)).reason, ProbeDecisionReason::InProgress);
+    controller.OnFeedback(feedback, {}, {});
+    result = controller.TakeResult();
+    ASSERT_TRUE(result);
+    EXPECT_EQ(result->outcome, ProbeOutcome::Succeeded);
+    EXPECT_EQ(controller.OnProcessInterval(Context(6999)).reason, ProbeDecisionReason::CoolingDown);
+    const auto third = controller.OnProcessInterval(Context(7000));
+    ASSERT_TRUE(third.plan);
+    EXPECT_EQ(third.plan->duration_ms, 450U);
+}
+
+TEST(ProbeController, SpeedsUpProbingForPausedVideoOnlyWhileCapacityIncreases)
+{
+    ProbeController controller;
+    auto context = Context();
+    context.request.required_budget_bps = 1500000;
+    auto decision = controller.OnProcessInterval(context);
+    uint32_t previous_capacity_bps = 0;
+    for (int cluster_id = 1; cluster_id <= 4; ++cluster_id)
+    {
+        ASSERT_TRUE(decision.plan);
+        auto plan = *decision.plan;
+        EXPECT_EQ(plan.recovery_followup, cluster_id > 1);
+        EXPECT_FALSE(plan.recovery_check);
+        plan.cluster_id = cluster_id;
+        const auto start_ms = context.request.now_ms;
+        const auto finish_ms = start_ms + plan.duration_ms;
+        const auto packet_count = plan.max_bytes / 300;
+        controller.OnProbeEvent({ProbeEventType::Started, plan, 1, start_ms});
+        controller.OnProbeEvent({ProbeEventType::Finished, plan, 1, finish_ms, packet_count * 300});
+        context.request.now_ms = finish_ms;
+        EXPECT_EQ(controller.OnProcessInterval(context).reason, ProbeDecisionReason::InProgress);
+
+        TransportFeedback feedback;
+        feedback.feedback_time_ms = finish_ms + 50;
+        for (uint64_t i = 0; i < packet_count; ++i)
+        {
+            PacketFeedback packet;
+            packet.sent_packet.transport_sequence = static_cast<int64_t>(i);
+            packet.sent_packet.send_time_ms = start_ms + i * plan.duration_ms / packet_count;
+            packet.sent_packet.size_bytes = 264;
+            packet.sent_packet.is_probe = true;
+            packet.sent_packet.probe_cluster_id = cluster_id;
+            packet.received = true;
+            packet.receive_time_ms = packet.sent_packet.send_time_ms + 20;
+            feedback.packet_feedbacks.push_back(packet);
+        }
+        controller.OnFeedback(feedback, {}, {});
+        const auto result = controller.TakeResult();
+        ASSERT_TRUE(result);
+        ASSERT_EQ(result->outcome, ProbeOutcome::Succeeded);
+        ASSERT_GT(result->capacity_bps, previous_capacity_bps);
+        previous_capacity_bps = result->capacity_bps;
+
+        context.bandwidth_estimate = BweResult{};
+        context.bandwidth_estimate->estimate_valid = true;
+        context.bandwidth_estimate_time_ms = result->at_time_ms;
+        context.request.now_ms = result->at_time_ms + 99;
+        EXPECT_EQ(controller.OnProcessInterval(context).reason, ProbeDecisionReason::CoolingDown);
+        ++context.request.now_ms;
+        auto covered = context;
+        covered.request.required_budget_bps = result->capacity_bps;
+        EXPECT_EQ(controller.OnProcessInterval(covered).reason, ProbeDecisionReason::CoolingDown);
+        auto stale = context;
+        stale.bandwidth_estimate_time_ms = context.request.now_ms - 1001;
+        EXPECT_EQ(controller.OnProcessInterval(stale).reason, ProbeDecisionReason::CoolingDown);
+
+        decision = controller.OnProcessInterval(context);
+    }
+    EXPECT_EQ(decision.reason, ProbeDecisionReason::CoolingDown);
+    EXPECT_FALSE(decision.plan);
+}
+
+TEST(ProbeController, FailedEarlyRecoveryFinishesAndKeepsRegularProbeDeadline)
+{
+    ProbeController controller;
+    Start(controller);
+    auto feedback = Receipts();
+    feedback.feedback_time_ms = 1100;
+    feedback.packet_feedbacks.resize(1);
+    BweResult estimate;
+    estimate.estimate_valid = true;
+    estimate.usage = BandwidthUsage::kOverUsing;
+    estimate.delay_trend_ms = 10;
+    controller.OnFeedback(feedback, {}, estimate);
+    auto result = controller.TakeResult();
+    ASSERT_TRUE(result);
+    ASSERT_EQ(result->outcome, ProbeOutcome::Congested);
+
+    estimate.usage = BandwidthUsage::kNormal;
+    estimate.delay_trend_ms = 6;
+    controller.OnFeedback({1200, 0, {}}, {}, estimate);
+    auto context = Context(1200);
+    context.bandwidth_estimate = estimate;
+    context.bandwidth_estimate_time_ms = 1200;
+    auto early = controller.OnProcessInterval(context);
+    ASSERT_TRUE(early.plan);
+    ASSERT_TRUE(early.plan->recovery_check);
+    EXPECT_EQ(early.plan->duration_ms, 250U);
+    early.plan->cluster_id = 8;
+    early.plan->generation = 1;
+    controller.OnProbeEvent({ProbeEventType::Started, *early.plan, 1, 1200, 0});
+
+    estimate.usage = BandwidthUsage::kOverUsing;
+    estimate.delay_trend_ms = 10;
+    feedback.feedback_time_ms = 1300;
+    feedback.packet_feedbacks.front().sent_packet.send_time_ms = 1220;
+    feedback.packet_feedbacks.front().sent_packet.probe_cluster_id = early.plan->cluster_id;
+    controller.OnFeedback(feedback, {}, estimate);
+    result = controller.TakeResult();
+    ASSERT_TRUE(result);
+    EXPECT_EQ(result->outcome, ProbeOutcome::Congested);
+
+    estimate.usage = BandwidthUsage::kNormal;
+    estimate.delay_trend_ms = 6;
+    controller.OnFeedback({1400, 0, {}}, {}, estimate);
+    context.request.now_ms = 1400;
+    context.bandwidth_estimate_time_ms = 1400;
+    EXPECT_EQ(controller.OnProcessInterval(context).reason, ProbeDecisionReason::CoolingDown);
+    EXPECT_EQ(controller.OnProcessInterval(Context(5499)).reason, ProbeDecisionReason::CoolingDown);
+    const auto retry = controller.OnProcessInterval(Context(5500));
+    ASSERT_TRUE(retry.plan);
+    EXPECT_FALSE(retry.plan->recovery_check);
+    EXPECT_EQ(retry.plan->duration_ms, 200U);
 }
 
 TEST(ProbeController, ReorderedSplitFeedbackAndDuplicatesAreBoundedAndDeduplicated)
@@ -305,8 +492,8 @@ TEST(ProbeController, ReorderedSplitFeedbackAndDuplicatesAreBoundedAndDeduplicat
     Finish(controller, plan);
     auto feedback = Receipts();
     auto second = feedback;
-    feedback.packet_feedbacks.resize(31);
-    second.packet_feedbacks.erase(second.packet_feedbacks.begin(), second.packet_feedbacks.begin() + 31);
+    feedback.packet_feedbacks.resize(12);
+    second.packet_feedbacks.erase(second.packet_feedbacks.begin(), second.packet_feedbacks.begin() + 12);
     std::reverse(second.packet_feedbacks.begin(), second.packet_feedbacks.end());
     controller.OnFeedback(second, {}, {});
     for (int i = 0; i < 4; ++i) controller.OnFeedback(second, {}, {});
@@ -394,8 +581,8 @@ TEST(ProbeController, CountsOnlyActuallyReceivedActiveMediaAlongsidePadding)
         plan.cluster_id = 7;
         controller.OnProbeEvent({ProbeEventType::Started, plan, 1, 1000, 0});
         auto feedback = Receipts();
-        feedback.packet_feedbacks.resize(41);
-        for (size_t i = 0; i < 41; ++i)
+        feedback.packet_feedbacks.resize(17);
+        for (size_t i = 0; i < feedback.packet_feedbacks.size(); ++i)
         {
             auto& packet = feedback.packet_feedbacks[i];
             packet.sent_packet.send_time_ms = 1000 + i * 12;
@@ -403,7 +590,7 @@ TEST(ProbeController, CountsOnlyActuallyReceivedActiveMediaAlongsidePadding)
         }
         if (include_media)
         {
-            for (int i = 0; i < 40; ++i)
+            for (int i = 0; i < 16; ++i)
             {
                 auto packet = feedback.packet_feedbacks[i];
                 packet.sent_packet.transport_sequence = 1000 + i;
@@ -414,7 +601,7 @@ TEST(ProbeController, CountsOnlyActuallyReceivedActiveMediaAlongsidePadding)
                 feedback.packet_feedbacks.push_back(packet);
             }
         }
-        controller.OnProbeEvent({ProbeEventType::Finished, plan, 1, 1500, 41 * 300});
+        controller.OnProbeEvent({ProbeEventType::Finished, plan, 1, 1200, 17 * 300});
         controller.OnFeedback(feedback, {}, {});
         auto result = controller.TakeResult();
         ASSERT_TRUE(result);
@@ -434,9 +621,9 @@ TEST(ProbeController, RttExtendsFeedbackDeadlineAndAbortRejectsLateReceipts)
     plan.cluster_id = 7;
     controller.OnProbeEvent({ProbeEventType::Started, plan, 1, 1000, 0});
     Finish(controller, plan);
-    controller.OnTime(3999);
+    controller.OnTime(3199);
     EXPECT_FALSE(controller.TakeResult());
-    controller.OnProbeEvent({ProbeEventType::Aborted, plan, 1, 4000, 0});
+    controller.OnProbeEvent({ProbeEventType::Aborted, plan, 1, 3199, 0});
     ASSERT_EQ(controller.TakeResult()->outcome, ProbeOutcome::Aborted);
     controller.OnFeedback(Receipts(), {}, {});
     EXPECT_FALSE(controller.TakeResult());
@@ -450,8 +637,8 @@ TEST(ProbeLoop, SuccessfulFeedbackRaisesBudgetAndPersistsInRateController)
     auto plan = *controller.GetProbeDecision(Context().request).plan;
     plan.cluster_id = 7;
     controller.OnProbeEvent({ProbeEventType::Started, plan, 1, 1000, 0});
-    controller.OnProbeEvent({ProbeEventType::Finished, plan, 1, 1500, 62 * 300});
-    EXPECT_FALSE(controller.GetNetworkState(1500).has_target_rate);
+    controller.OnProbeEvent({ProbeEventType::Finished, plan, 1, 1200, 25 * 300});
+    EXPECT_FALSE(controller.GetNetworkState(1200).has_target_rate);
     auto update = controller.OnTransportPacketsFeedback({Receipts()});
     ASSERT_TRUE(controller.LastProbeResult());
     EXPECT_EQ(controller.LastProbeResult()->outcome, ProbeOutcome::Succeeded);
@@ -481,7 +668,7 @@ TEST(ProbeLoop, RecoversAboveWeakLinkBudgetAfterProbeBackoff)
     constexpr uint64_t first_probe_ms = 1000;
     constexpr uint64_t feedback_delay_ms = 650;
     constexpr uint64_t recovery_ms = 3000;
-    constexpr uint64_t retry_ms = first_probe_ms + feedback_delay_ms + 6000;
+    constexpr uint64_t retry_ms = first_probe_ms + 4500;
     constexpr uint64_t packet_bytes = 280;
     constexpr uint64_t packet_budget_bytes = 300;
 
@@ -581,6 +768,9 @@ TEST(ProbeLoop, ComparesRecoveryProbeCapsOn700KbpsLink)
         ASSERT_TRUE(plan);
         EXPECT_EQ(plan->pacing_bitrate_bps, cap_bps ? cap_bps : 750000U);
         EXPECT_EQ(plan->pacing_bitrate_bps, audio_bps + plan->bitrate_bps);
+        // Keep the observation window long enough to compare queue growth at the two rates.
+        plan->duration_ms = 500;
+        plan->max_bytes = uint64_t(plan->bitrate_bps) * plan->duration_ms / 8000;
         plan->cluster_id = 7;
 
         struct SimulatedPacket
@@ -643,17 +833,19 @@ TEST(ProbeLoop, ComparesRecoveryProbeCapsOn700KbpsLink)
     }
 }
 
-TEST(ProbeLoop, DefaultFeedbackTimeoutClearsBackoffWhenTwccGoesSilent)
+TEST(ProbeLoop, FeedbackTimeoutClearsBackoffWhenTwccGoesSilent)
 {
     constexpr uint64_t congested_feedback_ms = 1200;
-    constexpr uint64_t feedback_expires_ms = congested_feedback_ms + 5000;
-    constexpr uint64_t cooldown_ends_ms = congested_feedback_ms + 6000;
+    constexpr uint64_t feedback_timeout_ms = 3500;
+    constexpr uint64_t feedback_expires_ms = congested_feedback_ms + feedback_timeout_ms;
+    constexpr uint64_t cooldown_ends_ms = 1000 + 4500;
 
     for (const bool media_feedback_continues : {false, true})
     {
         SCOPED_TRACE(media_feedback_continues ? "Media TWCC continues" : "TWCC goes silent");
         NetworkControllerConfig config;
         config.bitrate = Context().constraints;
+        config.feedback_timeout_ms = feedback_timeout_ms;
         GoogCcNetworkController controller(config);
         auto plan = controller.GetProbeDecision(Context().request).plan;
         ASSERT_TRUE(plan);
@@ -714,10 +906,10 @@ TEST(ProbeLoop, AlreadyReceivedFeedbackCanCompleteOnFinishedEvent)
     plan.cluster_id = 7;
     controller.OnProbeEvent({ProbeEventType::Started, plan, 1, 1000, 0});
     auto feedback = Receipts();
-    feedback.feedback_time_ms = 1499;
+    feedback.feedback_time_ms = 1199;
     controller.OnTransportPacketsFeedback({feedback});
     EXPECT_FALSE(controller.LastProbeResult());
-    const auto update = controller.OnProbeEvent({ProbeEventType::Finished, plan, 1, 1500, 62 * 300});
+    const auto update = controller.OnProbeEvent({ProbeEventType::Finished, plan, 1, 1200, 25 * 300});
     EXPECT_EQ(update.target_rate.target_bitrate_bps, 237600U);
 }
 
@@ -758,10 +950,10 @@ TEST(ProbeLoop, PacingOverrideExpiresAndOldClustersCannotReviveIt)
     auto started = controller.StartProbe(plan, 1000, 1);
     ASSERT_TRUE(started);
     EXPECT_EQ(controller.GetPacingRate(1100), 300000U);
-    EXPECT_TRUE(controller.IsProbeActive(started->cluster_id, 1499));
-    EXPECT_FALSE(controller.IsProbeActive(started->cluster_id, 1500));
-    EXPECT_EQ(controller.GetPacingRate(1500), 200000U);
-    EXPECT_FALSE(controller.StartProbe(plan, 1200, 1));
+    EXPECT_TRUE(controller.IsProbeActive(started->cluster_id, 1199));
+    EXPECT_FALSE(controller.StartProbe(plan, 1199, 1));
+    EXPECT_FALSE(controller.IsProbeActive(started->cluster_id, 1200));
+    EXPECT_EQ(controller.GetPacingRate(1200), 200000U);
     controller.OnProbeEvent({ProbeEventType::Aborted, *started, 1, 1300, 0});
     EXPECT_EQ(controller.GetPacingRate(1300), 200000U);
     controller.OnNetworkRouteChanged();

@@ -517,6 +517,7 @@ TEST(SendSideTransportDiagnostics, ReportsMatchedLostAndRepeatedTwccWithoutDoubl
     EXPECT_EQ(diagnostic.matched_feedback_packets_total, 2U);
     EXPECT_EQ(diagnostic.received_feedback_packets_total, 1U);
     EXPECT_EQ(diagnostic.unmatched_twcc_packets_total, 2U);
+    EXPECT_EQ(diagnostic.confirmed_media_received_packets_total, 1U);
     EXPECT_EQ(diagnostic.confirmed_media_lost_packets_total, 1U);
     EXPECT_EQ(diagnostic.controller.twcc_time_ms, 1100U);
     EXPECT_STREQ(diagnostic.controller.feedback_source, "twcc");
@@ -546,6 +547,7 @@ TEST(SendSideTransportDiagnostics, LateMediaReceiptSharesOriginalLossWindow)
     const auto diagnostic = controller.GetDiagnostics(1300);
     EXPECT_EQ(diagnostic.matched_feedback_packets_total, 3U);
     EXPECT_EQ(diagnostic.received_feedback_packets_total, 2U);
+    EXPECT_EQ(diagnostic.confirmed_media_received_packets_total, 2U);
     EXPECT_EQ(diagnostic.confirmed_media_lost_packets_total, 1U);
     EXPECT_EQ(diagnostic.controller.twcc_time_ms, 1199U);
     EXPECT_DOUBLE_EQ(diagnostic.controller.loss_rate.value_or(-1), 1.0 / 3.0);
@@ -620,6 +622,7 @@ TEST(SendSideTransportDiagnostics, LateProbeReceiptRepairsClusterWithoutAddingAn
     EXPECT_EQ(updates, 1);
     EXPECT_EQ(diagnostics.matched_feedback_packets_total, 1U);
     EXPECT_EQ(diagnostics.received_feedback_packets_total, 1U);
+    EXPECT_EQ(diagnostics.confirmed_media_received_packets_total, 0U);
     EXPECT_EQ(diagnostics.corrected_probe_packets_total, 1U);
     EXPECT_EQ(diagnostics.controller.twcc_time_ms, 1060U);
     EXPECT_DOUBLE_EQ(diagnostics.controller.loss_rate.value_or(-1), 0.0);

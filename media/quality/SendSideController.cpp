@@ -305,6 +305,7 @@ NetworkControlUpdate SendSideController::ProcessTransportFeedbackLocked(const rt
             return true;
         }
 
+        ++diagnostic_totals_.confirmed_media_received_packets_total;
         const auto pending = pending_media_loss_.find(sequence);
         if (pending == pending_media_loss_.end())
             ++current_media.received_packets;

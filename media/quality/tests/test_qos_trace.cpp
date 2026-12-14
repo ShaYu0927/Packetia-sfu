@@ -64,6 +64,43 @@ TEST(QosTrace, PathChangesAndClockRollbackCannotCreateFakeThroughput)
     EXPECT_TRUE(recorder.Events("qos_sample").back().at("queued_bytes").is_null());
 }
 
+TEST(QosTrace, MediaLossUsesResolvedPacketsAcrossTheSamplingWindow)
+{
+    Recorder recorder;
+    TransportDiagnostics sample;
+    sample.at_time_ms = 1000;
+    sample.path_epoch = 1;
+    sample.controller.loss_rate = 0.0;
+    recorder.trace.Observe(42, sample);
+    EXPECT_TRUE(recorder.Events("qos_sample").back().at("media_loss_rate_window").is_null());
+
+    sample.at_time_ms = 2000;
+    sample.confirmed_media_received_packets_total = 85;
+    sample.confirmed_media_lost_packets_total = 15;
+    sample.received_feedback_packets_total = 120; // Includes probe receipts.
+    recorder.trace.Observe(42, sample);
+    const auto measured = recorder.Events("qos_sample").back();
+    EXPECT_EQ(measured.at("media_received_packets_window"), 85);
+    EXPECT_EQ(measured.at("media_lost_packets_window"), 15);
+    EXPECT_DOUBLE_EQ(measured.at("media_loss_rate_window").get<double>(), 0.15);
+    EXPECT_EQ(measured.at("loss_rate"), 0.0);
+
+    sample.at_time_ms = 3000;
+    recorder.trace.Observe(42, sample);
+    EXPECT_TRUE(recorder.Events("qos_sample").back().at("media_loss_rate_window").is_null());
+
+    sample.at_time_ms = 4000;
+    sample.confirmed_media_received_packets_total += 20;
+    recorder.trace.Observe(42, sample);
+    EXPECT_DOUBLE_EQ(recorder.Events("qos_sample").back().at("media_loss_rate_window").get<double>(), 0.0);
+
+    sample.at_time_ms = 5000;
+    sample.path_epoch = 2;
+    ++sample.confirmed_media_lost_packets_total;
+    recorder.trace.Observe(42, sample);
+    EXPECT_TRUE(recorder.Events("qos_sample").back().at("media_loss_rate_window").is_null());
+}
+
 TEST(QosTrace, StateAndProbeResultEventsAreNotRepeatedOnEachTick)
 {
     Recorder recorder;

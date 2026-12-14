@@ -422,8 +422,9 @@ TEST(DownlinkSender, PaddingSocketCompletionsAndEncodedTwccRaiseSharedBudget)
     ASSERT_TRUE(decision.plan);
     const auto plan = controller->StartProbe(*decision.plan, 1000, controller->PathEpoch());
     ASSERT_TRUE(plan);
+    const uint64_t finish_ms = 1000 + plan->duration_ms;
     uint64_t accounted = 0;
-    for (uint64_t tick = 1000; tick < 1500; tick += 20)
+    for (uint64_t tick = 1000; tick < finish_ms; tick += 20)
     {
         transport->Advance(tick);
         const auto allowance = std::min(plan->max_bytes, uint64_t(plan->bitrate_bps) * (tick - 1000 + 20) / 8000);
@@ -433,9 +434,9 @@ TEST(DownlinkSender, PaddingSocketCompletionsAndEncodedTwccRaiseSharedBudget)
             accounted += 300;
         }
     }
-    transport->Advance(1500);
-    controller->OnProbeEvent({ProbeEventType::Finished, *plan, controller->PathEpoch(), 1500, accounted});
-    ASSERT_GT(transport->packets.size(), 50U);
+    transport->Advance(finish_ms);
+    controller->OnProbeEvent({ProbeEventType::Finished, *plan, controller->PathEpoch(), finish_ms, accounted});
+    ASSERT_GE(transport->packets.size(), 5U);
     EXPECT_FALSE(controller->GetBandwidthBudget().estimate_valid);
 
     // One TWCC run-length chunk: all packets received with small deltas.
@@ -463,7 +464,7 @@ TEST(DownlinkSender, PaddingSocketCompletionsAndEncodedTwccRaiseSharedBudget)
     put16(feedback.data() + 2, static_cast<uint16_t>(feedback.size() / 4 - 1));
     unsigned updates = 0;
     controller->AddBudgetObserver([&] { ++updates; });
-    ASSERT_TRUE(controller->OnRtcpPacket(feedback.data(), feedback.size(), 1550));
+    ASSERT_TRUE(controller->OnRtcpPacket(feedback.data(), feedback.size(), finish_ms + 50));
     ASSERT_TRUE(controller->LastProbeResult());
     EXPECT_EQ(controller->LastProbeResult()->outcome, ProbeOutcome::Succeeded);
     const auto budget = controller->GetBandwidthBudget();
@@ -471,7 +472,7 @@ TEST(DownlinkSender, PaddingSocketCompletionsAndEncodedTwccRaiseSharedBudget)
     EXPECT_GT(budget.target_bps, 200000U);
     EXPECT_LT(budget.target_bps, plan->pacing_bitrate_bps);
     EXPECT_EQ(updates, 1U);
-    ASSERT_TRUE(controller->OnRtcpPacket(feedback.data(), feedback.size(), 1560));
+    ASSERT_TRUE(controller->OnRtcpPacket(feedback.data(), feedback.size(), finish_ms + 60));
     EXPECT_EQ(updates, 1U); // Matched history was consumed, so replay cannot grow again.
 }
 

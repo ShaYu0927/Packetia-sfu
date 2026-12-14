@@ -458,6 +458,17 @@ H.264 下行发送在 RTP 包上保留帧边界，`SendSideController` 用发送
 
 ## 近期改动与验证
 
+### 2026-12-14 下行弱网恢复与丢包诊断
+
+- 下行探测按连接独立结算。普通探测从 200 ms 起步，成功后将下一轮时长乘以 1.5，最高 500 ms。拥塞或反馈超时后，时长回到初始值，探测间隔按 1.5 倍退避。冷却期内可根据回暖信号提前发一次 250 ms 小探测，失败时清理本轮状态并沿用原冷却截止时间。少量 TWCC 报缺等待 100 ms 补报，集中丢包和持续排队可提前中止探测。[探测控制器](media/quality/ProbeController.cpp)
+- 上一轮 TWCC 结算成功、实测带宽持续上升且视频仍缺恢复预算时，允许在结算后等待 100 ms 与一个 RTT 中的较大值再发下一轮，最多快速续探三轮。QoS 日志用 `recovery_check` 和 `recovery_followup` 标识提前小探测和快速续探。[探测日志](media/endpoint/DownlinkTrackManager.cpp)
+- `qos_sample` 增加约 1 秒采样区间内的媒体收包数、确认丢包数和 `media_loss_rate_window`。丢包率按窗口内确认丢包数除以已确认的媒体包总数计算。原有 `loss_rate` 继续记录控制器最近一次采用的丢包率。[日志字段与统计口径](examples/webrtc-room/README.md#下行弱网实验)
+- 为 `GoogCcNetworkController` 和 `DownlinkTrackManager` 补充 Doxygen 注释，记录反馈处理、探测生命周期、轨道分配和关键帧恢复等接口的职责。[GCC 控制器](media/quality/GoogCcNetworkController.h) · [下行轨道管理](media/endpoint/DownlinkTrackManager.h)
+
+本机 Chrome 回放中，SFU 到订阅端的下行从 120 kbps 回升到 700 kbps。以升速至浏览器渲染首帧计，改动前为 6.991 秒，快速续探启用后的两轮分别为 2.982 秒和 3.020 秒。加入丢包诊断后的复跑为 2.609 秒。三轮恢复后均未再次暂停。丢包诊断复跑的一个 1.016 秒窗口内确认收到 47 个媒体包、丢失 19 个，窗口丢包率为 28.8%，同期控制器的 `loss_rate` 为 0。[复跑步骤](examples/webrtc-room/README.md#下行弱网实验)
+
+本机 `media_pacer` 和 `test_weak_network_manual` 两组 CTest 通过。
+
 ### 2026-12-11 SIP 设备注册与事务状态机
 
 - TCP `REGISTER` 接入 Digest 鉴权、Contact 查询、续期、注销和过期处理。`REGISTER` 与 `MESSAGE` 共用非 INVITE 事务状态机。Call、信令会话、Dialog 和事务的归属按 Avatar 的分层组织。 [SIP 设备注册](#sip-设备注册)

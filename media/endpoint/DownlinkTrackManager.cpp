@@ -580,7 +580,8 @@ bool DownlinkTrackManager::TryStartProbe(TransportGroup& group, const DownlinkBa
             {"subscription_id", candidate->id}, {"monotonic_ms", now_ms}, {"path_epoch", budget.path_epoch},
             {"cluster_id", group.probe_plan->cluster_id}, {"generation", group.probe_plan->generation},
             {"padding_bps", group.probe_plan->bitrate_bps}, {"total_pacing_bps", group.probe_plan->pacing_bitrate_bps},
-            {"duration_ms", group.probe_plan->duration_ms}, {"max_bytes", group.probe_plan->max_bytes}});
+            {"duration_ms", group.probe_plan->duration_ms}, {"max_bytes", group.probe_plan->max_bytes},
+            {"recovery_check", group.probe_plan->recovery_check}, {"recovery_followup", group.probe_plan->recovery_followup}});
     subscriptions_.at(group.probe_track)->probe_cluster_id.store(group.probe_plan->cluster_id);
     return true;
 }

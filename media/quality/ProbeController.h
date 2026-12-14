@@ -29,17 +29,19 @@ struct ProbeContext
     std::optional<uint64_t> bandwidth_estimate_time_ms;
 };
 
+/**
+ * @brief 描述一轮下行带宽探测的发送速率、时长、字节额度和轮次标识。
+ */
 struct ProbePlan
 {
-    // Extra padding budget, excluding active media.
-    uint32_t bitrate_bps = 0;
-    uint32_t duration_ms = 0;
-    uint64_t max_bytes = 0;
-    // Framework-assigned identity, never reused during a transport lifetime.
-    int cluster_id = -1;
-    uint64_t generation = 0;
-    // Total pacing rate while executing, including active media.
-    uint32_t pacing_bitrate_bps = 0;
+    uint32_t bitrate_bps = 0;         ///< 额外 RTP Padding 的发送速率，单位为 bit/s。
+    uint32_t duration_ms = 0;         ///< 本轮计划投递 Padding 的时长，单位为毫秒。
+    uint64_t max_bytes = 0;           ///< 本轮 Padding 的最大投递额度，按记账字节计算。
+    int cluster_id = -1;              ///< 启动时分配的轮次 ID，在同一传输连接内唯一。
+    uint64_t generation = 0;         ///< 探测代次，用于识别控制器重置前的旧计划。
+    uint32_t pacing_bitrate_bps = 0; ///< 探测期间的总发送速率，包含在发媒体和 Padding。
+    bool recovery_check = false;     ///< 为 true 时，本轮是用于判断链路是否回暖的小探测。
+    bool recovery_followup = false;  ///< 为 true 时，上一轮已测得可用带宽，本轮继续探测恢复预算。
 };
 
 enum class ProbeDecisionReason
@@ -177,6 +179,15 @@ public:
     std::optional<ProbeResult> TakeResult() override;
 
 private:
+    static constexpr uint32_t kBaseProbeDurationMs = 200;
+    static constexpr uint32_t kBaseCooldownMs = 3000;
+
+    struct ProbeReceipt
+    {
+        PacketFeedback packet;
+        uint64_t first_reported_ms;
+    };
+
     struct Cluster
     {
         ProbePlan plan;
@@ -184,17 +195,24 @@ private:
         std::optional<uint64_t> finished_ms;
         uint64_t accounted_bytes = 0;
         uint32_t feedback_wait_ms = 1000;
-        std::map<int64_t, PacketFeedback> packets;
+        std::optional<uint64_t> next_loss_confirmation_ms;
+        std::map<int64_t, ProbeReceipt> packets;
     };
 
     /** @brief 检查活跃探测、冷却、恢复需求、连接码率上限和近期拥塞状态。 */
-    ProbeDecisionReason CheckStartConditions(const ProbeContext& context) const;
+    ProbeDecisionReason CheckStartConditions(const ProbeContext& context, bool recovery_followup) const;
+
+    /** @brief 查询按上一轮启动时间计算的冷却期是否仍在生效。 */
+    bool InCooldown(uint64_t now_ms) const;
 
     /** @brief 判断冷却期间是否满足提前发起恢复探测的条件。 */
     bool CanStartRecoveryProbe(const ProbeContext& context) const;
 
+    /** @brief 判断上一轮成功结果能否为仍暂停的轨道触发下一轮探测。 */
+    bool CanContinueRecovery(const ProbeContext& context) const;
+
     /** @brief 根据恢复预算、当前媒体码率和码率上限计算 Padding 速率、时长和字节预算。 */
-    ProbeDecision BuildPlan(const ProbeContext& context) const;
+    ProbeDecision BuildPlan(const ProbeContext& context, bool recovery_check, bool recovery_followup) const;
 
     /** @brief 根据本轮反馈判断是否提前结束探测，或在反馈充足时计算带宽。 */
     void Evaluate(uint64_t now_ms);
@@ -205,10 +223,18 @@ private:
     const uint32_t max_total_probe_bps_ = 0;
     std::optional<Cluster> cluster_;
     std::optional<ProbeResult> result_;
-    std::optional<uint64_t> last_completed_ms_;
-    uint32_t cooldown_ms_ = 3000;
+    std::optional<uint64_t> cooldown_started_ms_;
+    uint32_t cooldown_ms_ = kBaseCooldownMs;
+    uint32_t probe_duration_ms_ = kBaseProbeDurationMs;
     uint32_t feedback_wait_ms_ = 1000;
 
+    struct SuccessfulProbe
+    {
+        uint64_t completed_ms;
+        uint32_t capacity_bps;
+    };
+    std::optional<SuccessfulProbe> last_successful_probe_;
+    uint32_t recovery_followups_ = 0;
     bool last_probe_congested_ = false;
     bool early_probe_started_ = false;
     std::optional<uint64_t> recovery_signal_ms_;
