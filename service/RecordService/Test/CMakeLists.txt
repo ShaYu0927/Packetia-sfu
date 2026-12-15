@@ -77,6 +77,11 @@ if(RECORDING_FFMPEG)
     target_link_libraries(recording_test_pipeline PUBLIC packetia_config ${FFMPEG_LIBRARIES} packetia_threads packetia_monitoring)
     add_executable(test_recording_control test_recording_control.cpp)
     target_link_libraries(test_recording_control PRIVATE recording_test_pipeline)
+    if(TARGET packetia_room_recording)
+        target_link_libraries(test_recording_control PRIVATE packetia_room_recording)
+    else()
+        target_sources(test_recording_control PRIVATE ../RoomRecordingManager.cpp)
+    endif()
     add_test(NAME recording_control COMMAND ${Python3_EXECUTABLE}
         ${CMAKE_CURRENT_LIST_DIR}/verify_recording_control.py
         $<TARGET_FILE:test_recording_control> ${RECORDING_FIXTURE} ${RECORDING_FFMPEG}

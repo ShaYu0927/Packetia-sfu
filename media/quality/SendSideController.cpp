@@ -546,6 +546,9 @@ DownlinkBandwidthBudget SendSideController::GetBandwidthBudgetLocked() const
     budget.start_bps = config_.bitrate.start_bitrate_bps;
     budget.max_bps = config_.bitrate.max_bitrate_bps;
     budget.probe_generation = controller_.ProbeGeneration();
+    if (budget.estimate_valid)
+        if (const auto probe = controller_.RecoveryProbeResult())
+            budget.recovery_probe = DownlinkRecoveryProbe{probe->at_time_ms, probe->capacity_bps};
     return budget;
 }
 

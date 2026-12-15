@@ -35,9 +35,6 @@ public:
     RecordingStats Stats() const;
     bool SubmitFrame(const media::EncodedFrameEvent& event) override;
     void RefreshStreamPolicies() override;
-    // Control-thread operations. Start enables admission (media/keyframe may
-    // arrive later). Stop waits for admitted frames and file finalization.
-    // Never call from a recording event/worker callback.
     bool StartRecording(const config::StreamKey& stream) override;
     bool StopRecording(const config::StreamKey& stream) override;
 private:

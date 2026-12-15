@@ -1,32 +1,52 @@
-#ifndef _ROOM_RECORDING_MANAGER_H_
-#define _ROOM_RECORDING_MANAGER_H_
-
+#pragma once
 
 #include "AppConfig.h"
 #include "IRecordingService.h"
-#include <string>
+#include "RecordingTypes.h"
 
-struct RoomRecordingTask
+#include <map>
+#include <mutex>
+
+namespace config { class ConfigStore; }
+
+namespace service
 {
-    std::string recording_id;  /*  录制任务 id  */
-    std::string room_id;       /*  房间 id     */
-    config::StreamKey stream;  /*  流标识       */
+struct RoomRecordingResult
+{
+    bool finalized = false;
+    std::vector<std::string> files;
 };
 
-class RoomRecordingManager
+// Room requests are serialized separately from recording worker callbacks.
+class RoomRecordingManager final : public IRecordingEventSink
 {
 public:
-    explicit RoomRecordingManager(service::IRecordingService& recorder)
-        : recorder_(recorder) {}
+    RoomRecordingManager(std::shared_ptr<config::ConfigStore> settings,
+                         std::shared_ptr<IRecordingEventSink> events);
+    void AttachRecorder(const std::shared_ptr<IRecordingService>& recorder);
 
     std::optional<uint64_t> StartRoomRecording(const std::string& room_id, const config::StreamKey& stream);
-    bool StopRoomRecording(uint64_t recording_id);
+    std::optional<RoomRecordingResult> StopRoomRecording(const std::string& room_id, uint64_t recording_id);
+    void StopRoom(const std::string& room_id);
+    void OnRecordingEvent(const RecordingEvent& event) override;
 
 private:
-    service::IRecordingService& recorder_;
+    struct ActiveRecording
+    {
+        uint64_t id;
+        std::string room_id;
+        std::vector<std::string> files;
+    };
+
+    using Recordings = std::map<config::StreamKey, ActiveRecording>;
+    std::optional<RoomRecordingResult> Finalize(const config::StreamKey& stream);
+
+    const std::shared_ptr<config::ConfigStore> settings_;
+    const std::shared_ptr<IRecordingEventSink> events_;
+    std::weak_ptr<IRecordingService> recorder_;
+    std::mutex command_mutex_;
+    std::mutex recordings_mutex_;
     uint64_t next_recording_id_ = 1;
-    std::unordered_map<uint64_t, RoomRecordingTask> active_tasks_;
+    Recordings recordings_;
 };
-
-
-#endif
+}

@@ -1,57 +1,113 @@
 #include "RoomRecordingManager.h"
-#include "logger.h"
+#include "ConfigStore.h"
 
+#include <algorithm>
+#include <utility>
+
+namespace service
+{
+RoomRecordingManager::RoomRecordingManager(std::shared_ptr<config::ConfigStore> settings,
+                                           std::shared_ptr<IRecordingEventSink> events)
+    : settings_(std::move(settings)), events_(std::move(events)) {}
+
+void RoomRecordingManager::AttachRecorder(const std::shared_ptr<IRecordingService>& recorder)
+{
+    recorder_ = recorder;
+}
 
 std::optional<uint64_t> RoomRecordingManager::StartRoomRecording(const std::string& room_id, const config::StreamKey& stream)
 {
-    if(room_id.empty() || stream.session_id.empty() || stream.stream_id.empty())
-    {
-        return std::nullopt;
-    }
+    if (room_id.empty() || stream.session_id.empty() || stream.stream_id.empty()) return std::nullopt;
+    std::lock_guard<std::mutex> command(command_mutex_);
+    const auto recorder = recorder_.lock();
+    if (!recorder) return std::nullopt;
 
-    for(const auto& entry : active_tasks_)
+    const auto id = next_recording_id_;
     {
-        const auto& task = entry.second;
-        const bool same_stream = task.stream.stream_id == stream.stream_id && task.stream.session_id == stream.session_id;
-        if(task.room_id == room_id && same_stream)
+        std::lock_guard<std::mutex> lock(recordings_mutex_);
+        const auto existing = recordings_.find(stream);
+        if (existing != recordings_.end())
+        {
+            return existing->second.room_id == room_id ? std::optional<uint64_t>(existing->second.id) : std::nullopt;
+        }
+
+        if (settings_->Resolve(stream).recording)
         {
             return std::nullopt;
         }
+        recordings_.emplace(stream, ActiveRecording{id, room_id, {}});
     }
-
-    const uint64_t recording_id = next_recording_id_++;
-    active_tasks_.emplace(recording_id, RoomRecordingTask{std::to_string(recording_id), room_id, stream});
 
     try
     {
-        if(!recorder_.StartRecording(stream))
+        if (recorder->StartRecording(stream))
         {
-            active_tasks_.erase(recording_id);
-            return std::nullopt;
+            ++next_recording_id_;
+            return id;
         }
     }
-    catch(const std::exception& e)
+    catch (...)
     {
-        active_tasks_.erase(recording_id);
-        LOG_ERROR("[RECORD] start room recording failed",
-              " room_id=", room_id,
-              " recording_id=", recording_id,
-              " error=", e.what());
-        return std::nullopt;
+        std::lock_guard<std::mutex> lock(recordings_mutex_);
+        recordings_.erase(stream);
+        throw;
     }
-    return recording_id;
+
+    std::lock_guard<std::mutex> lock(recordings_mutex_);
+    recordings_.erase(stream);
+    return std::nullopt;
 }
 
-
-bool RoomRecordingManager::StopRoomRecording(uint64_t recording_id)
+std::optional<RoomRecordingResult> RoomRecordingManager::StopRoomRecording(const std::string& room_id, uint64_t recording_id)
 {
-    const auto task = active_tasks_.find(recording_id);
-    if(task == active_tasks_.end())
+    std::lock_guard<std::mutex> command(command_mutex_);
+    config::StreamKey stream;
     {
-        return false;
+        std::lock_guard<std::mutex> lock(recordings_mutex_);
+        const auto task = std::find_if(recordings_.begin(), recordings_.end(), [&](const auto& item) {
+            return item.second.id == recording_id && item.second.room_id == room_id;
+        });
+        if (task == recordings_.end()) return std::nullopt;
+        stream = task->first;
     }
+    return Finalize(stream);
+}
 
-    const bool finished = recorder_.StopRecording(task->second.stream);
-    active_tasks_.erase(task);
-    return finished;
+std::optional<RoomRecordingResult> RoomRecordingManager::Finalize(const config::StreamKey& stream)
+{
+    const auto recorder = recorder_.lock();
+    if (!recorder) return std::nullopt;
+    // Stop drains the worker, which can emit SegmentCompleted during the call.
+    const bool finalized = recorder->StopRecording(stream);
+    std::lock_guard<std::mutex> lock(recordings_mutex_);
+    auto task = recordings_.extract(stream);
+    return RoomRecordingResult{finalized, std::move(task.mapped().files)};
+}
+
+void RoomRecordingManager::StopRoom(const std::string& room_id)
+{
+    std::lock_guard<std::mutex> command(command_mutex_);
+    std::vector<config::StreamKey> streams;
+    {
+        std::lock_guard<std::mutex> lock(recordings_mutex_);
+        for (const auto& item : recordings_)
+            if (item.second.room_id == room_id) streams.push_back(item.first);
+    }
+    for (const auto& stream : streams) Finalize(stream);
+}
+
+void RoomRecordingManager::OnRecordingEvent(const RecordingEvent& event)
+{
+    if (event.type == RecordingEventType::SegmentCompleted && event.segment)
+    {
+        std::lock_guard<std::mutex> lock(recordings_mutex_);
+        const auto& source = event.instance.session;
+        const auto task = recordings_.find({source.session_id, source.stream_id});
+        if (task != recordings_.end())
+        {
+            task->second.files.push_back(event.segment->relative_path);
+        }
+    }
+    if (events_) events_->OnRecordingEvent(event);
+}
 }

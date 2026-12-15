@@ -30,7 +30,7 @@ if(PACKETIA_WITH_LIBWEBSOCKETS)
     target_include_directories(packetia_signaling PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
     target_compile_features(packetia_signaling PUBLIC cxx_std_17)
     target_link_libraries(packetia_signaling PUBLIC
-        ROOM_LIB media network utils WebRtc LOGGER packetia_auth packetia_config)
+        ROOM_LIB media network utils WebRtc LOGGER packetia_auth packetia_config packetia_room_recording)
 endif()
 
 # Reuse the same application runtime in the executable and integration tests.
@@ -42,7 +42,7 @@ target_link_libraries(packetia_server_app
     PRIVATE
         "$<$<PLATFORM_ID:Linux>:-Wl,--start-group>"
         media rtsp rtp sip Rtmp network Rtcp LOGGER ROOM_LIB COMMON ICE WebRtc TURN Interleaved
-        packetia_auth packetia_account_api packetia_monitoring_api
+        packetia_auth packetia_account_api packetia_monitoring_api packetia_room_recording
         "$<$<PLATFORM_ID:Linux>:-Wl,--end-group>"
         OpenSSL::Crypto Threads::Threads)
 if(PACKETIA_WITH_LIBWEBSOCKETS)

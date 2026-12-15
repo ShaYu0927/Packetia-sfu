@@ -15,6 +15,7 @@ class TaskScheduler;
 namespace network { class UdpServer; }
 namespace network::transport { class UdpDatagramTransport; }
 namespace media { class IEncodedFramePublisher; }
+namespace service { class RoomRecordingManager; }
 namespace protocol::webrtc { class WebRtcUdpMux; struct WebRtcSessionOptions; }
 namespace room { class Room; }
 namespace server { struct WebRtcSessionContext; }
@@ -31,7 +32,8 @@ public:
     RoomSignalHandler(std::shared_ptr<TaskScheduler> owner, config::AppConfig config,
                       std::shared_ptr<media::IEncodedFramePublisher> publisher,
                       std::shared_ptr<const service::auth::AuthService> auth, WebRtcServiceStats& stats,
-                      std::shared_ptr<RoomCapacity> capacity = {});
+                      std::shared_ptr<RoomCapacity> capacity = {},
+                      std::shared_ptr<service::RoomRecordingManager> room_recording = {});
 
     /* 停止服务并释放信令资源 */
     ~RoomSignalHandler();
@@ -130,6 +132,7 @@ private:
 
     /* 更新发布轨道或下行音频的静音状态 */
     Json HandleAudioControl(const std::string&, const SignalRequest&);
+    Json HandleRecording(const std::string&, const SignalRequest&);
 
     /* 校验订阅轨道与 MID，并准备下行媒体参数 */
     Json HandleSubscribe(const std::string&, const SignalRequest&, const std::string&);
@@ -231,6 +234,7 @@ private:
     WebRtcServiceStats& stats_;
     // 服务级容量对象，分别统计参会者和媒体会话的占用。
     const std::shared_ptr<RoomCapacity> capacity_;
+    const std::shared_ptr<service::RoomRecordingManager> room_recording_;
     // 向指定信令连接异步投递 JSON 消息的回调。
     Emit emit_;
 

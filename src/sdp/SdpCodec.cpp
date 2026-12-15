@@ -413,6 +413,15 @@ bool SdpCodec::SameFormat(const RtpCodecParameters& a, const RtpCodecParameters&
         ParseParameters(a.fmtp, first) && ParseParameters(b.fmtp, second) && first == second;
 }
 
+bool SdpCodec::ClearOpusInbandFec(RtpCodecParameters& codec)
+{
+    if (utils::ToLowerAscii(codec.encodingName) != "opus") return true;
+    Parameters parameters;
+    if (!ParseParameters(codec.fmtp, parameters)) return false;
+    if (parameters.erase("useinbandfec")) codec.fmtp = Serialize(parameters);
+    return true;
+}
+
 bool SdpCodec::IsAnswer(const RtpCodecParameters& offer, const RtpCodecParameters& answer)
 {
     if (offer.payloadType != answer.payloadType) return false;

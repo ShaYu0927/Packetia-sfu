@@ -90,8 +90,6 @@ void RecordingService::Stop()
         dispatcher_.reset();
     }
     state_ = ServiceState::Stopped;
-    LOG_INFO("[RECORD] stopped, written=", written_.load(), " dropped=", dropped_.load(),
-             " completed_files=", completed_.load(), " errors=", errors_.load());
 }
 
 ServiceHealth RecordingService::Health() const

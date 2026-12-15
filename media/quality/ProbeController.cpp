@@ -138,7 +138,12 @@ ProbeDecision ProbeController::BuildPlan(const ProbeContext& context, bool recov
         target = std::max<uint64_t>(target, last_successful_probe_->capacity_bps);
 
     /* 只有上一轮反馈证实链路还能承载流量时，才提高下一轮的增长上限。 */
-    const uint64_t growth_ceiling = recovery_followup ? target * 2 : target * 3 / 2;
+    uint64_t growth_ceiling = recovery_followup ? target * 2 : target * 3 / 2;
+    if (recovery_followup && recovery_followups_ == 0 && context.pre_drop_bitrate_bps)
+    {
+        growth_ceiling = std::max<uint64_t>(growth_ceiling, context.pre_drop_bitrate_bps);
+    }
+
     const uint64_t ceiling = std::min<uint64_t>(context.constraints.max_bitrate_bps, std::max(growth_ceiling, target + 64000));
 
     /* 优先使用分配器算出的恢复门槛，否则用当前媒体与候选轨道的码率之和 */

@@ -87,6 +87,8 @@ public:
     static bool IsAnswer(const RtpCodecParameters& offer, const RtpCodecParameters& answer);
     // Compare RTP format identity independent of PT, fmtp ordering and feedback.
     static bool SameFormat(const RtpCodecParameters& a, const RtpCodecParameters& b);
+    // Remove the local receive preference when a published Opus format is reused for sending.
+    static bool ClearOpusInbandFec(RtpCodecParameters& codec);
     static RtpCodecParameters H264(int payloadType, const H264CodecConfig& config = {});
     static RtpCodecParameters H265(int payloadType, const H265CodecConfig& config = {});
     static RtpCodecParameters Opus(int payloadType, const OpusCodecConfig& config = {});

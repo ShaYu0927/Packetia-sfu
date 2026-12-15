@@ -19,9 +19,10 @@ namespace server
 namespace auth = service::auth;
 WebRtcService::WebRtcService(EventLoop* loop, config::AppConfig config,
     std::shared_ptr<media::IEncodedFramePublisher> publisher,
-    std::function<bool(const auth::AuthContext&)> admission_guard)
+    std::function<bool(const auth::AuthContext&)> admission_guard,
+    std::shared_ptr<service::RoomRecordingManager> room_recording)
     : loop_(loop), config_(std::move(config)), publisher_(std::move(publisher)),
-      admission_guard_(std::move(admission_guard)) {}
+      admission_guard_(std::move(admission_guard)), room_recording_(std::move(room_recording)) {}
 WebRtcService::~WebRtcService() { Stop(); }
 
 bool WebRtcService::Start()
@@ -132,7 +133,7 @@ bool WebRtcService::InitializeRoomOwners(const std::vector<std::shared_ptr<TaskS
         room.executor = executor;
         room.stats = std::make_shared<WebRtcServiceStats>();
         room.handler = std::make_shared<signaling::RoomSignalHandler>(
-            executor, config_, publisher_, auth_service, *room.stats, capacity);
+            executor, config_, publisher_, auth_service, *room.stats, capacity, room_recording_);
         InitializeRoomControl(room, control_budget);
         room_owners_.push_back(room);
         bool ready = false;

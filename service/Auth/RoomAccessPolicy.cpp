@@ -23,6 +23,7 @@ AuthDecision RoomAccessPolicy::Check(const AuthContext& caller, Action action,
     case Action::ListParticipants:
         return resource.type == ResourceType::Room ? AuthDecision::Allow() : AuthDecision::Deny();
     case Action::ManageParticipants:
+    case Action::ControlRecording:
         return resource.type == ResourceType::Room && caller.video.room_admin ? AuthDecision::Allow() : AuthDecision::Deny();
     case Action::UpdateOwnParticipant:
         return resource.type == ResourceType::Room &&

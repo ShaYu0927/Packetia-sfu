@@ -1,10 +1,15 @@
 #include "VideoResumeBuffer.h"
 #include <algorithm>
+#include <numeric>
 
 namespace rtsp
 {
 namespace
 {
+constexpr uint64_t kCachedKeyframeMaxAgeMs = 500;
+constexpr size_t kCachedVideoMaxBytes = 64 * 1024;
+constexpr size_t kCachedVideoMaxPackets = 256;
+
 uint16_t U16(const uint8_t* p) { return (uint16_t(p[0]) << 8) | p[1]; }
 uint32_t U32(const uint8_t* p) { return (uint32_t(U16(p)) << 16) | U16(p + 2); }
 bool Before(uint16_t a, uint16_t b) { return a != b && uint16_t(b - a) < 0x8000; }
@@ -79,9 +84,51 @@ void VideoResumeBuffer::ClearFrame()
     timestamp_.reset(); first_.reset(); last_.reset(); key_.reset();
     packets_.clear(); bytes_ = 0;
 }
-void VideoResumeBuffer::Reset() { ClearFrame(); discarded_timestamp_.reset(); parameters_.clear(); }
+void VideoResumeBuffer::Reset()
+{
+    ClearFrame();
+    discarded_timestamp_.reset();
+    parameters_.clear();
+    cached_.reset();
+    latest_paused_sequence_.reset();
+}
 
-VideoResumeBuffer::Frame VideoResumeBuffer::Push(CodecId codec, const uint8_t* data, size_t size, uint64_t now_ms)
+void VideoResumeBuffer::ExpireCache(uint64_t now_ms)
+{
+    if (cached_ && (now_ms < cached_->keyframe_ms || now_ms - cached_->keyframe_ms >= kCachedKeyframeMaxAgeMs))
+        cached_.reset();
+}
+
+void VideoResumeBuffer::ExtendCache(uint16_t sequence, const uint8_t* data, size_t size, uint64_t now_ms)
+{
+    ExpireCache(now_ms);
+    if (latest_paused_sequence_ && !Before(*latest_paused_sequence_, sequence)) return;
+    if (cached_)
+    {
+        // A missing reference packet would break the decoder's transition to live video.
+        const auto next = uint16_t(*latest_paused_sequence_ + 1);
+        if (sequence != next || cached_->packets.size() >= kCachedVideoMaxPackets ||
+            size > kCachedVideoMaxBytes - cached_->bytes)
+            cached_.reset();
+        else
+        {
+            cached_->packets.emplace_back(data, data + size);
+            cached_->bytes += size;
+        }
+    }
+    latest_paused_sequence_ = sequence;
+}
+
+VideoResumeBuffer::Frame VideoResumeBuffer::TakeCached(uint64_t now_ms)
+{
+    ExpireCache(now_ms);
+    latest_paused_sequence_.reset();
+    auto cached = std::exchange(cached_, std::nullopt);
+    return cached ? std::move(cached->packets) : Frame{};
+}
+
+VideoResumeBuffer::Frame VideoResumeBuffer::Push(CodecId codec, const uint8_t* data, size_t size, uint64_t now_ms,
+                                               bool paused)
 {
     if (!data || size < 12 || (data[0] >> 6) != 2) return {};
     size_t offset = 12 + (data[0] & 15) * 4;
@@ -103,6 +150,7 @@ VideoResumeBuffer::Frame VideoResumeBuffer::Push(CodecId codec, const uint8_t* d
     if (!info.valid) return {};
     const auto timestamp = U32(data + 4);
     const auto sequence = U16(data + 2);
+    if (paused) ExtendCache(sequence, data, size, now_ms);
     if (discarded_timestamp_ && uint32_t(timestamp - *discarded_timestamp_) >= 0x80000000U) return {};
     if (discarded_timestamp_ && timestamp == *discarded_timestamp_) return {};
     if (timestamp_ && timestamp != *timestamp_)
@@ -156,6 +204,19 @@ VideoResumeBuffer::Frame VideoResumeBuffer::Push(CodecId codec, const uint8_t* d
     }
     for (unsigned i = 0; i < count; ++i) result.push_back(std::move(packets_.at(uint16_t(*first_ + i))));
     ClearFrame();
-    return result;
+    if (!paused) return result;
+
+    discarded_timestamp_ = timestamp;
+    // An IDR that finished out of order is usable only if its end reaches the
+    // latest observed packet. Otherwise its following packets are unavailable.
+    if (U16(result.back().data() + 2) == *latest_paused_sequence_)
+    {
+        cached_.reset();
+        const auto bytes = std::accumulate(result.begin(), result.end(), size_t{0},
+            [](size_t total, const Packet& packet) { return total + packet.size(); });
+        if (result.size() <= kCachedVideoMaxPackets && bytes <= kCachedVideoMaxBytes)
+            cached_.emplace(CachedVideo{std::move(result), now_ms, bytes});
+    }
+    return {};
 }
 }

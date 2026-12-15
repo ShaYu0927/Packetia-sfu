@@ -66,7 +66,6 @@ bool Mp4Recorder::OpenSegment(int64_t origin_us)
         if (file->Open(segment_.tmp_path) < 0) throw std::runtime_error(file->Error());
         segment_.writer_ = std::make_unique<Mp4Writer>();
         if (!segment_.writer_->Open(std::move(file), formats)) throw std::runtime_error(segment_.writer_->Error());
-        segment_.state_ = RecordingSegmentState::Writing;
         EmitEvent(RecordingEventType::SegmentStarted, RecordingSessionState::Recording);
         return true;
     } catch (const std::exception& error) {
@@ -82,7 +81,6 @@ bool Mp4Recorder::FinalizeSegment()
     for (const auto& track : written_tracks_)
         info_.media_end_us = std::max(info_.media_end_us,
             track.second.last_us - recording_origin_us_ + track.second.duration_us);
-    segment_.state_ = RecordingSegmentState::Finalizing;
     if (!segment_.writer_->Close()) 
     {
         const auto error = segment_.writer_->Error();
@@ -97,7 +95,6 @@ bool Mp4Recorder::FinalizeSegment()
         std::filesystem::rename(segment_.tmp_path, segment_.path);
         info_.ended_at_ms = info_.started_at_ms + (info_.media_end_us - info_.media_start_us + 999) / 1000;
         info_.status = SegmentStatus::Completed;
-        segment_.state_ = RecordingSegmentState::Completed;
         segment_.terminal_event_sent = true;
         ++context_.completed;
         EmitEvent(RecordingEventType::SegmentCompleted, RecordingSessionState::Recording);
@@ -112,7 +109,6 @@ void Mp4Recorder::Fail(const std::string& message)
 {
     if (segment_.failed_) return;
     segment_.failed_ = true;
-    segment_.state_ = RecordingSegmentState::Failed;
     ++context_.errors;
     LOG_ERROR("[RECORD] stream failed, session=", instance_.session.session_id,
               " stream=", instance_.session.stream_id, " error=", message);
@@ -254,7 +250,7 @@ void Mp4Recorder::InputFrame(const media::EncodedFrameEvent& event, uint64_t now
             }
         }
         if (!Mp4Writer::Ready(frame)) { ++context_.dropped; return; }
-        RecordingSegment::Clock clock;
+        Segment::Clock clock;
         clock.first = event;
         clock.previous = static_cast<uint32_t>(timestamp.dts);
         clock.anchor_us = (timestamp.receive_time_ms > 0 ? timestamp.receive_time_ms : static_cast<int64_t>(now)) * 1000;

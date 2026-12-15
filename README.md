@@ -26,11 +26,11 @@
 | 模块 | 已有能力 | 当前边界 |
 | --- | --- | --- |
 | WebRTC / SFU | WebSocket 信令、H264/Opus 协商、ICE-Lite、DTLS/SRTP、独立发布与订阅双会话，支持在原发布会话中重协商轨道 | 每个订阅会话最多 8 条轨道，订阅轨道集合通过新的订阅会话更新 |
-| RTP / RTCP | 接收排序、H264 组帧、NACK、PLI/FIR、TWCC/RR、发送侧带宽控制与 WebRTC 有界 Pacer | simulcast/SVC 选层和 FEC 尚未接入；其他视频格式的完整 RTP 接入需分别完善 |
+| RTP / RTCP | 接收排序、H264 组帧、NACK、PLI/FIR、TWCC/RR、发送侧带宽控制与 WebRTC 有界 Pacer | Opus 内置 FEC 支持上行 SDP 协商。simulcast/SVC 选层和其他视频格式的完整 RTP 接入仍待完善 |
 | 断线恢复 | 信令恢复、参与者保留、同会话 ICE restart | 同进程内恢复，不包含服务重启或跨节点媒体迁移 |
 | TURN / STUN | UDP 中继、长期凭证认证、权限与通道、IPv4/IPv6 | 不支持 TURN TCP/TLS；TLS 传输组件尚未接入 WSS/TURN 监听 |
 | SIP | TCP 入站 `REGISTER`、Digest 鉴权、设备绑定的查询、续期和注销，以及 `INVITE` 的拒绝、取消和失败响应确认 | 注册表为进程内存，每个设备一个 `Contact`。来电入口覆盖失败响应流程，默认回 `501` |
-| 录制 | H264/AAC fMP4 切片直接落盘、逐流启停、切片完成事件 | 原始流录制与处理输出的保存需要分别组装 |
+| 录制 | H264/AAC fMP4 切片直接落盘、逐流启停、单进程房间录制与文件路径返回 | 浏览器 Opus 音轨暂不参与录制，会议合成需要接入混流后端 |
 | 视频转码 | FFmpeg 软件编解码，支持 H264/H265/VP8/VP9/AV1，一次解码生成多档输出 | 依赖本机 FFmpeg 实现；尚无远程任务 API、派生流 RTP 输出与浏览器播放闭环 |
 | 混流 | 输入配置、任务生命周期、有界队列及输出接口 | 实际拼画面、混音和编解码后端需要实现 `IMixBackend` |
 | AI | 模型提供者接口、请求编排与帧处理入口 | 默认提供者未配置模型，不会执行实际推理 |
@@ -399,7 +399,8 @@ Pacer 之后的 `UdpSendQueue` 同样有容量限制，默认最多 4096 包、4
 开启方式、字段口径与复测步骤见[媒体质量诊断日志](docs/media-quality-diagnostics.md)。
 浏览器面板仍使用自身 `getStats()`；逐连接的 BWE、Pacer 与探测诊断尚未通过 HTTP 接口提供。
 
-带宽恢复后，视频进入 `WaitingKeyFrame`，请求上游关键帧并等待可恢复画面。
+视频暂停期间，订阅端缓存最新的完整 IDR 和紧随其后的连续 RTP 包。缓存上限为 500 ms、64 KiB 和 256 包。
+分配器放行后，视频进入 `WaitingKeyFrame`。命中有效缓存时在同一次 Tick 将关键帧交给 Pacer。缓存过期、断档或路径切换时，回退到 PLI 请求上游关键帧。
 当前 `Tick()` 将下一次 PLI 重试设为一秒后；实际发出还受 Tick 调用时机和请求限流影响。
 [关键帧重试策略](media/quality/KeyFrameRetryPolicy.h) 提供独立计算函数
 `ComputeKeyFrameRetryIntervalMs(publisher_rtt_ms)`：有效发布端 RTT 按两倍计算，
@@ -457,6 +458,17 @@ Docker 部署设置 `PACKETIA_HOST_LOG_DIR=/var/log/packetia` 后，Control、SF
 H.264 下行发送在 RTP 包上保留帧边界，`SendSideController` 用发送历史和 TWCC 回执匹配完整帧。对至少含两个 RTP 包且全部收到回执的帧，样本按 `frame_size_bytes × 8,000,000 / frame_duration_us` 计算，单位为 bit/s。`frame_duration_us` 是最后一个包的到达时间减去第一个包的发送时间，再扣除近期观测到的最小时延。`qos_sample` 同时记录计算所用的时间和字节数，供弱网实验核对。目前该样本用于诊断，拥塞控制仍走现有反馈链路。[采样实现](media/quality/SendSideController.cpp) · [日志字段](media/quality/QosTrace.cpp)
 
 ## 近期改动与验证
+
+### 2026-12-15 房间录制、关键帧缓存与 Opus FEC 协商
+
+- 单进程 `Packetia` 接入房间录制。房间管理员通过 WebSocket 选择同房间的发布者，停止时等待文件封装完成并返回相对路径。房间清空时收尾。分段元数据并入 `RecordingTypes.h`，写入状态收拢到 `Mp4Recorder`，`RecordingOptions` 补齐字段注释。[录制配置与信令](#录制与会议合成) · [房间录制任务](service/RecordService/RoomRecordingManager.cpp)
+- 下行增加探测辅助快速放行。近期 TWCC 探测容量和当前预算都达到恢复门槛时，稳定等待 300 ms 后放行。视频暂停期间缓存完整关键帧及后续连续包，放行时优先使用缓存。日志通过 `allocation_allowed_after_probe` 和 `cached_keyframe` 标记两个阶段。[带宽分配](media/quality/DownlinkBandwidthAllocator.cpp) · [关键帧缓存](Rtsp/Rtp/VideoResumeBuffer.cpp)
+- 首次后续探测可参考 `ProbeContext::pre_drop_bitrate_bps` 提高计划上限。当前字段默认值为 0，运行时采样仍待接入。`GetProbeDecision()` 按字段构造上下文，最终计划使用 `ceiling` 约束总发送码率。[探测计划](media/quality/ProbeController.cpp) · [上下文构造](media/quality/GoogCcNetworkController.cpp)
+- 发布端 SDP 协商支持 Opus `useinbandfec`。生成下行订阅能力时清除发布侧的 FEC 接收偏好，下行根据自己的 Offer 和 Answer 协商。[信令处理](server/signaling/RoomSignalHandler.cpp) · [SDP 参数](src/sdp/SdpCodec.cpp)
+
+本机 Chrome 通过房间信令录出 2.535 秒的 H.264 视频，FFmpeg 完整解码通过。弱网对照中，下行从 120 kbps 回到 700 kbps 后，开启缓存的一轮在放行后 90 ms 出图，关闭缓存的一轮在放行后 98 ms 出图。两轮恢复后均未再次暂停。公网同档位回升后 18 秒内未出图，解除限速后 4.015 秒恢复。公网样本缺少 SFU 侧 QoS 日志，停顿阶段待确认。[弱网复跑步骤](examples/webrtc-room/README.md#下行弱网实验)
+
+主工程 79 项 CTest 与独立录制套件 8 项测试全部通过。
 
 ### 2026-12-14 下行弱网恢复与丢包诊断
 
@@ -844,7 +856,14 @@ server::ServerApp app(config, {}, service::CreateLocalMediaProcessingServices);
 
 原始流录制由 `RecordingService` 订阅编码帧路由，通过 `StartRecording(stream)` 和 `StopRecording(stream)` 控制指定发布流。录制器将 H.264/AAC 编码帧封装成 fMP4，输出到 `recording.directory`，默认是 `recordings/`。切片完成后通过 `SegmentCompleted` 事件提供文件路径。录制 SQLite 索引及查询接口已移除，旧配置中的 `recording.index_path` 为兼容读取保留。[录制接口](service/RecordService/IRecordingService.h) · [录制实现](service/RecordService/Mp4Recorder.cpp)
 
-`RoomRecordingManager` 已有按 `room_id` 和 `StreamKey` 创建单流任务、按 `recording_id` 停止的代码。任务记录保存在内存中，应用和构建目标仍待接入。[房间录制任务](service/RecordService/RoomRecordingManager.cpp)
+单进程 `Packetia` 支持在 WebRTC 房间里启停一路发布流的录制。启用 `services.recording`，并将 `stream_defaults.recording` 设为 `false`，即可按需开启录制。使用带 `roomAdmin` 权限的令牌入房后，从 `tracks` 响应取得 `publisher_id`，再通过房间 WebSocket 发送下列消息。
+
+```json
+{"type":"start_recording","publisher_id":"发布者 ID"}
+{"type":"stop_recording","recording_id":1}
+```
+
+启动响应 `recording_started` 返回 `recording_id`。停止时用实际返回的 ID，`recording_stopped` 的 `files` 列出 `recording.directory` 下已完成的文件相对路径。`status` 为 `completed`、`empty` 或 `failed`。房间清空时会停止房间录制。浏览器发布的 H.264 视频可以直接录制，当前录制器的音频输入支持 AAC，WebRTC 的 Opus 音轨会被跳过。[房间录制信令](server/signaling/RoomSignalHandler.cpp) · [房间录制任务](service/RecordService/RoomRecordingManager.cpp)
 
 会议合成服务默认关闭。启动时可用 `PACKETIA_CONFERENCE_MIX=1` 启用服务，再调用 `ServerApp::StartConference(config, backend)` 显式创建会议任务。`MixConfig.inputs` 指定各参会人的端点、轨道及发布流标识。任务从输入路由筛选轨道，在独立线程通过有界队列向 `IMixBackend` 交付帧，应用可通过 `MixedFrameRouter()` 获取合成输出路由。[应用入口](server/ServerApp.cpp) · [任务实现](service/ConferenceMixService/ConferenceMixer.cpp)
 

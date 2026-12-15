@@ -1,5 +1,6 @@
 #include "RecordingFixture.h"
 #include "RecordingService.h"
+#include "RoomRecordingManager.h"
 #include <mutex>
 
 using namespace recording_test;
@@ -55,7 +56,9 @@ void TestControl(const std::vector<TimedFrame>& fixture, const std::filesystem::
     auto settings = std::make_shared<config::ConfigStore>(config);
     auto router = std::make_shared<media::EncodedFrameRouter>();
     auto events = std::make_shared<Events>();
-    auto recording = std::make_shared<service::RecordingService>(router, config.recording, events, settings);
+    auto rooms = std::make_shared<service::RoomRecordingManager>(settings, events);
+    auto recording = std::make_shared<service::RecordingService>(router, config.recording, rooms, settings);
+    rooms->AttachRecorder(recording);
     const config::StreamKey zhangsan{"zhangsan", "camera"}, lisi{"lisi", "camera"};
     CHECK(!recording->StartRecording(zhangsan));
     CHECK(recording->Init() && recording->Start());
@@ -64,7 +67,10 @@ void TestControl(const std::vector<TimedFrame>& fixture, const std::filesystem::
     settings->SetServiceEnabled(config::Feature::Recording, false);
     CHECK(!recording->StartRecording(zhangsan));
     settings->SetServiceEnabled(config::Feature::Recording, true);
-    CHECK(recording->StartRecording(zhangsan) && recording->StartRecording(lisi));
+    const auto task = rooms->StartRoomRecording("room-1", zhangsan);
+    CHECK(task && recording->StartRecording(lisi));
+    CHECK(rooms->StartRoomRecording("room-1", zhangsan) == task);
+    CHECK(!rooms->StartRoomRecording("room-2", zhangsan));
     CHECK(recording->StartRecording(zhangsan)); // Idempotent, no extra generation.
     const auto overrides = settings->Snapshot()->streams.at(zhangsan);
     CHECK(overrides.ai == true && overrides.conference_mix == false);
@@ -75,10 +81,13 @@ void TestControl(const std::vector<TimedFrame>& fixture, const std::filesystem::
         CHECK(router->Publish(z0[i].event) == 1);
         CHECK(router->Publish(l0[i].event) == 1);
     }
-    CHECK(recording->StopRecording(zhangsan)); // No sleep or wait-for-stats before stopping.
+    CHECK(!rooms->StopRoomRecording("room-2", *task));
+    const auto stopped_task = rooms->StopRoomRecording("room-1", *task);
+    CHECK(stopped_task && stopped_task->finalized && stopped_task->files.size() == 1);
     CHECK(recording->StopRecording(zhangsan));
     auto completed = events->Find("zhangsan", service::RecordingEventType::SegmentCompleted);
     CHECK(completed.size() == 1);
+    CHECK(stopped_task->files.front() == std::filesystem::path(completed[0].path).filename().string());
     VerifyMp4(completed[0].path, z0);
     CHECK(events->Find("lisi", service::RecordingEventType::SessionStopped).empty());
 

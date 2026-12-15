@@ -22,6 +22,7 @@
 #include "TurnServer.h"
 #include "StringUtil.h"
 #include "EncodedFrameRouter.h"
+#include "RoomRecordingManager.h"
 #include "logger.h"
 
 #ifdef PACKETIA_WITH_LIBWEBSOCKETS
@@ -74,8 +75,10 @@ ServerApp::ServerApp(ServerConfig config, std::shared_ptr<service::IRecordingEve
       settings_(std::make_shared<config::ConfigStore>(config_)),
       event_loop_(std::make_shared<EventLoop>(config_.io_threads)),
       frame_router_(std::make_shared<media::EncodedFrameRouter>()),
-      processing_(CreateProcessingServices(processing_factory, frame_router_, settings_, std::move(recording_events)))
+      room_recording_(std::make_shared<service::RoomRecordingManager>(settings_, std::move(recording_events))),
+      processing_(CreateProcessingServices(processing_factory, frame_router_, settings_, room_recording_))
 {
+    room_recording_->AttachRecorder(processing_.recording);
     ConfigureServices();
 }
 
@@ -334,7 +337,8 @@ void ServerApp::AddNetworkServices()
     if (config_.webrtc.enabled)
     {
 #ifdef PACKETIA_WITH_LIBWEBSOCKETS
-        webrtc_service_ = std::make_shared<WebRtcService>(loop, config_, frame_router_);
+        webrtc_service_ = std::make_shared<WebRtcService>(loop, config_, frame_router_,
+            std::function<bool(const service::auth::AuthContext&)>{}, room_recording_);
         const auto rtc = webrtc_service_;
         launcher_.AddCustomService(SERVICE_WEBRTC,
             [rtc] { return rtc->Start(); }, [rtc] { rtc->Stop(); });

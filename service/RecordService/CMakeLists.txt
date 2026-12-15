@@ -1,3 +1,6 @@
+add_library(packetia_room_recording STATIC RoomRecordingManager.cpp)
+target_link_libraries(packetia_room_recording PUBLIC packetia_processing_api packetia_config)
+
 add_library(packetia_recording_service STATIC
     RecordingService.cpp
     RecordingInstance.cpp

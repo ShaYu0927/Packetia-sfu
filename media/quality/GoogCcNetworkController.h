@@ -98,6 +98,9 @@ public:
      */
     std::optional<ProbeResult> LastProbeResult() const { return last_probe_result_; }
 
+    /** @brief 查询当前代次内成功结算且当前 TWCC 仍显示链路正常的探测结果。 */
+    std::optional<ProbeResult> RecoveryProbeResult() const;
+
     /**
      * @brief 读取反馈有效期、带宽估计和拥塞状态等诊断信息。
      * @param now_ms uint64_t，查询的单调时钟时间，单位为毫秒。

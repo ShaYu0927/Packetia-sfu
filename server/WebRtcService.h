@@ -14,6 +14,7 @@
 class EventLoop;
 class TaskScheduler;
 namespace media { class IEncodedFramePublisher; }
+namespace service { class RoomRecordingManager; }
 namespace server::signaling
 {
 class RoomSignalHandler;
@@ -32,7 +33,8 @@ class WebRtcService final : public std::enable_shared_from_this<WebRtcService>
 public:
     WebRtcService(EventLoop* loop, config::AppConfig config,
                   std::shared_ptr<media::IEncodedFramePublisher> publisher,
-                  std::function<bool(const service::auth::AuthContext&)> admission_guard = {});
+                  std::function<bool(const service::auth::AuthContext&)> admission_guard = {},
+                  std::shared_ptr<service::RoomRecordingManager> room_recording = {});
     ~WebRtcService();
     WebRtcService(const WebRtcService&) = delete;
     WebRtcService& operator=(const WebRtcService&) = delete;
@@ -64,6 +66,7 @@ private:
     const config::AppConfig config_;
     const std::shared_ptr<media::IEncodedFramePublisher> publisher_;
     const std::function<bool(const service::auth::AuthContext&)> admission_guard_;
+    const std::shared_ptr<service::RoomRecordingManager> room_recording_;
     std::shared_ptr<TaskScheduler> scheduler_;
     std::vector<signaling::RoomOwner> room_owners_;
     std::shared_ptr<network::UdpServer> udp_;

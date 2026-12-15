@@ -82,7 +82,8 @@ public:
 class RecordingEvents final : public service::IRecordingEventSink
 {
 public:
-    void OnRecordingEvent(const service::RecordingEvent&) override {}
+    void OnRecordingEvent(const service::RecordingEvent&) override { ++received; }
+    int received = 0;
 };
 
 TEST(MediaProcessingServicesTest, CanControlAndDrainLocalServicesWithoutNetworkServers)
@@ -218,7 +219,8 @@ TEST_F(ServerAppTest, InjectedProcessingUsesApplicationDependenciesAndLifecycle)
     int factory_calls = 0;
     const service::MediaProcessingFactory factory = [&](auto input, auto settings, auto sink) {
         ++factory_calls;
-        EXPECT_EQ(sink, events);
+        sink->OnRecordingEvent({});
+        EXPECT_EQ(events->received, 1);
         EXPECT_EQ(input->GetStats().active_subscriptions, 0u);
         supplied_settings = settings;
         auto processing = service::CreateLocalMediaProcessingServices(input, settings, sink);

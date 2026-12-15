@@ -239,6 +239,16 @@ ControllerDiagnostics GoogCcNetworkController::GetDiagnostics(uint64_t now_ms) c
     return result;
 }
 
+std::optional<ProbeResult> GoogCcNetworkController::RecoveryProbeResult() const
+{
+    if (last_probe_result_ && last_probe_result_->generation == probe_generation_ &&
+        last_probe_result_->outcome == ProbeOutcome::Succeeded &&
+        latest_bwe_ && latest_bwe_->estimate_valid && latest_bwe_->usage == BandwidthUsage::kNormal &&
+        latest_bwe_->loss_rate >= 0.0 && latest_bwe_->loss_rate <= 0.05)
+        return last_probe_result_;
+    return std::nullopt;
+}
+
 NetworkControlUpdate GoogCcNetworkController::EmptyUpdate() const
 {
     return NetworkControlUpdate{};
@@ -247,9 +257,14 @@ NetworkControlUpdate GoogCcNetworkController::EmptyUpdate() const
 ProbeDecision GoogCcNetworkController::GetProbeDecision(const ProbeRequest& request)
 {
     if (!network_available_) return {true, std::nullopt, ProbeDecisionReason::NetworkUnavailable};
-    auto decision = probe_controller_->OnProcessInterval({request, bitrate_,
-        latest_update_.has_target_rate ? latest_update_.target_rate.target_bitrate_bps : 0,
-        latest_feedback_.rtt_ms, latest_bwe_, last_twcc_time_ms_});
+    ProbeContext context;
+    context.request = request;
+    context.constraints = bitrate_;
+    context.target_bitrate_bps = latest_update_.has_target_rate ? latest_update_.target_rate.target_bitrate_bps : 0;
+    context.rtt_ms = latest_feedback_.rtt_ms;
+    context.bandwidth_estimate = latest_bwe_;
+    context.bandwidth_estimate_time_ms = last_twcc_time_ms_;
+    auto decision = probe_controller_->OnProcessInterval(context);
     if (decision.plan) decision.plan->generation = probe_generation_;
     return decision;
 }

@@ -85,7 +85,7 @@ public:
     size_t Count() const;
 
     /**
-     * @brief 向指定订阅交付 RTP 包，视频等待恢复时先收齐完整关键帧。
+     * @brief 向指定订阅交付 RTP 包，暂停期间缓存完整关键帧及后续连续包。
      * @param route 对应的下行订阅路由。
      * @param packet 源轨道收到的 RTP 包视图。
      */
@@ -162,6 +162,14 @@ private:
      * @param now_ms 当前单调时钟时间，单位为毫秒。
      */
     void TraceState(const Subscription& route, DownlinkBandwidthState before, const char* reason, uint64_t now_ms) const;
+
+    /** @brief 从完整关键帧恢复转发。发送失败时重新等待关键帧。 */
+    void SendRecoveredVideo(Subscription& route, const rtsp::VideoResumeBuffer::Frame& packets,
+                            const char* reason, uint64_t now_ms) const;
+
+    /** @brief 应用视频带宽分配，放行时优先发送暂停期间缓存的关键帧。 */
+    void ApplyVideoAllocation(Subscription& route, const DownlinkAllocation& allocation,
+                              bool network_available, uint64_t now_ms) const;
 
     /**
      * @brief 依次使用源轨道的实测码率、策略提示或音视频默认值估算订阅需求。

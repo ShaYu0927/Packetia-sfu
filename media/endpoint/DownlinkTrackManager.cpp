@@ -276,35 +276,79 @@ size_t DownlinkTrackManager::Count() const
 void DownlinkTrackManager::Deliver(const std::shared_ptr<Subscription>& route, common::BufferView packet)
 {
     const auto now_ms = NowMs();
-    Tick(now_ms);
-    if (route && route->CanDeliver() && !packet.Empty())
+    if (route && route->CanDeliver() && !packet.Empty() &&
+        route->bandwidth_state.load() == DownlinkBandwidthState::Paused)
     {
-        const auto state = route->bandwidth_state.load();
-        if (state != DownlinkBandwidthState::Forwarding)
+        // Include this packet before Tick can release the cache. A sequence gap
+        // here must invalidate the cache before switching back to live video.
+        route->recovery.Push(route->codec, packet.Data(), packet.Size(), now_ms, true);
+        Tick(now_ms);
+        return;
+    }
+    Tick(now_ms);
+    if (!route || !route->CanDeliver() || packet.Empty()) return;
+    const auto state = route->bandwidth_state.load();
+    if (state != DownlinkBandwidthState::Forwarding)
+    {
+        const auto recovery = route->recovery.Push(route->codec, packet.Data(), packet.Size(), now_ms,
+            state == DownlinkBandwidthState::Paused);
+        if (!recovery.empty()) SendRecoveredVideo(*route, recovery, "complete_keyframe", now_ms);
+        return;
+    }
+    media_latency::Count(media_latency::Counter::SenderAttempts);
+    if (!route->sender->InputRtpPacket(packet.Data(), packet.Size()))
+        media_latency::Count(media_latency::Counter::SenderRejected);
+}
+
+void DownlinkTrackManager::SendRecoveredVideo(Subscription& route, const rtsp::VideoResumeBuffer::Frame& packets,
+                                               const char* reason, uint64_t now_ms) const
+{
+    route.sender->BeginDiscontinuity();
+    route.bandwidth_state.store(DownlinkBandwidthState::Forwarding);
+    // Buffered packets have independent ingress times.
+    media_latency::PacketScope recovery_scope({});
+    for (const auto& packet : packets)
+    {
+        if (!route.sender->InputRtpPacket(packet.data(), packet.size()))
         {
-            auto recovery = route->recovery.Push(route->codec, packet.Data(), packet.Size(), now_ms);
-            if (state == DownlinkBandwidthState::Paused || recovery.empty()) return;
-            route->sender->BeginDiscontinuity();
-            route->bandwidth_state.store(DownlinkBandwidthState::Forwarding);
-            TraceState(*route, state, "complete_keyframe", now_ms);
-            // Buffered fragments have independent ingress times.
-            media_latency::PacketScope recovery_scope({});
-            for (const auto& part : recovery)
-            {
-                if (!route->sender->InputRtpPacket(part.data(), part.size()))
-                {
-                    route->bandwidth_state.store(DownlinkBandwidthState::WaitingKeyFrame);
-                    TraceState(*route, DownlinkBandwidthState::Forwarding, "recovery_send_rejected", now_ms);
-                    route->sender->BeginDiscontinuity();
-                    route->next_keyframe_request_ms = 0;
-                    break;
-                }
-            }
+            route.bandwidth_state.store(DownlinkBandwidthState::WaitingKeyFrame);
+            TraceState(route, DownlinkBandwidthState::Forwarding, "recovery_send_rejected", now_ms);
+            route.sender->BeginDiscontinuity();
+            route.next_keyframe_request_ms = 0;
             return;
         }
-        media_latency::Count(media_latency::Counter::SenderAttempts);
-        if (!route->sender->InputRtpPacket(packet.Data(), packet.Size()))
-            media_latency::Count(media_latency::Counter::SenderRejected);
+    }
+    TraceState(route, DownlinkBandwidthState::WaitingKeyFrame, reason, now_ms);
+}
+
+void DownlinkTrackManager::ApplyVideoAllocation(Subscription& route, const DownlinkAllocation& allocation,
+                                                bool network_available, uint64_t now_ms) const
+{
+    const auto state = route.bandwidth_state.load();
+    const bool allowed = !route.bandwidth_policy.enabled || allocation.allowed;
+    if (!allowed && state != DownlinkBandwidthState::Paused)
+    {
+        route.bandwidth_state.store(DownlinkBandwidthState::Paused);
+        route.sender->BeginDiscontinuity();
+        route.recovery.Reset();
+        TraceState(route, state, "allocation_denied", now_ms);
+    }
+    else if (allowed && state == DownlinkBandwidthState::Paused)
+    {
+        route.bandwidth_state.store(DownlinkBandwidthState::WaitingKeyFrame);
+        route.recovery.Restart();
+        route.next_keyframe_request_ms = 0;
+        const char* reason = allocation.resumed_after_probe ? "allocation_allowed_after_probe" : "allocation_allowed";
+        TraceState(route, state, reason, now_ms);
+        const auto cached = route.recovery.TakeCached(now_ms);
+        if (!cached.empty() && route.CanDeliver() && network_available)
+            SendRecoveredVideo(route, cached, "cached_keyframe", now_ms);
+    }
+    if (route.bandwidth_state.load() == DownlinkBandwidthState::WaitingKeyFrame &&
+        route.CanDeliver() && network_available && now_ms >= route.next_keyframe_request_ms)
+    {
+        route.next_keyframe_request_ms = now_ms + 1000;
+        route.sender->OnRtcpPli();
     }
 }
 
@@ -452,28 +496,7 @@ void DownlinkTrackManager::Tick(uint64_t now_ms, bool force)
                     {"committed_bps", allocation.bandwidth_requested_bps}, {"delta_bps", allocation.bandwidth_delta_bps},
                     {"budget_estimate_valid", budget.estimate_valid}, {"budget_measured_at_ms", budget.measured_at_ms},
                     {"budget_target_bps", budget.target_bps}});
-            if (route->audio) continue;
-            const auto state = route->bandwidth_state.load();
-            const bool allowed = !route->bandwidth_policy.enabled || allocation.allowed;
-            if (!allowed && state != DownlinkBandwidthState::Paused)
-            {
-                route->bandwidth_state.store(DownlinkBandwidthState::Paused);
-                route->sender->BeginDiscontinuity();
-                route->recovery.Reset();
-            }
-            else if (allowed && state == DownlinkBandwidthState::Paused)
-            {
-                route->bandwidth_state.store(DownlinkBandwidthState::WaitingKeyFrame);
-                route->recovery.Restart();
-                route->next_keyframe_request_ms = 0;
-            }
-            TraceState(*route, state, allowed ? "allocation_allowed" : "allocation_denied", now_ms);
-            if (route->bandwidth_state.load() == DownlinkBandwidthState::WaitingKeyFrame &&
-                route->CanDeliver() && budget.network_available && now_ms >= route->next_keyframe_request_ms)
-            {
-                route->next_keyframe_request_ms = now_ms + 1000;
-                route->sender->OnRtcpPli();
-            }
+            if (!route->audio) ApplyVideoAllocation(*route, allocation, budget.network_available, now_ms);
         }
         Probe(group, budget, demands, now_ms);
         if (QosTraceEnabled())

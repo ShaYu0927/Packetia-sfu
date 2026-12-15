@@ -14,7 +14,7 @@
 
 class EventLoop;
 namespace media { class EncodedFrameRouter; }
-namespace service { class MonitorService; }
+namespace service { class MonitorService; class RoomRecordingManager; }
 namespace service::account { class AccountService; }
 namespace sdp { struct SdpMedia; }
 namespace protocol { class TurnServer; }
@@ -79,6 +79,7 @@ private:
     std::shared_ptr<service::account::AccountService> account_service_;
     std::shared_ptr<api::ApiServer> api_server_;
     std::shared_ptr<media::EncodedFrameRouter> frame_router_;
+    std::shared_ptr<service::RoomRecordingManager> room_recording_;
     service::MediaProcessingServices processing_;
     std::shared_ptr<WebRtcService> webrtc_service_;
     std::shared_ptr<protocol::TurnServer> turn_server_;

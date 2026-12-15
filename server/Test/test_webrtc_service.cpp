@@ -344,6 +344,7 @@ void CheckAnswer(const Json& reply, uint16_t port)
         Require(media.ice.candidates.front().find("127.0.0.1 " + std::to_string(port) + " typ host") !=
             std::string::npos, "answer UDP address does not match listener");
     }
+    Require(answer.medias[0].codecs.front().fmtp == "useinbandfec=1", "publication answer did not advertise Opus FEC");
     Require(answer.medias[1].codecs.front().payloadType == 102, "offer codec preference was not preserved");
 }
 
@@ -821,6 +822,7 @@ void RunRoom()
         media.ssrcs.clear(); media.ssrcGroups.clear();
         auto codec = media.codecs.front();
         codec.payloadType = media.media == "video" ? 120 : 112;
+        if (media.media == "audio") codec.fmtp = "useinbandfec=1";
         sdp::Sdp::SetCodecs(media, {codec});
         bindings.push_back({{"track_id", publisherId + ":" + sourceMid}, {"mid", media.mid}});
     }
@@ -837,6 +839,7 @@ void RunRoom()
     for (const auto& media : answer.medias)
         Require(media.direction == sdp::MediaDirection::SendOnly && media.codecs.size() == 1 && media.ssrcs.size() == 1 &&
             media.codecs.front().payloadType == (media.media == "video" ? 120 : 112), "downstream negotiation reused upstream identifiers");
+    Require(answer.medias[0].codecs.front().fmtp.empty(), "subscriber answer inherited the upstream Opus FEC preference");
     const auto destination = std::dynamic_pointer_cast<media::SfuEndpoint>(utils::EndpointManager::Instance().Find(
         reply.at("session_id").get<uint64_t>()));
     Require(destination && destination->SubscriptionCount() == 2, "room did not create real forwarding routes");

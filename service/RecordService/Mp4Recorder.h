@@ -2,8 +2,8 @@
 #define PACKETIA_SERVICE_RECORDSERVICE_MP4RECORDER_H_
 
 #include "IRecorder.h"
+#include "Mp4Writer.h"
 #include "RecordingTypes.h"
-#include "RecordingSegment.h"
 #include <map>
 #include <limits>
 
@@ -25,9 +25,34 @@ public:
     
     bool Tick(uint64_t now, bool stopping) override;
     void Close() override;
-    bool IsOpen() const noexcept override { return segment_.IsOpen(); }
-    bool HasFailed() const noexcept override { return segment_.HasFailed(); }
+    bool IsOpen() const noexcept override { return segment_.writer_ != nullptr; }
+    bool HasFailed() const noexcept override { return segment_.failed_; }
 private:
+    struct Segment
+    {
+        // Each track translates RTP timestamps to the recording timeline.
+        struct Clock
+        {
+            media::EncodedFrameEvent first;
+            uint32_t previous = 0;
+            int64_t ticks = 0;
+            int64_t anchor_us = 0;
+        };
+
+        std::map<RecordingTrackKey, Clock> tracks;
+        std::unique_ptr<Mp4Writer> writer_;
+        std::string path;
+        std::string tmp_path;
+        uint64_t first_ms = 0;
+        uint64_t last_ms = 0;
+        uint64_t frames = 0;
+        int64_t origin_us = 0;
+        size_t pending_bytes = 0;
+        bool video_seen = false;
+        bool failed_ = false;
+        bool terminal_event_sent = false;
+    };
+
     struct PendingFrame { media::EncodedFrameEvent event; int64_t time_us; uint64_t received_ms; };
     void DiscardPending();
     void Fail(const std::string& message);
@@ -47,7 +72,7 @@ private:
     SegmentInfo info_;
     struct WrittenTrack { int64_t last_us = 0, duration_us = 0; };
     std::map<RecordingTrackKey, WrittenTrack> written_tracks_;
-    RecordingSegment segment_;
+    Segment segment_;
     RecordingContext& context_;
     RecordingInstanceId instance_;
 };

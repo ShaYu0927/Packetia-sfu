@@ -89,6 +89,51 @@ TEST(DownlinkAllocator, RecoveryBudgetQueryPreservesResumeWaitAndHandlesUnknownA
         std::numeric_limits<uint64_t>::max());
 }
 
+TEST(DownlinkAllocator, RecentProbeSpeedsUpResumeWithinItsSharedBudget)
+{
+    DownlinkBandwidthAllocator allocator({100, 20, 0, 1000, 1500});
+    const std::vector<DownlinkDemand> demands{
+        {"audio", true, true, 0, 30000},
+        {"high", false, true, 128, 250000},
+        {"low", false, true, 1, 250000}};
+    const auto paused = allocator.Allocate(Budget(100000, 1000), demands, 1000);
+    ASSERT_FALSE(paused[1].allowed);
+    ASSERT_FALSE(paused[2].allowed);
+    auto budget = Budget(700000, 1100);
+    budget.recovery_probe = DownlinkRecoveryProbe{1100, 360000};
+    EXPECT_FALSE(allocator.Allocate(budget, demands, 1100)[1].allowed);
+    EXPECT_FALSE(allocator.Allocate(budget, demands, 1399)[1].allowed);
+    const auto resumed = allocator.Allocate(budget, demands, 1400);
+    EXPECT_TRUE(resumed[1].allowed);
+    EXPECT_TRUE(resumed[1].resumed_after_probe);
+    EXPECT_FALSE(resumed[2].allowed);
+    budget.measured_at_ms = 2100;
+    const auto later = allocator.Allocate(budget, demands, 2100);
+    EXPECT_TRUE(later[2].allowed);
+    EXPECT_FALSE(later[2].resumed_after_probe);
+}
+
+TEST(DownlinkAllocator, StaleFeedbackOrAFreshBudgetDipCancelsFastResume)
+{
+    DownlinkBandwidthAllocator allocator({100, 20, 0, 1000, 1500});
+    const std::vector<DownlinkDemand> demands{{"video", false, true, 128, 250000}};
+    ASSERT_FALSE(allocator.Allocate(Budget(100000, 1000), demands, 1000)[0].allowed);
+    auto budget = Budget(400000, 1100);
+    budget.recovery_probe = DownlinkRecoveryProbe{1100, 400000};
+    EXPECT_FALSE(allocator.Allocate(budget, demands, 1110)[0].allowed);
+    EXPECT_FALSE(allocator.Allocate(budget, demands, 1410)[0].allowed);
+
+    auto dip = budget;
+    dip.target_bps = 200000;
+    dip.measured_at_ms = 1420;
+    EXPECT_FALSE(allocator.Allocate(dip, demands, 1420)[0].allowed);
+    budget.measured_at_ms = 1440;
+    EXPECT_FALSE(allocator.Allocate(budget, demands, 1440)[0].allowed);
+    budget.measured_at_ms = 1700;
+    EXPECT_FALSE(allocator.Allocate(budget, demands, 1739)[0].allowed);
+    EXPECT_TRUE(allocator.Allocate(budget, demands, 1740)[0].resumed_after_probe);
+}
+
 TEST(DownlinkAllocator, ReservesAudioAndAllocatesPriorityBeforeSmallerVideos)
 {
     DownlinkBandwidthAllocator allocator({85, 20, 0, 0, 1500});

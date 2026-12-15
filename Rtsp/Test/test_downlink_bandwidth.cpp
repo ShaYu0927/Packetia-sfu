@@ -116,6 +116,7 @@ struct ProbeCalls
     std::vector<ProbeEvent> events;
     std::vector<PacketSendInfo> feedback;
     std::vector<ProbeContext> contexts;
+    std::optional<ProbeResult> result;
     int resets = 0;
 };
 
@@ -132,6 +133,7 @@ public:
     }
     void OnProbeEvent(const ProbeEvent& event) override { calls_->events.push_back(event); }
     void Reset() override { ++calls_->resets; calls_->decision = {true, std::nullopt}; }
+    std::optional<ProbeResult> TakeResult() override { return std::exchange(calls_->result, std::nullopt); }
 private:
     std::shared_ptr<ProbeCalls> calls_;
 };
@@ -442,6 +444,67 @@ TEST(DownlinkBandwidth, PolicyRecoveryWaitsForKeyframeAndPreservesSequenceContin
     EXPECT_EQ(U16(transport->packets.back().data() + 2), uint16_t(last_sequence + 1));
     links.Input(route, Packet(999, 89999));
     EXPECT_EQ(transport->MediaCount(), count + 1);
+}
+
+TEST(DownlinkBandwidth, ProbeRecoverySendsCachedIdrAndContinuousMediaOnTheReleaseTick)
+{
+    Downlinks links;
+    auto calls = std::make_shared<ProbeCalls>();
+    auto transport = std::make_shared<BandwidthTransport>(1, 5000, ProbeConfig(calls));
+    auto route = links.Add("video", transport, 11);
+    PauseVideo(links, transport, route, Now() - 400);
+    unsigned keyframe_requests = 0;
+    route->sender->SetKeyFrameRequestCallback([&] { ++keyframe_requests; });
+
+    DownlinkSubscriptionPolicy policy;
+    policy.bitrate_hint_bps = 500000;
+    ASSERT_TRUE(links.manager.SetPolicy("video", policy));
+    links.Input(route, Packet(65535, 90000));
+    links.Input(route, Packet(0, 93000, 0x61));
+    ASSERT_EQ(transport->MediaCount(), 1U);
+
+    const auto now = Now();
+    const auto generation = transport->controller->GetBandwidthBudget().probe_generation;
+    calls->result = ProbeResult{1, generation, ProbeOutcome::Succeeded, 1000000, now};
+    Feedback(transport->controller, 10020, now);
+    ASSERT_TRUE(transport->controller->GetBandwidthBudget().recovery_probe);
+    links.manager.Tick(now, true);
+    links.manager.Tick(now + 299, true);
+    ASSERT_EQ(route->bandwidth_state.load(), endpoint::DownlinkBandwidthState::Paused);
+    EXPECT_EQ(transport->MediaCount(), 1U);
+    links.manager.Tick(now + 300, true);
+    ASSERT_EQ(route->bandwidth_state.load(), endpoint::DownlinkBandwidthState::Forwarding);
+    ASSERT_EQ(transport->MediaCount(), 3U);
+    EXPECT_EQ(keyframe_requests, 0U);
+    EXPECT_EQ(U16(transport->packets[1].data() + 2), 101);
+    EXPECT_EQ(U16(transport->packets[2].data() + 2), 102);
+    EXPECT_EQ(transport->packets[1][transport->packets[1].size() - 2], 0x65);
+    EXPECT_EQ(transport->packets[2][transport->packets[2].size() - 2], 0x61);
+    links.Input(route, Packet(1, 96000, 0x61));
+    EXPECT_EQ(transport->MediaCount(), 4U);
+    EXPECT_EQ(U16(transport->packets.back().data() + 2), 103);
+}
+
+TEST(DownlinkBandwidth, PausedCacheWithASequenceGapFallsBackToRequestingAnIdr)
+{
+    Downlinks links;
+    auto transport = std::make_shared<BandwidthTransport>(1, 5000, ProbeConfig(std::make_shared<ProbeCalls>()));
+    auto route = links.Add("video", transport, 11);
+    PauseVideo(links, transport, route, Now() - 400);
+    unsigned keyframe_requests = 0;
+    route->sender->SetKeyFrameRequestCallback([&] { ++keyframe_requests; });
+    links.Input(route, Packet(1000, 90000));
+    links.Input(route, Packet(1002, 96000, 0x61));
+
+    DownlinkSubscriptionPolicy policy;
+    policy.enabled = false;
+    ASSERT_TRUE(links.manager.SetPolicy("video", policy));
+    EXPECT_EQ(route->bandwidth_state.load(), endpoint::DownlinkBandwidthState::WaitingKeyFrame);
+    EXPECT_EQ(transport->MediaCount(), 1U);
+    EXPECT_EQ(keyframe_requests, 1U);
+    links.Input(route, Packet(1003, 99000));
+    EXPECT_EQ(transport->MediaCount(), 2U);
+    EXPECT_EQ(route->bandwidth_state.load(), endpoint::DownlinkBandwidthState::Forwarding);
 }
 
 TEST(DownlinkBandwidth, LastUnsubscribeRemovesOnlyItsObserverAndOldRouteCannotResume)

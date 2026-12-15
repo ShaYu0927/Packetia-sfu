@@ -12,6 +12,12 @@
 namespace media
 {
 
+struct DownlinkRecoveryProbe
+{
+    uint64_t completed_at_ms; // TWCC 结算时的单调时钟时间，单位为毫秒。
+    uint32_t capacity_bps;     // 探测实测的连接带宽，单位为 bit/s。
+};
+
 struct DownlinkBandwidthBudget
 {
     uint64_t path_epoch = 1;          // Network path generation, used to identify path changes.
@@ -22,6 +28,7 @@ struct DownlinkBandwidthBudget
     uint32_t start_bps = 500000;      // Initial sending bitrate before an estimate is available, in bits per second.
     uint32_t max_bps = 2000000;       // Maximum permitted sending bitrate for this receiver, in bits per second.
     uint64_t probe_generation = 1;    // Invalidates probe execution when feedback state resets.
+    std::optional<DownlinkRecoveryProbe> recovery_probe;
 };
 
 struct DownlinkSubscriptionPolicy
@@ -47,6 +54,7 @@ struct DownlinkAllocation
     // Committed demand, excluding the extra headroom required to resume.
     uint32_t bandwidth_requested_bps = 0;
     int64_t bandwidth_delta_bps = 0; // Change from this track's previous committed demand.
+    bool resumed_after_probe = false;
 };
 
 
@@ -89,6 +97,7 @@ private:
         bool wanted;
         uint64_t reserved_bps = 0;
         bool resume_ready = false;
+        bool resumed_after_probe = false;
     };
 
     bool IsBudgetValid(const DownlinkBandwidthBudget& budget, uint64_t now_ms) const;
@@ -96,7 +105,8 @@ private:
     std::vector<AllocationPlan> Prepare(const std::vector<DownlinkDemand>& demands, bool reset_pending);
     std::vector<AllocationPlan*> ProvisionalAllocate(std::vector<AllocationPlan>& plans, uint64_t usable_bps) const;
     std::vector<DownlinkAllocation> Commit(std::vector<AllocationPlan>& plans,
-        const std::vector<AllocationPlan*>& videos, uint64_t usable_bps, bool valid, uint64_t now_ms);
+        const std::vector<AllocationPlan*>& videos, uint64_t usable_bps, bool valid, uint64_t now_ms,
+        const std::optional<DownlinkRecoveryProbe>& recovery_probe);
 
     Config config_;
     uint64_t epoch_ = 0;
