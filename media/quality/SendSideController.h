@@ -12,6 +12,7 @@
 #include <memory>
 #include <mutex>
 #include <unordered_map>
+#include <vector>
 
 namespace media
 {
@@ -193,7 +194,12 @@ public:
      */
     TransportDiagnostics GetDiagnostics(uint64_t now_ms) const;
 
+    /** @brief 获取 QoS 快照，同时取出待写入日志的恢复帧样本。 */
+    TransportDiagnostics GetQosDiagnostics(uint64_t now_ms, std::vector<FrameBandwidthSample>& recovery_frames);
+
 private:
+    TransportDiagnostics GetDiagnosticsLocked(uint64_t now_ms) const;
+
     /** @brief 在锁内复制预算监听回调，再在锁外逐一执行。 */
     void NotifyBudgetObservers();
 
@@ -225,6 +231,19 @@ private:
     // 下列采样函数由持有 mutex_ 的发送或反馈入口调用。
     void RecordSentPacketLocked(const PacketSendInfo& packet);
     bool RecordVideoFramePacketLocked(const PacketSendInfo& packet);
+
+    /// @brief 将 TWCC 参考时间展开到连续时间轴，返回微秒值。
+    int64_t UnwrapTwccReferenceLocked(int64_t wire_reference_us);
+
+    /// @brief 用当前 TWCC 回执维护近期最小单向时延，返回微秒值。
+    std::optional<int64_t> UpdateVideoDelayBaselineLocked(const TransportFeedback& feedback, int64_t clock_adjustment_us);
+
+    /**
+     * @brief 汇总 TWCC 回执，为已完整送达的多包视频帧计算带宽样本。
+     * @param feedback `const TransportFeedback&` 已与发送记录匹配的反馈，包含各包的接收状态和到达时间。
+     * @param reference_time_ms `uint64_t` TWCC 报告的参考时间，单位为毫秒，用于处理参考时间回绕。
+     * @pre 调用方已持有 `mutex_`。
+     */
     void SampleVideoFramesLocked(const TransportFeedback& feedback, uint64_t reference_time_ms);
     void ResetVideoFrameSamplingLocked();
 
@@ -312,14 +331,20 @@ private:
     {
         uint64_t first_send_ms;
         int64_t first_send_us;
+        int64_t last_send_us = 0;
         uint64_t size_bytes = 0;
         unsigned sent_packets = 0;
         unsigned received_packets = 0;
+        std::optional<int64_t> first_receive_us;
         std::optional<int64_t> last_receive_us;
+        std::optional<uint64_t> recovery_started_ms;
+        bool recovery_keyframe = false;
         bool end_sent = false;
     };
     std::unordered_map<uint32_t, VideoFrameBoundary> video_frame_boundaries_;
     std::map<std::pair<uint32_t, uint32_t>, PendingVideoFrame> pending_video_frames_;
+    std::unordered_map<uint32_t, uint64_t> video_recovery_started_ms_;
+    std::vector<FrameBandwidthSample> video_recovery_frames_;
     std::optional<int64_t> last_twcc_reference_us_;
     // 每份反馈的最小单向时间差，按本端反馈接收时间保存。
     std::deque<std::pair<uint64_t, int64_t>> frame_delay_history_;

@@ -29,6 +29,11 @@ struct FrameBandwidthSample
     int64_t min_one_way_delay_us;
     int64_t duration_us;
     uint64_t sampled_at_ms;
+    int64_t last_send_us;
+    int64_t first_receive_us;
+    unsigned packet_count;
+    std::optional<uint64_t> recovery_started_ms;
+    bool recovery_keyframe;
 };
 
 struct TransportDiagnostics

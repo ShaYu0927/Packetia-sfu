@@ -307,9 +307,10 @@ void DownlinkTrackManager::SendRecoveredVideo(Subscription& route, const rtsp::V
     route.bandwidth_state.store(DownlinkBandwidthState::Forwarding);
     // Buffered packets have independent ingress times.
     media_latency::PacketScope recovery_scope({});
+    bool trace_recovery_start = QosTraceEnabled();
     for (const auto& packet : packets)
     {
-        if (!route.sender->InputRtpPacket(packet.data(), packet.size()))
+        if (!route.sender->InputRtpPacket(packet.data(), packet.size(), trace_recovery_start))
         {
             route.bandwidth_state.store(DownlinkBandwidthState::WaitingKeyFrame);
             TraceState(route, DownlinkBandwidthState::Forwarding, "recovery_send_rejected", now_ms);
@@ -317,6 +318,7 @@ void DownlinkTrackManager::SendRecoveredVideo(Subscription& route, const rtsp::V
             route.next_keyframe_request_ms = 0;
             return;
         }
+        trace_recovery_start = false;
     }
     TraceState(route, DownlinkBandwidthState::WaitingKeyFrame, reason, now_ms);
 }
@@ -505,7 +507,9 @@ void DownlinkTrackManager::Tick(uint64_t now_ms, bool force)
             if (group.trace.SampleDue(now_ms))
                 if (const auto adapter = std::dynamic_pointer_cast<transport::WebRtcMediaTransport>(group.transport.lock()))
                     queue = adapter->GetPacerStats();
-            group.trace.Observe(entry.transport_id, group.controller->GetDiagnostics(now_ms), queue ? &*queue : nullptr);
+            std::vector<FrameBandwidthSample> recovery_frames;
+            const auto diagnostics = group.controller->GetQosDiagnostics(now_ms, recovery_frames);
+            group.trace.Observe(entry.transport_id, diagnostics, queue ? &*queue : nullptr, recovery_frames);
         }
     }
 }
@@ -602,6 +606,7 @@ bool DownlinkTrackManager::TryStartProbe(TransportGroup& group, const DownlinkBa
         WriteQosEvent("qos_probe_started", {{"transport_id", subscriptions_.at(candidate->id)->transport_id},
             {"subscription_id", candidate->id}, {"monotonic_ms", now_ms}, {"path_epoch", budget.path_epoch},
             {"cluster_id", group.probe_plan->cluster_id}, {"generation", group.probe_plan->generation},
+            {"required_budget_bps", required_budget_bps}, {"active_bps", active_bps}, {"target_bps", budget.target_bps},
             {"padding_bps", group.probe_plan->bitrate_bps}, {"total_pacing_bps", group.probe_plan->pacing_bitrate_bps},
             {"duration_ms", group.probe_plan->duration_ms}, {"max_bytes", group.probe_plan->max_bytes},
             {"recovery_check", group.probe_plan->recovery_check}, {"recovery_followup", group.probe_plan->recovery_followup}});

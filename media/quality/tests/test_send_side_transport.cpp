@@ -153,6 +153,41 @@ TEST(SendSideTransportTest, SamplesACompleteVideoFrameAcrossTwccReports)
     EXPECT_FALSE(controller.GetDiagnostics(1041).frame_bandwidth_sample);
 }
 
+TEST(SendSideTransportTest, KeepsEachCompletedRecoveryFrameForQos)
+{
+    media::SendSideController controller;
+    for (uint16_t sequence = 100; sequence <= 104; ++sequence)
+    {
+        media::PacketSendInfo packet;
+        packet.ssrc = 42;
+        packet.rtp_sequence = sequence;
+        packet.transport_sequence = sequence;
+        packet.size_bytes = 1200;
+        packet.video_frame_timestamp = sequence < 102 ? 9000 : sequence < 104 ? 12000 : 15000;
+        packet.video_frame_end = sequence == 101 || sequence >= 103;
+        packet.trace_video_recovery_start = sequence == 100;
+        packet.send_time_ms = sequence == 104 ? 2000 : 900 + sequence;
+        packet.send_time_us = packet.send_time_ms * 1000;
+        controller.OnPacketSent(packet);
+    }
+
+    const auto report = Twcc(100, {true, true, true, true, true});
+    ASSERT_TRUE(controller.OnRtcpPacket(report.data(), report.size(), 2100));
+    std::vector<media::FrameBandwidthSample> frames;
+    controller.GetQosDiagnostics(2100, frames);
+    ASSERT_EQ(frames.size(), 2U);
+    EXPECT_TRUE(frames[0].recovery_keyframe);
+    EXPECT_EQ(frames[0].recovery_started_ms, 1000U);
+    EXPECT_EQ(frames[0].rtp_timestamp, 9000U);
+    EXPECT_EQ(frames[0].packet_count, 2U);
+    EXPECT_EQ(frames[0].last_send_us - frames[0].first_send_us, 1000);
+    EXPECT_EQ(frames[0].last_receive_us - frames[0].first_receive_us, 10000);
+    EXPECT_FALSE(frames[1].recovery_keyframe);
+    EXPECT_EQ(frames[1].rtp_timestamp, 12000U);
+    controller.GetQosDiagnostics(2120, frames);
+    EXPECT_TRUE(frames.empty());
+}
+
 TEST(SendSideTransportTest, ActualSendAndWireFeedbackShareOneControllerAcrossTracks)
 {
     auto transport = std::make_shared<FeedbackTransport>();

@@ -176,9 +176,10 @@ public:
      * @brief 接收上游 RTP 包，改写为下行 RTP 包并提交给传输层。
      * @param data `const uint8_t*` 上游 RTP 包数据。
      * @param len `size_t` 包长度，单位为字节。
+     * @param trace_recovery_start `bool` 标记用于 QoS 诊断的恢复关键帧首包。
      * @return `bool`，传输层接受包时返回 `true`，同时更新重传缓存和轨道计数。
      */
-    bool InputRtpPacket(const uint8_t* data, size_t len);
+    bool InputRtpPacket(const uint8_t* data, size_t len, bool trace_recovery_start = false);
 
     /**
      * @brief 处理订阅端的 NACK，按配置同步尝试重传或将序号加入有界队列。

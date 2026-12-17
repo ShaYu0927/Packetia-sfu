@@ -75,6 +75,7 @@ struct PacketSendInfo
     // 是否是探测包
     bool is_probe = false;
     int probe_cluster_id = -1;
+    bool trace_video_recovery_start = false;
 };
 
 

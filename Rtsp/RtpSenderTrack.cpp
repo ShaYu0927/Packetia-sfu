@@ -101,7 +101,7 @@ RtpSenderTrack::~RtpSenderTrack()
     if (_send_controller) _send_controller->UnregisterSender(_config.local_ssrc);
 }
 
-bool RtpSenderTrack::InputRtpPacket(const uint8_t* data, size_t len)
+bool RtpSenderTrack::InputRtpPacket(const uint8_t* data, size_t len, bool trace_recovery_start)
 {
     RtpHeader in_header;
     uint16_t out_seq = 0;
@@ -153,7 +153,7 @@ bool RtpSenderTrack::InputRtpPacket(const uint8_t* data, size_t len)
         const bool has_media_payload = !has_padding || (padding_size > 0 && padding_size < payload_and_padding_size);
         if (has_media_payload)
         {
-            frame = RtpVideoFrame{_config.local_ssrc, out_timestamp, in_header.getMarker()};
+            frame = RtpVideoFrame{_config.local_ssrc, out_timestamp, in_header.getMarker(), trace_recovery_start};
         }
     }
 
@@ -597,6 +597,7 @@ bool RtpSenderTrack::SendRtpPacket(const common::ByteVector& packet, bool retran
         {
             info.video_frame_timestamp = frame->timestamp;
             info.video_frame_end = frame->end_of_frame;
+            info.trace_video_recovery_start = frame->trace_recovery_start;
         }
         const auto controller                            = _send_controller;
         const auto epoch                 = controller ? controller->PathEpoch() : 0;

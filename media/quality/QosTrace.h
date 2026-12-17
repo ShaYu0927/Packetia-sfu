@@ -5,6 +5,7 @@
 #include "LogRecord.h"
 #include <functional>
 #include <tuple>
+#include <vector>
 
 namespace media
 {
@@ -19,7 +20,8 @@ public:
     explicit QosTrace(Emit emit = WriteQosEvent) : emit_(std::move(emit)) {}
     bool SampleDue(uint64_t now_ms) const;
     void Observe(uint64_t transport_id, const TransportDiagnostics& snapshot,
-                 const transport::PacedSendQueue::Stats* queue = nullptr);
+                 const transport::PacedSendQueue::Stats* queue = nullptr,
+                 const std::vector<FrameBandwidthSample>& recovery_frames = {});
 
 private:
     using ControlState = std::tuple<uint64_t, bool, bool, std::optional<BandwidthUsage>, std::string>;

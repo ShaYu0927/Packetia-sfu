@@ -144,8 +144,6 @@ ProbeDecision ProbeController::BuildPlan(const ProbeContext& context, bool recov
         growth_ceiling = std::max<uint64_t>(growth_ceiling, context.pre_drop_bitrate_bps);
     }
 
-    const uint64_t ceiling = std::min<uint64_t>(context.constraints.max_bitrate_bps, std::max(growth_ceiling, target + 64000));
-
     /* 优先使用分配器算出的恢复门槛，否则用当前媒体与候选轨道的码率之和 */
     const uint64_t recovery_target = request.required_budget_bps.value_or(request.active_bitrate_bps + request.candidate_bitrate_bps);
 
@@ -155,7 +153,15 @@ ProbeDecision ProbeController::BuildPlan(const ProbeContext& context, bool recov
     /* 只给恢复轨道所需的增量加余量，补偿测量折扣和 Padding 记账开销。 */
     const uint64_t increase_bps = recovery_target - request.active_bitrate_bps;
     const uint64_t desired = request.active_bitrate_bps + (increase_bps * kProbeOveragePercent + 99) / 100;
+
+    if (recovery_followup && recovery_followups_ == 0)
+    {
+        growth_ceiling = std::max(growth_ceiling, desired);
+    }
+
+    const uint64_t ceiling = std::min<uint64_t>(context.constraints.max_bitrate_bps, std::max(growth_ceiling, target + 64000));
     uint64_t total = std::min(ceiling, desired);
+
     if (max_total_probe_bps_)
     {
         total = std::min<uint64_t>(total, max_total_probe_bps_);

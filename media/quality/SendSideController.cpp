@@ -9,6 +9,8 @@ namespace media
 {
 namespace
 {
+constexpr uint64_t kVideoRecoveryTraceMs = 1000;
+constexpr size_t kMaxRecoveryFramesPerDrain = 128;
 
 class FeedbackCollector final : public rtcpx::IRtcpObserver
 {
@@ -99,20 +101,31 @@ bool SendSideController::RecordVideoFramePacketLocked(const PacketSendInfo& pack
     if (packet.is_probe || packet.transport_sequence < 0) return false;
     const VideoFrameBoundary boundary{packet.rtp_sequence, *packet.video_frame_timestamp, packet.video_frame_end};
     auto [track, first_packet] = video_frame_boundaries_.try_emplace(packet.ssrc, boundary);
-    if (first_packet) return false;
 
+    const bool recovery_start = packet.trace_video_recovery_start;
     const auto distance = static_cast<uint16_t>(packet.rtp_sequence - track->second.rtp_sequence);
-    if (distance == 0 || distance >= 0x8000) return false;
+    if (!recovery_start && (first_packet || distance == 0 || distance >= 0x8000)) return false;
     // A packet immediately after the previous marker establishes a known frame start.
     const bool new_timestamp = track->second.rtp_timestamp != boundary.rtp_timestamp;
-    const bool starts_frame = distance == 1 && new_timestamp && track->second.end_of_frame;
+    const bool starts_frame = recovery_start || (distance == 1 && new_timestamp && track->second.end_of_frame);
     track->second = boundary;
     const auto key = std::make_pair(packet.ssrc, *packet.video_frame_timestamp);
     if (starts_frame)
-        pending_video_frames_.try_emplace(key, PendingVideoFrame{packet.send_time_ms, packet.send_time_us});
+    {
+        auto& frame = pending_video_frames_.try_emplace(key, PendingVideoFrame{packet.send_time_ms, packet.send_time_us}).first->second;
+        if (recovery_start)
+        {
+            video_recovery_started_ms_[packet.ssrc] = packet.send_time_ms;
+            frame.recovery_keyframe = true;
+        }
+        const auto recovery = video_recovery_started_ms_.find(packet.ssrc);
+        if (recovery != video_recovery_started_ms_.end() && packet.send_time_ms >= recovery->second &&
+            packet.send_time_ms - recovery->second < kVideoRecoveryTraceMs)
+            frame.recovery_started_ms = recovery->second;
+    }
     const auto pending = pending_video_frames_.find(key);
     if (pending == pending_video_frames_.end() || pending->second.end_sent) return false;
-    if (distance != 1 || (new_timestamp && !starts_frame))
+    if (!starts_frame && (distance != 1 || new_timestamp))
     {
         pending_video_frames_.erase(pending);
         return false;
@@ -121,15 +134,15 @@ bool SendSideController::RecordVideoFramePacketLocked(const PacketSendInfo& pack
     auto& frame = pending->second;
     frame.size_bytes += packet.size_bytes;
     ++frame.sent_packets;
+    frame.last_send_us = packet.send_time_us;
     frame.end_sent = packet.video_frame_end;
     return true;
 }
 
-void SendSideController::SampleVideoFramesLocked(const TransportFeedback& feedback, uint64_t reference_time_ms)
+int64_t SendSideController::UnwrapTwccReferenceLocked(int64_t wire_reference_us)
 {
     // Unwrap the 24-bit TWCC reference without moving the anchor back for late reports.
     constexpr int64_t kReferencePeriodUs = (int64_t{1} << 24) * 64'000;
-    const int64_t wire_reference_us = static_cast<int64_t>(reference_time_ms) * 1000;
     int64_t reference_us = wire_reference_us;
     if (last_twcc_reference_us_)
     {
@@ -140,8 +153,12 @@ void SendSideController::SampleVideoFramesLocked(const TransportFeedback& feedba
     }
     if (!last_twcc_reference_us_ || reference_us > *last_twcc_reference_us_)
         last_twcc_reference_us_ = reference_us;
-    const int64_t clock_adjustment_us = reference_us - wire_reference_us;
+    return reference_us;
+}
 
+std::optional<int64_t> SendSideController::UpdateVideoDelayBaselineLocked(
+    const TransportFeedback& feedback, int64_t clock_adjustment_us)
+{
     std::optional<int64_t> report_min_delay_us;
     for (const auto& packet : feedback.packet_feedbacks)
     {
@@ -149,7 +166,7 @@ void SendSideController::SampleVideoFramesLocked(const TransportFeedback& feedba
         const int64_t delay_us = packet.receive_time_us + clock_adjustment_us - packet.sent_packet.send_time_us;
         if (!report_min_delay_us || delay_us < *report_min_delay_us) report_min_delay_us = delay_us;
     }
-    if (!report_min_delay_us) return;
+    if (!report_min_delay_us) return std::nullopt;
 
     const uint64_t now_ms = feedback.feedback_time_ms;
     const auto rtt_ms = controller_.GetDiagnostics(now_ms).rtt_ms;
@@ -163,6 +180,15 @@ void SendSideController::SampleVideoFramesLocked(const TransportFeedback& feedba
     for (const auto& [observed_at_ms, delay_us] : frame_delay_history_)
         if (now_ms >= observed_at_ms && now_ms - observed_at_ms <= window_ms)
             min_one_way_delay_us = std::min(min_one_way_delay_us, delay_us);
+    return min_one_way_delay_us;
+}
+
+void SendSideController::SampleVideoFramesLocked(const TransportFeedback& feedback, uint64_t reference_time_ms)
+{
+    const int64_t wire_reference_us = static_cast<int64_t>(reference_time_ms) * 1000;
+    const int64_t clock_adjustment_us = UnwrapTwccReferenceLocked(wire_reference_us) - wire_reference_us;
+    const auto min_one_way_delay_us = UpdateVideoDelayBaselineLocked(feedback, clock_adjustment_us);
+    if (!min_one_way_delay_us) return;
 
     for (const auto& packet : feedback.packet_feedbacks)
     {
@@ -172,18 +198,22 @@ void SendSideController::SampleVideoFramesLocked(const TransportFeedback& feedba
         if (pending == pending_video_frames_.end()) continue;
         auto& frame = pending->second;
         const int64_t receive_us = packet.receive_time_us + clock_adjustment_us;
+        if (!frame.first_receive_us || receive_us < *frame.first_receive_us) frame.first_receive_us = receive_us;
         if (!frame.last_receive_us || receive_us > *frame.last_receive_us) frame.last_receive_us = receive_us;
         ++frame.received_packets;
         if (!frame.end_sent || frame.received_packets != frame.sent_packets) continue;
 
-        // SQP §4.2. Subtraction cancels the constant offset between the two clocks.
-        const int64_t duration_us = *frame.last_receive_us - frame.first_send_us - min_one_way_delay_us;
+        const int64_t duration_us = *frame.last_receive_us - frame.first_send_us - *min_one_way_delay_us;
+        const FrameBandwidthSample sample{sent.ssrc, *sent.video_frame_timestamp, frame.size_bytes, frame.first_send_us,
+            *frame.last_receive_us, *min_one_way_delay_us, duration_us, feedback.feedback_time_ms,
+            frame.last_send_us, *frame.first_receive_us, frame.sent_packets, frame.recovery_started_ms, frame.recovery_keyframe};
         if (frame.sent_packets > 1 && duration_us > 0)
         {
             diagnostic_totals_.frame_bandwidth_bps = static_cast<double>(frame.size_bytes) * 8'000'000.0 / duration_us;
-            diagnostic_totals_.frame_bandwidth_sample = FrameBandwidthSample{sent.ssrc, *sent.video_frame_timestamp,
-                frame.size_bytes, frame.first_send_us, *frame.last_receive_us, min_one_way_delay_us, duration_us, now_ms};
+            diagnostic_totals_.frame_bandwidth_sample = sample;
         }
+        if (sample.recovery_started_ms && video_recovery_frames_.size() < kMaxRecoveryFramesPerDrain)
+            video_recovery_frames_.push_back(sample);
         pending_video_frames_.erase(pending);
     }
 }
@@ -192,6 +222,8 @@ void SendSideController::ResetVideoFrameSamplingLocked()
 {
     video_frame_boundaries_.clear();
     pending_video_frames_.clear();
+    video_recovery_started_ms_.clear();
+    video_recovery_frames_.clear();
     last_twcc_reference_us_.reset();
     frame_delay_history_.clear();
     diagnostic_totals_.frame_bandwidth_bps.reset();
@@ -209,6 +241,7 @@ void SendSideController::UnregisterSender(uint32_t ssrc)
     std::lock_guard<std::mutex> lock(mutex_);
     sender_clock_rates_.erase(ssrc);
     video_frame_boundaries_.erase(ssrc);
+    video_recovery_started_ms_.erase(ssrc);
     pending_video_frames_.erase(pending_video_frames_.lower_bound({ssrc, 0}),
         pending_video_frames_.upper_bound({ssrc, std::numeric_limits<uint32_t>::max()}));
 }
@@ -630,6 +663,19 @@ std::optional<ProbeResult> SendSideController::LastProbeResult() const
 TransportDiagnostics SendSideController::GetDiagnostics(uint64_t now_ms) const
 {
     std::lock_guard<std::mutex> lock(mutex_);
+    return GetDiagnosticsLocked(now_ms);
+}
+
+TransportDiagnostics SendSideController::GetQosDiagnostics(uint64_t now_ms, std::vector<FrameBandwidthSample>& recovery_frames)
+{
+    recovery_frames.clear();
+    std::lock_guard<std::mutex> lock(mutex_);
+    recovery_frames.swap(video_recovery_frames_);
+    return GetDiagnosticsLocked(now_ms);
+}
+
+TransportDiagnostics SendSideController::GetDiagnosticsLocked(uint64_t now_ms) const
+{
     auto result = diagnostic_totals_;
     result.at_time_ms = now_ms;
     result.path_epoch = path_epoch_;

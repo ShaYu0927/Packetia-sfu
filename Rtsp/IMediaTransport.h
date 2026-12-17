@@ -47,6 +47,7 @@ struct RtpVideoFrame
     uint32_t ssrc;
     uint32_t timestamp;
     bool end_of_frame;
+    bool trace_recovery_start = false;
 };
 
 /*

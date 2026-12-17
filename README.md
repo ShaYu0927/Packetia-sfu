@@ -457,7 +457,23 @@ Docker 部署设置 `PACKETIA_HOST_LOG_DIR=/var/log/packetia` 后，Control、SF
 
 H.264 下行发送在 RTP 包上保留帧边界，`SendSideController` 用发送历史和 TWCC 回执匹配完整帧。对至少含两个 RTP 包且全部收到回执的帧，样本按 `frame_size_bytes × 8,000,000 / frame_duration_us` 计算，单位为 bit/s。`frame_duration_us` 是最后一个包的到达时间减去第一个包的发送时间，再扣除近期观测到的最小时延。`qos_sample` 同时记录计算所用的时间和字节数，供弱网实验核对。目前该样本用于诊断，拥塞控制仍走现有反馈链路。[采样实现](media/quality/SendSideController.cpp) · [日志字段](media/quality/QosTrace.cpp)
 
+开启 `PACKETIA_QOS_LOG=1` 后，`qos_video_recovery_frame` 记录 H.264 恢复关键帧首包发出后 1 秒内开始发送、且收齐 TWCC 回执的帧。`keyframe` 标出本次恢复的关键帧，`size_bytes` 和 `packets` 记录帧大小与包数。`send_span_us` 和 `receive_span_us` 分别是帧内首尾包的发送和到达跨度。按同一进程内的 `transport_id`、`path_epoch`、`sender_ssrc` 和单调时间，可对齐帧样本与 `qos_track_state`、`qos_control_state`。[逐帧日志实现](media/quality/QosTrace.cpp) · [弱网复跑步骤](examples/webrtc-room/README.md#下行弱网实验)
+
 ## 近期改动与验证
+
+### 2026-12-17 下行恢复续探与逐帧诊断
+
+- 首轮续探在前一轮成功且视频仍未达标时，可以按恢复门槛加余量制定计划，同时受连接码率和探测配置上限约束。`qos_probe_started` 记录恢复所需预算、活跃媒体码率与当前目标码率。[探测计划](media/quality/ProbeController.cpp) · [探测日志](media/endpoint/DownlinkTrackManager.cpp)
+- 本机 Chrome 两轮复测将 SFU 到订阅端的下行从 120 kbps 提升到 700 kbps。计时从升档开始，浏览器约每秒采样一次。两轮在 700 kbps 阶段的每个采样窗口都收到新音频 RTP 包。
+
+| 指标 | 第 1 轮 | 第 2 轮 |
+| --- | ---: | ---: |
+| SFU 恢复视频转发 | 0.94 秒 | 11.03 秒 |
+| 浏览器首次检测到新帧 | 2.01 秒 | 12.01 秒 |
+| 恢复窗口内记录的完整帧 | 15 | 16 |
+| 恢复后再次暂停 | 0 次 | 0 次 |
+
+第二轮在升档前启动的探测以 `feedback_loss` 结束，升档后约 10.08 秒才启动下一次探测。两轮恢复关键帧的发送跨度均约为 33 ms，到达跨度分别约为 49 ms 和 50 ms。弱网套件 203 个用例全部通过，覆盖续探达标、续探轮数上限，以及一份 TWCC 回执确认多帧时逐帧保留样本。[回归入口](examples/webrtc-room/README.md#下行弱网实验)
 
 ### 2026-12-15 房间录制、关键帧缓存与 Opus FEC 协商
 

@@ -76,7 +76,8 @@ bool QosTrace::SampleDue(uint64_t now_ms) const
 }
 
 void QosTrace::Observe(uint64_t id, const TransportDiagnostics& snapshot,
-                       const transport::PacedSendQueue::Stats* queue)
+                       const transport::PacedSendQueue::Stats* queue,
+                       const std::vector<FrameBandwidthSample>& recovery_frames)
 {
     const auto& input = snapshot.controller;
     const ControlState state{snapshot.path_epoch, snapshot.network_available, input.feedback_valid, input.usage, input.feedback_source};
@@ -101,6 +102,19 @@ void QosTrace::Observe(uint64_t id, const TransportDiagnostics& snapshot,
                 {"capacity_bps", result.outcome == ProbeOutcome::Succeeded ? std::optional<uint32_t>(result.capacity_bps) : std::nullopt}});
             probe_result_ = identity;
         }
+    }
+    for (const auto& frame : recovery_frames)
+    {
+        std::optional<double> bandwidth_bps;
+        if (frame.packet_count > 1 && frame.duration_us > 0)
+            bandwidth_bps = static_cast<double>(frame.size_bytes) * 8'000'000.0 / frame.duration_us;
+        emit_("qos_video_recovery_frame", {{"transport_id", id}, {"path_epoch", snapshot.path_epoch},
+            {"monotonic_ms", frame.sampled_at_ms}, {"recovery_started_ms", frame.recovery_started_ms},
+            {"sender_ssrc", frame.ssrc}, {"rtp_timestamp", frame.rtp_timestamp}, {"keyframe", frame.recovery_keyframe},
+            {"packets", frame.packet_count}, {"size_bytes", frame.size_bytes},
+            {"first_send_us", frame.first_send_us}, {"send_span_us", frame.last_send_us - frame.first_send_us},
+            {"receive_span_us", frame.last_receive_us - frame.first_receive_us},
+            {"duration_us", frame.duration_us}, {"bandwidth_bps", bandwidth_bps}});
     }
     if (!SampleDue(snapshot.at_time_ms)) return;
     auto fields = ControlFields(id, snapshot);

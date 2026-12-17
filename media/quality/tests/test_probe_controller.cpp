@@ -370,58 +370,96 @@ TEST(ProbeController, MeasuresActualRateAndRequiresBothExecutionAndFeedback)
     EXPECT_EQ(third.plan->duration_ms, 450U);
 }
 
-TEST(ProbeController, SpeedsUpProbingForPausedVideoOnlyWhileCapacityIncreases)
+std::optional<ProbeResult> CompleteRecoveryProbe(ProbeController& controller, ProbeContext& context,
+                                                ProbePlan plan, int cluster_id, size_t packet_bytes)
+{
+    plan.cluster_id = cluster_id;
+    const auto start_ms = context.request.now_ms;
+    const auto finish_ms = start_ms + plan.duration_ms;
+    const auto packet_count = plan.max_bytes / 300;
+    controller.OnProbeEvent({ProbeEventType::Started, plan, 1, start_ms});
+    controller.OnProbeEvent({ProbeEventType::Finished, plan, 1, finish_ms, packet_count * 300});
+    context.request.now_ms = finish_ms;
+    EXPECT_EQ(controller.OnProcessInterval(context).reason, ProbeDecisionReason::InProgress);
+
+    TransportFeedback feedback;
+    feedback.feedback_time_ms = finish_ms + 50;
+    for (uint64_t i = 0; i < packet_count; ++i)
+    {
+        PacketFeedback packet;
+        packet.sent_packet.transport_sequence = static_cast<int64_t>(i);
+        packet.sent_packet.send_time_ms = start_ms + i * plan.duration_ms / packet_count;
+        packet.sent_packet.size_bytes = packet_bytes;
+        packet.sent_packet.is_probe = true;
+        packet.sent_packet.probe_cluster_id = cluster_id;
+        packet.received = true;
+        packet.receive_time_ms = packet.sent_packet.send_time_ms + 20;
+        feedback.packet_feedbacks.push_back(packet);
+    }
+    controller.OnFeedback(feedback, {}, {});
+    context.bandwidth_estimate = BweResult{};
+    context.bandwidth_estimate->estimate_valid = true;
+    context.bandwidth_estimate_time_ms = feedback.feedback_time_ms;
+    context.request.now_ms = feedback.feedback_time_ms + 100;
+    return controller.TakeResult();
+}
+
+TEST(ProbeController, FirstRecoveryFollowupTargetsBudgetAndStopsWhenReached)
 {
     ProbeController controller;
     auto context = Context();
-    context.request.required_budget_bps = 1500000;
+    constexpr uint64_t required_budget_bps = 1500000;
+    context.request.required_budget_bps = required_budget_bps;
+
+    const auto initial = controller.OnProcessInterval(context);
+    ASSERT_TRUE(initial.plan);
+    EXPECT_FALSE(initial.plan->recovery_followup);
+    const auto first = CompleteRecoveryProbe(controller, context, *initial.plan, 1, 264);
+    ASSERT_TRUE(first);
+    ASSERT_EQ(first->outcome, ProbeOutcome::Succeeded);
+    ASSERT_LT(first->capacity_bps, required_budget_bps);
+
+    const auto followup = controller.OnProcessInterval(context);
+    ASSERT_TRUE(followup.plan);
+    EXPECT_TRUE(followup.plan->recovery_followup);
+    EXPECT_EQ(followup.plan->pacing_bitrate_bps, 2000000U);
+    const auto second = CompleteRecoveryProbe(controller, context, *followup.plan, 2, 264);
+    ASSERT_TRUE(second);
+    ASSERT_EQ(second->outcome, ProbeOutcome::Succeeded);
+    ASSERT_GE(second->capacity_bps, required_budget_bps);
+
+    const auto next = controller.OnProcessInterval(context);
+    EXPECT_EQ(next.reason, ProbeDecisionReason::CoolingDown);
+    EXPECT_FALSE(next.plan);
+}
+
+TEST(ProbeController, LimitsRecoveryToThreeFollowupsWhileCapacityIncreasesBelowBudget)
+{
+    ProbeController controller;
+    auto context = Context();
+    constexpr uint64_t required_budget_bps = 1500000;
+    context.request.required_budget_bps = required_budget_bps;
     auto decision = controller.OnProcessInterval(context);
     uint32_t previous_capacity_bps = 0;
-    for (int cluster_id = 1; cluster_id <= 4; ++cluster_id)
+    int cluster_id = 1;
+    // Smaller wire packets keep each follow-up measurement below the budget and increasing.
+    for (const size_t packet_bytes : {264, 212, 215, 218})
     {
+        SCOPED_TRACE(cluster_id);
         ASSERT_TRUE(decision.plan);
-        auto plan = *decision.plan;
-        EXPECT_EQ(plan.recovery_followup, cluster_id > 1);
-        EXPECT_FALSE(plan.recovery_check);
-        plan.cluster_id = cluster_id;
-        const auto start_ms = context.request.now_ms;
-        const auto finish_ms = start_ms + plan.duration_ms;
-        const auto packet_count = plan.max_bytes / 300;
-        controller.OnProbeEvent({ProbeEventType::Started, plan, 1, start_ms});
-        controller.OnProbeEvent({ProbeEventType::Finished, plan, 1, finish_ms, packet_count * 300});
-        context.request.now_ms = finish_ms;
-        EXPECT_EQ(controller.OnProcessInterval(context).reason, ProbeDecisionReason::InProgress);
-
-        TransportFeedback feedback;
-        feedback.feedback_time_ms = finish_ms + 50;
-        for (uint64_t i = 0; i < packet_count; ++i)
-        {
-            PacketFeedback packet;
-            packet.sent_packet.transport_sequence = static_cast<int64_t>(i);
-            packet.sent_packet.send_time_ms = start_ms + i * plan.duration_ms / packet_count;
-            packet.sent_packet.size_bytes = 264;
-            packet.sent_packet.is_probe = true;
-            packet.sent_packet.probe_cluster_id = cluster_id;
-            packet.received = true;
-            packet.receive_time_ms = packet.sent_packet.send_time_ms + 20;
-            feedback.packet_feedbacks.push_back(packet);
-        }
-        controller.OnFeedback(feedback, {}, {});
-        const auto result = controller.TakeResult();
+        EXPECT_EQ(decision.plan->recovery_followup, cluster_id > 1);
+        EXPECT_FALSE(decision.plan->recovery_check);
+        const auto result = CompleteRecoveryProbe(controller, context, *decision.plan, cluster_id, packet_bytes);
+        ++cluster_id;
         ASSERT_TRUE(result);
         ASSERT_EQ(result->outcome, ProbeOutcome::Succeeded);
         ASSERT_GT(result->capacity_bps, previous_capacity_bps);
+        ASSERT_LT(result->capacity_bps, required_budget_bps);
         previous_capacity_bps = result->capacity_bps;
 
-        context.bandwidth_estimate = BweResult{};
-        context.bandwidth_estimate->estimate_valid = true;
-        context.bandwidth_estimate_time_ms = result->at_time_ms;
-        context.request.now_ms = result->at_time_ms + 99;
-        EXPECT_EQ(controller.OnProcessInterval(context).reason, ProbeDecisionReason::CoolingDown);
-        ++context.request.now_ms;
-        auto covered = context;
-        covered.request.required_budget_bps = result->capacity_bps;
-        EXPECT_EQ(controller.OnProcessInterval(covered).reason, ProbeDecisionReason::CoolingDown);
+        auto early = context;
+        --early.request.now_ms;
+        EXPECT_EQ(controller.OnProcessInterval(early).reason, ProbeDecisionReason::CoolingDown);
         auto stale = context;
         stale.bandwidth_estimate_time_ms = context.request.now_ms - 1001;
         EXPECT_EQ(controller.OnProcessInterval(stale).reason, ProbeDecisionReason::CoolingDown);
