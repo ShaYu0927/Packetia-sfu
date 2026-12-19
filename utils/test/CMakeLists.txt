@@ -28,7 +28,7 @@ target_link_libraries(test_sharded_worker_pool
 target_include_directories(test_sharded_worker_pool
     PRIVATE
         ${CMAKE_SOURCE_DIR}/utils
-        ${CMAKE_SOURCE_DIR}/Rtsp
+        ${CMAKE_SOURCE_DIR}/protocol/Rtsp
         ${CMAKE_SOURCE_DIR}/log
 )
 

@@ -79,7 +79,7 @@ RTP 接收 / 解包 → 完整编码帧 → EncodedFrameRouter
 | `service/TranscodeService/` | 转码任务、队列和运行时 |
 | `media/` | 媒体类型、流与轨道、帧路由、端点、质量控制和 codec 适配 |
 | `media/routing/`、`media/types/` | 编码帧分发与订阅、公共媒体帧类型 |
-| `Rtsp/`、`protocol/` | 协议、RTP/RTCP、ICE、WebRTC、TURN 等实现 |
+| `protocol/` | 协议、RTP/RTCP、ICE、WebRTC、TURN 等实现 |
 | `network/`、`utils/` | 网络传输、EventLoop、线程与有界队列 |
 | `config/`、`monitoring/` | 配置快照与运行指标 |
 
@@ -478,7 +478,7 @@ H.264 下行发送在 RTP 包上保留帧边界，`SendSideController` 用发送
 ### 2026-12-15 房间录制、关键帧缓存与 Opus FEC 协商
 
 - 单进程 `Packetia` 接入房间录制。房间管理员通过 WebSocket 选择同房间的发布者，停止时等待文件封装完成并返回相对路径。房间清空时收尾。分段元数据并入 `RecordingTypes.h`，写入状态收拢到 `Mp4Recorder`，`RecordingOptions` 补齐字段注释。[录制配置与信令](#录制与会议合成) · [房间录制任务](service/RecordService/RoomRecordingManager.cpp)
-- 下行增加探测辅助快速放行。近期 TWCC 探测容量和当前预算都达到恢复门槛时，稳定等待 300 ms 后放行。视频暂停期间缓存完整关键帧及后续连续包，放行时优先使用缓存。日志通过 `allocation_allowed_after_probe` 和 `cached_keyframe` 标记两个阶段。[带宽分配](media/quality/DownlinkBandwidthAllocator.cpp) · [关键帧缓存](Rtsp/Rtp/VideoResumeBuffer.cpp)
+- 下行增加探测辅助快速放行。近期 TWCC 探测容量和当前预算都达到恢复门槛时，稳定等待 300 ms 后放行。视频暂停期间缓存完整关键帧及后续连续包，放行时优先使用缓存。日志通过 `allocation_allowed_after_probe` 和 `cached_keyframe` 标记两个阶段。[带宽分配](media/quality/DownlinkBandwidthAllocator.cpp) · [关键帧缓存](protocol/Rtsp/Rtp/VideoResumeBuffer.cpp)
 - 首次后续探测可参考 `ProbeContext::pre_drop_bitrate_bps` 提高计划上限。当前字段默认值为 0，运行时采样仍待接入。`GetProbeDecision()` 按字段构造上下文，最终计划使用 `ceiling` 约束总发送码率。[探测计划](media/quality/ProbeController.cpp) · [上下文构造](media/quality/GoogCcNetworkController.cpp)
 - 发布端 SDP 协商支持 Opus `useinbandfec`。生成下行订阅能力时清除发布侧的 FEC 接收偏好，下行根据自己的 Offer 和 Answer 协商。[信令处理](server/signaling/RoomSignalHandler.cpp) · [SDP 参数](src/sdp/SdpCodec.cpp)
 

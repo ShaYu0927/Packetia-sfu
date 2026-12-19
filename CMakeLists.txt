@@ -60,8 +60,8 @@ include_directories(
     ${CMAKE_SOURCE_DIR}/network
     ${CMAKE_SOURCE_DIR}/network/transport
     ${CMAKE_SOURCE_DIR}/network/websocket
-    ${CMAKE_SOURCE_DIR}/Rtsp
-    ${CMAKE_SOURCE_DIR}/Rtsp/Rtp
+    ${CMAKE_SOURCE_DIR}/protocol/Rtsp
+    ${CMAKE_SOURCE_DIR}/protocol/Rtsp/Rtp
     ${CMAKE_SOURCE_DIR}/Common
     ${CMAKE_SOURCE_DIR}/src/net
     ${CMAKE_SOURCE_DIR}/protocol/sip
@@ -196,44 +196,44 @@ target_link_libraries(COMMON PUBLIC packetia_memory)
 target_link_libraries(network PUBLIC packetia_memory packetia_monitoring PRIVATE OpenSSL::SSL)
 
 add_library(rtp STATIC
-    Rtsp/Rtp.cpp
-    Rtsp/Rtp.h
-    Rtsp/Rtp/NackRequester.cpp
-    Rtsp/Rtp/NackRequester.h
-    Rtsp/Rtp/RtpRetransmissionCache.cpp
-    Rtsp/Rtp/RtpRetransmissionCache.h
-    Rtsp/Rtp/RtpForwardingState.h
-    Rtsp/Rtp/RtpSenderFeedback.h
-    Rtsp/Rtp/RtpHeaderExtensions.h
-    Rtsp/RtpReceiver.cpp
-    Rtsp/RtpReceiver.h
-    Rtsp/TrackClock.cpp
-    Rtsp/TrackClock.h
-    Rtsp/RtpSenderTrack.cpp
-    Rtsp/Rtp/VideoResumeBuffer.cpp
-    Rtsp/RtpSenderTrack.h
-    Rtsp/RtpTransportCcExtension.cpp
-    Rtsp/RtpTransportCcExtension.h
-    Rtsp/RtpTypes.h
-    Rtsp/RtpTrackAdapter.cpp
-    Rtsp/RtspUtil.cpp
-    Rtsp/RtspUtil.h
+    protocol/Rtsp/Rtp.cpp
+    protocol/Rtsp/Rtp.h
+    protocol/Rtsp/Rtp/NackRequester.cpp
+    protocol/Rtsp/Rtp/NackRequester.h
+    protocol/Rtsp/Rtp/RtpRetransmissionCache.cpp
+    protocol/Rtsp/Rtp/RtpRetransmissionCache.h
+    protocol/Rtsp/Rtp/RtpForwardingState.h
+    protocol/Rtsp/Rtp/RtpSenderFeedback.h
+    protocol/Rtsp/Rtp/RtpHeaderExtensions.h
+    protocol/Rtsp/RtpReceiver.cpp
+    protocol/Rtsp/RtpReceiver.h
+    protocol/Rtsp/TrackClock.cpp
+    protocol/Rtsp/TrackClock.h
+    protocol/Rtsp/RtpSenderTrack.cpp
+    protocol/Rtsp/Rtp/VideoResumeBuffer.cpp
+    protocol/Rtsp/RtpSenderTrack.h
+    protocol/Rtsp/RtpTransportCcExtension.cpp
+    protocol/Rtsp/RtpTransportCcExtension.h
+    protocol/Rtsp/RtpTypes.h
+    protocol/Rtsp/RtpTrackAdapter.cpp
+    protocol/Rtsp/RtspUtil.cpp
+    protocol/Rtsp/RtspUtil.h
 )
 
 target_link_libraries(rtp PUBLIC packetia_memory packetia_media_types)
 
 add_library(rtsp STATIC
-    Rtsp/Rtsp.h
-    Rtsp/RtspMessage.cpp
-    Rtsp/RtspMessage.h
-    Rtsp/RtspServer.cpp
-    Rtsp/RtspServer.h
-    Rtsp/RtspMediaSession.cpp
-    Rtsp/RtspMediaSession.h
-    Rtsp/RtspConnection.cpp
-    Rtsp/RtspConnection.h
-    Rtsp/RtspSession.cpp
-    Rtsp/RtspUtil.cpp
+    protocol/Rtsp/Rtsp.h
+    protocol/Rtsp/RtspMessage.cpp
+    protocol/Rtsp/RtspMessage.h
+    protocol/Rtsp/RtspServer.cpp
+    protocol/Rtsp/RtspServer.h
+    protocol/Rtsp/RtspMediaSession.cpp
+    protocol/Rtsp/RtspMediaSession.h
+    protocol/Rtsp/RtspConnection.cpp
+    protocol/Rtsp/RtspConnection.h
+    protocol/Rtsp/RtspSession.cpp
+    protocol/Rtsp/RtspUtil.cpp
 )
 
 # RtspMessage/RtspMediaSession consume media endpoint headers.  The media
@@ -261,7 +261,7 @@ add_library(Interleaved STATIC
 add_library(ROOM_LIB STATIC
     ${ROOM_SRC}
 )
-add_subdirectory(Rtsp/Rtp)
+add_subdirectory(protocol/Rtsp/Rtp)
 add_subdirectory(protocol)
 add_subdirectory(third/webrtc_trendline)
 add_subdirectory(media)
@@ -286,7 +286,7 @@ if(BUILD_TESTING)
     add_subdirectory(network/Test)
     add_subdirectory(Common/Depacketizer/Test)
     add_subdirectory(media/quality/tests)
-    add_subdirectory(Rtsp/Test)
+    add_subdirectory(protocol/Rtsp/Test)
     add_subdirectory(utils/test)
     add_subdirectory(utils/test/latency)
     add_subdirectory(monitoring/test)

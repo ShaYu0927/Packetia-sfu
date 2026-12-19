@@ -112,8 +112,8 @@ def main():
         "binary": str(binary), "seeds": seeds,
         "binary_sha256": hashlib.sha256(binary.read_bytes()).hexdigest(),
         "source_sha256": {name: hashlib.sha256(pathlib.Path(name).read_bytes()).hexdigest()
-                          for name in ("Rtsp/RtpPacketReorderQueue.h", "Rtsp/Test/rtp_weaknet_bench.cpp",
-                                       "Rtsp/Test/run_rtp_weaknet_bench.py")},
+                          for name in ("protocol/Rtsp/RtpPacketReorderQueue.h", "protocol/Rtsp/Test/rtp_weaknet_bench.cpp",
+                                       "protocol/Rtsp/Test/run_rtp_weaknet_bench.py")},
         "simulated_duration_ms": args.simulated_duration_ms, "udp_duration_ms": args.udp_duration_ms,
     }
     if platform.system() == "Darwin":
@@ -232,8 +232,8 @@ def main():
         "", "从仓库根目录执行：", "", "```sh",
         "cmake -S . -B build/webrtc-integration",
         "cmake --build build/webrtc-integration --target rtp_weaknet_bench -j 4",
-        "python3 Rtsp/Test/run_rtp_weaknet_bench.py \\",
-        "  --binary build/webrtc-integration/Rtsp/Test/rtp_weaknet_bench \\",
+        "python3 protocol/Rtsp/Test/run_rtp_weaknet_bench.py \\",
+        "  --binary build/webrtc-integration/protocol/Rtsp/Test/rtp_weaknet_bench \\",
         "  --output build/rtp-weaknet-results", "```", ""]
     (out / "report.md").write_text("\n".join(lines))
     (out / "aggregate.json").write_text(json.dumps(aggregate, ensure_ascii=False, indent=2) + "\n")

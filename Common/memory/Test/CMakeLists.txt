@@ -17,7 +17,7 @@ endif()
 
 add_executable(test_memory_model
     test_memory_model.cpp
-    "${PACKETIA_MEMORY_ROOT}/Rtsp/Rtp.cpp"
+    "${PACKETIA_MEMORY_ROOT}/protocol/Rtsp/Rtp.cpp"
     "${PACKETIA_MEMORY_ROOT}/Common/Depacketizer/H264Depacketizer.cpp"
     "${PACKETIA_MEMORY_ROOT}/Common/Depacketizer/H264RtpPayloadParser.cpp"
     "${PACKETIA_MEMORY_ROOT}/Common/Depacketizer/H26xPacketBuffer.cpp"
@@ -33,8 +33,8 @@ target_compile_features(test_memory_model PRIVATE cxx_std_17)
 target_include_directories(test_memory_model PRIVATE
     "${PACKETIA_MEMORY_ROOT}"
     "${PACKETIA_MEMORY_ROOT}/utils"
-    "${PACKETIA_MEMORY_ROOT}/Rtsp"
-    "${PACKETIA_MEMORY_ROOT}/Rtsp/Rtp"
+    "${PACKETIA_MEMORY_ROOT}/protocol/Rtsp"
+    "${PACKETIA_MEMORY_ROOT}/protocol/Rtsp/Rtp"
     "${PACKETIA_MEMORY_ROOT}/protocol/Rtcp"
     "${PACKETIA_MEMORY_ROOT}/media/transport"
     "${PACKETIA_MEMORY_ROOT}/media/core"
