@@ -63,7 +63,7 @@ public:
     }
     void Stop() override { ++stops; state = service::ServiceState::Stopped; }
     void Shutdown() override { state = service::ServiceState::Created; }
-    service::ServiceType Type() const override { return service::ServiceType::Record; }
+    service::ServiceType Type() const override { return type; }
     service::ServiceState State() const override { return state; }
     service::ServiceHealth Health() const override
     { return {state == service::ServiceState::Running, Type(), state, 0}; }
@@ -77,6 +77,7 @@ public:
     config::StreamKey last_stream;
     int starts = 0, stops = 0, recording_starts = 0, recording_stops = 0, refreshes = 0;
     bool fail_start = false;
+    service::ServiceType type = service::ServiceType::Record;
 };
 
 class RecordingEvents final : public service::IRecordingEventSink
@@ -103,7 +104,6 @@ TEST(MediaProcessingServicesTest, CanControlAndDrainLocalServicesWithoutNetworkS
 
     server::ServerLauncher lifecycle;
     lifecycle.AddService("record", processing.recording);
-    lifecycle.AddService("ai", processing.ai);
     lifecycle.AddService("mix", processing.mix);
     lifecycle.AddService("transcode", processing.transcode);
     const config::StreamKey stream{"room", "camera"};
@@ -111,7 +111,7 @@ TEST(MediaProcessingServicesTest, CanControlAndDrainLocalServicesWithoutNetworkS
     for (int cycle = 0; cycle != 2; ++cycle)
     {
         ASSERT_TRUE(lifecycle.StartAll());
-        EXPECT_EQ(input->GetStats().active_subscriptions, 2u); // Recording and AI.
+        EXPECT_EQ(input->GetStats().active_subscriptions, 1u); // Recording.
         EXPECT_EQ(processing.mix->State(), service::ServiceState::Running);
         EXPECT_EQ(processing.transcode->State(), service::ServiceState::Running);
         ASSERT_TRUE(processing.recording->StopRecording(stream));
@@ -279,13 +279,15 @@ TEST_F(ServerAppTest, RejectsInvalidProcessingAssembliesBeforeStartingServices)
     EXPECT_THROW((server::ServerApp(config, {}, incomplete)), std::invalid_argument);
     const service::MediaProcessingFactory wrong_type = [](auto input, auto settings, auto events) {
         auto processing = service::CreateLocalMediaProcessingServices(input, settings, events);
-        processing.ai = processing.recording;
+        auto probe = std::make_shared<RecordingProbe>();
+        probe->type = service::ServiceType::Transcode;
+        processing.recording = probe;
         return processing;
     };
     EXPECT_THROW((server::ServerApp(config, {}, wrong_type)), std::invalid_argument);
     const service::MediaProcessingFactory started = [](auto input, auto settings, auto events) {
         auto processing = service::CreateLocalMediaProcessingServices(input, settings, events);
-        processing.ai->Init();
+        processing.recording->Init();
         return processing;
     };
     EXPECT_THROW((server::ServerApp(config, {}, started)), std::invalid_argument);

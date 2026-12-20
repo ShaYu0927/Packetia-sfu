@@ -18,5 +18,5 @@ add_library(packetia_local_processing STATIC MediaProcessingServices.cpp)
 target_compile_features(packetia_local_processing PUBLIC cxx_std_17)
 target_link_libraries(packetia_local_processing
     PUBLIC packetia_processing_api
-    PRIVATE packetia_recording_service packetia_ai_service
+    PRIVATE packetia_recording_service
             packetia_conference_mix_service packetia_transcode_service)

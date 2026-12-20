@@ -1,6 +1,4 @@
 #include "RecordingService.h"
-#include "AIService.h"
-#include "UnavailableModelProvider.h"
 #include <chrono>
 #include <condition_variable>
 #include <filesystem>
@@ -44,22 +42,6 @@ public:
         return ready.wait_for(lock, 3s, [&] { return Count(session, type) >= count; });
     }
 };
-class Processor final : public service::ai::IAIFrameProcessor {
-public:
-    std::mutex mutex;
-    std::condition_variable ready;
-    size_t count = 0;
-    void Process(const media::EncodedFrameEvent&) override {
-        std::lock_guard<std::mutex> lock(mutex);
-        ++count;
-        ready.notify_all();
-    }
-    bool Wait(size_t expected) {
-        std::unique_lock<std::mutex> lock(mutex);
-        return ready.wait_for(lock, 3s, [&] { return count == expected; });
-    }
-};
-
 void RecordingPolicies() {
     auto router = std::make_shared<media::EncodedFrameRouter>();
     auto settings = std::make_shared<config::ConfigStore>();
@@ -118,34 +100,10 @@ void RecordingPolicies() {
     std::filesystem::remove_all(directory);
 }
 
-void AIPolicies() {
-    auto router = std::make_shared<media::EncodedFrameRouter>();
-    config::AppConfig initial;
-    initial.stream_defaults.ai = false;
-    initial.streams[{"alice", "camera"}].ai = true;
-    auto settings = std::make_shared<config::ConfigStore>(initial);
-    auto processor = std::make_shared<Processor>();
-    service::ai::AIService ai(std::make_shared<service::ai::UnavailableModelProvider>(), router, processor, 128, settings);
-    Check(ai.Init() && ai.Start(), "AI startup");
-    size_t registered = 0;
-    for (const auto& thread : utils::ThreadManager::Instance().Snapshot())
-        if (thread.options.group == "ai" && thread.options.model == utils::ThreadModel::Dedicated) ++registered;
-    Check(registered == 1, "AI thread must use the unified runtime");
-    Check(router->Publish(Frame("alice")) == 1 && router->Publish(Frame("bob")) == 0, "AI per-stream admission");
-    Check(processor->Wait(1), "AI selected stream not processed");
-    settings->SetStreamConfig({"bob", "camera"}, {{}, true, {}});
-    Check(router->Publish(Frame("bob")) == 1 && processor->Wait(2), "AI stream reenable");
-    settings->SetServiceEnabled(config::Feature::AI, false);
-    Check(router->Publish(Frame("alice")) == 0 && router->Publish(Frame("bob")) == 0, "AI global gate bypassed");
-    ai.Stop();
-    for (const auto& thread : utils::ThreadManager::Instance().Snapshot())
-        Check(thread.options.group != "ai", "AI thread must be joined and unregistered");
-}
 }
 int main() {
     try {
         RecordingPolicies();
-        AIPolicies();
         std::cout << "Stream service policy tests passed\n";
         return 0;
     } catch (const std::exception& error) {

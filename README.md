@@ -33,10 +33,9 @@
 | 录制 | H264/AAC fMP4 切片直接落盘、逐流启停、单进程房间录制与文件路径返回 | 浏览器 Opus 音轨暂不参与录制，会议合成需要接入混流后端 |
 | 视频转码 | FFmpeg 软件编解码，支持 H264/H265/VP8/VP9/AV1，一次解码生成多档输出 | 依赖本机 FFmpeg 实现；尚无远程任务 API、派生流 RTP 输出与浏览器播放闭环 |
 | 混流 | 输入配置、任务生命周期、有界队列及输出接口 | 实际拼画面、混音和编解码后端需要实现 `IMixBackend` |
-| AI | 模型提供者接口、请求编排与帧处理入口 | 默认提供者未配置模型，不会执行实际推理 |
 | 语音 Agent | Control 管理会话和房主权限，独立 Worker 经 gRPC 接收任务，支持 WebSocket 入退房、Opus 订阅、外接 ASR 和文本客服 | 音频识别要求房间内恰有一条符合条件的 Opus 音轨，语音回复需接入 TTS 和音轨发布 |
 | 控制面 | 账号与会话、房间管理、节点注册与心跳、房间分配、JWT 准入 | 单控制服务与 SQLite；同一房间固定一个 SFU，尚无跨节点媒体分发和节点故障迁移 |
-| 监控 | HTTP 指标快照、Worker、发送队列与进程资源指标 | AI、混流和转码自有队列的指标尚未统一覆盖 |
+| 监控 | HTTP 指标快照、Worker、发送队列与进程资源指标 | 混流和转码自有队列的指标尚未统一覆盖 |
 
 RTSP、RTMP、SIP 等协议代码与服务入口保留在项目中，具体接入和互通边界见[技术参考](docs/reference.md)。
 下行发送轨道将 RTP 序号与恢复映射、重传缓存和反馈状态分开管理；WebRTC 的 TWCC 发送历史在 UDP socket 接受数据后记录，
@@ -55,7 +54,6 @@ RTSP、RTMP、SIP 等协议代码与服务入口保留在项目中，具体接�
 媒体数据
 RTP 接收 / 解包 → 完整编码帧 → EncodedFrameRouter
                               ├─ 录制
-                              ├─ AI 帧处理入口
                               ├─ 混流任务 → 独立输出路由
                               └─ 转码任务 → 独立输出路由
 ```
@@ -74,7 +72,7 @@ RTP 接收 / 解包 → 完整编码帧 → EncodedFrameRouter
 | `service/meeting/`、`service/Cluster/` | 会议业务、节点租约和房间调度 |
 | `service/processing/` | 处理组件接口集合、工厂类型和默认本地组装 |
 | `service/RecordService/` | 逐流录制、fMP4 封装与切片完成通知 |
-| `service/AIService/` | 模型接口、AI 编排、帧入口和语音 Agent 会话框架 |
+| `service/AIService/` | Agent Worker、语音会话管理及房间接入 |
 | `service/ConferenceMixService/` | 混流任务和后端接口 |
 | `service/TranscodeService/` | 转码任务、队列和运行时 |
 | `media/` | 媒体类型、流与轨道、帧路由、端点、质量控制和 codec 适配 |
@@ -654,6 +652,39 @@ Control 通过 gRPC 双向流 `RunSession` 派发任务，Worker 使用任务里
 Control 结束流的发送方向后，Worker 发起退会并返回终止状态。SFU 移除了 Agent 时，Worker 也会结束流。
 Worker 进程退出时，活动 RPC 会话进入 `failed`。房主可在同一房间重新调用创建接口。Control 成功派发替代任务后清理旧会话，派发失败时保留旧会话及错误原因。
 
+#### Worker 生命周期、日志与测试
+
+目录 `service/AIService/` 保留 Agent Worker、语音会话管理和房间接入。旧模型编排和媒体帧接入服务已移除，
+旧的 `ai` 配置字段仍可读取以兼容已有配置。
+
+独立 Worker 在房间客户端和 gRPC 监听启动后进入 `Ready`。收到 `SIGINT` 或 `SIGTERM` 后进入
+`Draining`，先在本地停止接单，再向 Control 上报容量为零。已有会话最多等待 3 秒自然结束，
+其中包括上报所用时间，到期后取消剩余 RPC，最后停止房间客户端。
+
+Control 和 Worker 的结构化日志可用 `session_id` 关联派发、入房、离房和失败。Worker 也记录心跳状态变更、
+退出和转写转发失败。日志不写入入房凭证、音频或转写正文。上线时建议为每个进程设置独立的日志文件。
+例如为第一个 Worker 设置以下环境变量，并确保日志目录存在且服务账户可写。
+
+```text
+PACKETIA_LOG_MODE=file
+PACKETIA_LOG_FORMAT=json
+PACKETIA_LOG_LEVEL=info
+PACKETIA_LOG_FILE=/var/log/packetia/agent-worker-1.log
+```
+
+Control 可写入 `/var/log/packetia/control.log`。`both` 会同时写文件和控制台。独立 Worker 如果运行在容器中，
+需将文件所在目录挂载到宿主机。排障时下载当前和相邻的轮转文件，在两个进程的日志中搜索同一个 `session_id`。
+
+构建对应测试目标后，使用 CTest 运行 Worker 生命周期与转写测试。
+
+```sh
+ctest --test-dir build -R '^(AgentWorkerLifecycleTest|AgentTranscriptIntegrationTest)$' --output-on-failure
+```
+
+`VoiceAgentUnitTest` 覆盖 Control 的会话管理。`AgentWorkerRpcIntegrationTest` 和
+`AgentWorkerRegistryIntegrationTest` 通过 Python 启动 Control、SFU 和 Worker，
+验证独立进程入退房以及多 Worker 注册、容量和租约。完整集群测试还需要 SRTP 支持。
+
 #### 多 Worker 派发与建房自动启动
 
 在 Control JSON 中设置 `"voice_agent_worker_registry_enabled": true`。每个 `PacketiaAgentWorker` 使用各自的回环监听端口，
@@ -672,7 +703,8 @@ Worker 启动后每 2 秒向 Control 续租，6 秒无心跳时退出可派发�
 启动 Worker 时用 `PACKETIA_CUSTOMER_SUPPORT_ADDRESS` 指定客服进程的回环地址，例如 `127.0.0.1:50052`。
 Agent 入会后，调用 Worker 的 `SubmitTranscript`，携带 `x-packetia-agent-token`、`session_id`、正整数
 `turn_id` 和这一轮完整的 `text`。Worker 异步把请求发给客服进程，并将回复的 `text` 返回给调用方。
-每个会话一次处理一个请求，客服调用最长等待 5 秒。可以直接提交「我想查订单」联调文本链路。
+每个会话一次处理一个请求，客服调用最长等待 5 秒。手动提交时若会话正忙，立即返回
+`RESOURCE_EXHAUSTED`。可以直接提交「我想查订单」联调文本链路。
 
 #### 从房间音轨触发客服
 
@@ -694,8 +726,15 @@ Agent 入会后，调用 Worker 的 `SubmitTranscript`，携带 `x-packetia-agen
 
 房间里恰有一条其他参与者发布的未静音 Opus 音轨时，Worker 自动订阅，并发送单声道 Float32 PCM。
 没有唯一音轨时暂停识别。切换音轨或退会时关闭旧的 ASR 流。中间转写只留在识别链路，非空的最终转写携带
-`session_id` 和递增的 `turn_id` 进入客服业务。客服尚在处理上一轮时，Worker 丢弃新一轮并记录状态码。
-这条链路在客服进程收到整句且返回文本后结束，语音回复仍需要 TTS 和发布音轨。
+`session_id` 和递增的 `turn_id` 进入客服业务。
+
+每个会话可同时处理 1 句并按到达顺序暂存 3 句 ASR 最终转写。队列满时保留仍有效的排队句子。
+从收到整句起，排队和客服调用共用 5 秒。新句入队和上一轮处理结束时都会清理已过期的句子。客服调用失败后继续下一句，
+不自动重试。Worker 记录失败轮次和状态码，不记录转写内容。退房时取消正在处理的请求并清空等待队列。
+这条链路在客服进程返回文本后结束，语音回复仍需要 TTS 和发布音轨。
+
+启用 gRPC、libwebsockets 和测试后，运行 `ctest --test-dir build -R '^AgentTranscriptIntegrationTest$' --output-on-failure`
+可通过进程内 gRPC 客服验证排队、超时、会话隔离和退房取消，无需启动 SFU 或语音模型。
 
 #### 会话执行模型
 
@@ -830,7 +869,7 @@ Packetia 主程序构建通过，并确认动态库来自指定安装。配置�
 | --- | --- |
 | `packetia_processing_api` | 处理服务接口和公共类型，不链接处理后端 |
 | `packetia_recording_service` | 录制、封装和文件读取 |
-| `packetia_ai_service` | AI 编排和帧入口 |
+| `packetia_agent_worker` | Agent Worker 执行接口与本地实现 |
 | `packetia_conference_mix_service` | 混流服务和任务运行 |
 | `packetia_transcode_service` | 转码服务和任务运行 |
 | `packetia_local_processing` | 默认本地组件组装 |
@@ -842,7 +881,7 @@ FFmpeg 由使用它的目标声明，接口、AI 和混流目标不链接 FFmpeg
 根项目配置阶段仍检查系统依赖；按组件构建可以只编译该组件及其依赖。
 
 ```sh
-cmake --build build/dev --target packetia_ai_service --parallel
+cmake --build build/dev --target packetia_agent_worker --parallel
 cmake --build build/dev --target packetia_recording_service --parallel
 cmake --build build/dev --target packetia_conference_mix_service --parallel
 cmake --build build/dev --target packetia_transcode_service --parallel

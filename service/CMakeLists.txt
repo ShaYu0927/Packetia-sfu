@@ -15,7 +15,6 @@ add_subdirectory(meeting)
 add_library(service INTERFACE)
 target_link_libraries(service INTERFACE
     packetia_service_core
-    packetia_ai_service
     packetia_recording_service
     packetia_conference_mix_service
     packetia_transcode_service)

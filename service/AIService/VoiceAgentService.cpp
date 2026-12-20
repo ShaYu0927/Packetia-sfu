@@ -1,6 +1,7 @@
 #include "VoiceAgentService.h"
 #include "MeetingModule.h"
 #include "Coordinator.h"
+#include "logger.h"
 
 namespace service::ai
 {
@@ -100,9 +101,13 @@ AgentSession VoiceAgentService::CreateSessionOnAgent(const std::string& room, co
                     OnWorkerEvent(id, std::move(event));
                 });
             })) throw Failure(503, "agent_unavailable");
+            LOG_EVENT(BaseLogger::INFO, "agent_session_dispatched", "Agent session dispatched",
+                      {{"session_id", session.session_id}, {"room_id", room}});
         }
         catch (...)
         {
+            LOG_EVENT(BaseLogger::ERR, "agent_session_dispatch_failed", "Agent session dispatch failed",
+                      {{"session_id", session.session_id}, {"room_id", room}});
             sessions_.erase(inserted.first);
             throw;
         }
@@ -118,17 +123,28 @@ void VoiceAgentService::OnWorkerEvent(const std::string& session_id, AgentWorker
     auto& session = found->second;
     if (event.kind == AgentWorkerEvent::Kind::Stopped || session.state == AgentSessionState::Stopping)
     {
-        if (event.kind != AgentWorkerEvent::Kind::Joined) sessions_.erase(found);
+        if (event.kind != AgentWorkerEvent::Kind::Joined)
+        {
+            LOG_EVENT(BaseLogger::INFO, "agent_session_closed", "Agent session closed",
+                      {{"session_id", session_id}, {"room_id", session.room_id},
+                       {"worker_failed", event.kind == AgentWorkerEvent::Kind::Failed}});
+            sessions_.erase(found);
+        }
         return;
     }
     if (event.kind == AgentWorkerEvent::Kind::Joined)
     {
         session.participant_id = std::move(event.participant_id);
         session.state = AgentSessionState::Running;
+        LOG_EVENT(BaseLogger::INFO, "agent_session_running", "Agent joined room",
+                  {{"session_id", session_id}, {"room_id", session.room_id},
+                   {"participant_id", session.participant_id}});
         return;
     }
     session.error = std::move(event.error);
     session.state = AgentSessionState::Failed;
+    LOG_EVENT(BaseLogger::ERR, "agent_session_failed", "Agent session failed",
+              {{"session_id", session_id}, {"room_id", session.room_id}});
 }
 
 AgentSession VoiceAgentService::GetSession(const std::string& session, const std::string& owner) const
@@ -169,6 +185,8 @@ void VoiceAgentService::ReleaseSession(AgentSession& session)
     {
         options_.worker->StopSession(session.session_id);
         session.state = AgentSessionState::Stopping;
+        LOG_EVENT(BaseLogger::INFO, "agent_session_stopping", "Agent leave requested",
+                  {{"session_id", session.session_id}, {"room_id", session.room_id}});
     }
     else session.state = AgentSessionState::Stopped;
 }

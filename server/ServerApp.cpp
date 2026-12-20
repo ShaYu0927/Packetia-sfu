@@ -57,7 +57,6 @@ service::MediaProcessingServices CreateProcessingServices(
             throw std::invalid_argument(std::string("Expected a fresh media processing service: ") + name);
     };
     validate(processing.recording, service::ServiceType::Record, "recording");
-    validate(processing.ai, service::ServiceType::Ai, "AI");
     validate(processing.mix, service::ServiceType::ConferenceMix, "mix");
     validate(processing.transcode, service::ServiceType::Transcode, "transcode");
     if (!processing.mixed_frames || !processing.transcoded_frames ||
@@ -185,7 +184,6 @@ void ServerApp::AddMediaServices()
 {
     // Register disabled services too, so they can be enabled without restarting.
     launcher_.AddService(SERVICE_RECORD, processing_.recording, config_.recording_enabled);
-    launcher_.AddService(SERVICE_AI, processing_.ai, config_.ai_enabled);
     launcher_.AddService(SERVICE_CONFERENCE_MIX, processing_.mix, config_.conference_mix_enabled);
     // No transcode workers are allocated until a task is explicitly started.
     launcher_.AddService(SERVICE_TRANSCODE, processing_.transcode);
@@ -201,7 +199,6 @@ bool ServerApp::SetServiceEnabled(service::ServiceType type, bool enabled)
     case service::ServiceType::Transcode:
         return launcher_.SetEnabled(SERVICE_TRANSCODE, enabled);
     case service::ServiceType::Record: name = SERVICE_RECORD; feature = config::Feature::Recording; break;
-    case service::ServiceType::Ai: name = SERVICE_AI; feature = config::Feature::AI; break;
     case service::ServiceType::ConferenceMix:
         name = SERVICE_CONFERENCE_MIX; feature = config::Feature::ConferenceMix; break;
     default: return false;
@@ -219,7 +216,6 @@ bool ServerApp::ServiceEnabled(service::ServiceType type) const
     {
     case service::ServiceType::Transcode: return launcher_.IsEnabled(SERVICE_TRANSCODE);
     case service::ServiceType::Record: return settings->recording_enabled;
-    case service::ServiceType::Ai: return settings->ai_enabled;
     case service::ServiceType::ConferenceMix: return settings->conference_mix_enabled;
     default: return false;
     }

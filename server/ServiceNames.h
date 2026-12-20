@@ -9,7 +9,6 @@
 #define SERVICE_ACCOUNT   "AccountService"
 #define SERVICE_API       "ApiServer"
 #define SERVICE_RECORD    "RecordingService"
-#define SERVICE_AI        "AIService"
 #define SERVICE_CONFERENCE_MIX "ConferenceMixService"
 #define SERVICE_TRANSCODE "TranscodeService"
 #define SERVICE_RTSP      "RtspServer"

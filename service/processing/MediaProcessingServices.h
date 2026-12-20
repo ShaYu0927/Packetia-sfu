@@ -18,7 +18,6 @@ class IRecordingEventSink;
 struct MediaProcessingServices
 {
     std::shared_ptr<IRecordingService> recording;
-    std::shared_ptr<IService> ai;
     std::shared_ptr<mix::IConferenceMixService> mix;
     std::shared_ptr<transcode::ITranscodeService> transcode;
     std::shared_ptr<media::EncodedFrameRouter> mixed_frames;

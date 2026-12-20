@@ -46,10 +46,6 @@ add_executable(test_stream_services
     ${PACKETIA_SERVER_ROOT}/service/RecordService/RecordingService.cpp
     ${PACKETIA_SERVER_ROOT}/service/RecordService/RecordingDispatcher.cpp
     ${PACKETIA_SERVER_ROOT}/service/RecordService/RecordingSession.cpp
-    ${PACKETIA_SERVER_ROOT}/service/AIService/AIFrameIngress.cpp
-    ${PACKETIA_SERVER_ROOT}/service/AIService/AIService.cpp
-    ${PACKETIA_SERVER_ROOT}/service/AIService/AIOrchestrator.cpp
-    ${PACKETIA_SERVER_ROOT}/service/AIService/UnavailableModelProvider.cpp
     ${PACKETIA_SERVER_ROOT}/media/routing/EncodedFrameRouter.cpp
     ${PACKETIA_SERVER_ROOT}/utils/WorkerRegistry.cpp
     ${PACKETIA_SERVER_ROOT}/utils/ShardedWorkerPool.cpp
@@ -60,7 +56,6 @@ target_include_directories(test_stream_services PRIVATE
     ${PACKETIA_SERVER_ROOT}/media/core ${PACKETIA_SERVER_ROOT}/utils ${PACKETIA_SERVER_ROOT}/log)
 target_include_directories(test_stream_services PRIVATE
     ${PACKETIA_SERVER_ROOT}/service/core
-    ${PACKETIA_SERVER_ROOT}/service/AIService
     ${PACKETIA_SERVER_ROOT}/media/routing
     ${PACKETIA_SERVER_ROOT}/media/types
     ${PACKETIA_SERVER_ROOT}/Common/memory)

@@ -23,7 +23,7 @@ if(TARGET packetia_grpc)
     add_library(packetia_agent_rpc STATIC "${agent_source_dir}/GrpcAgentWorkerClient.cpp"
         "${agent_generated}/agent_worker.pb.cc" "${agent_generated}/agent_worker.grpc.pb.cc")
     target_include_directories(packetia_agent_rpc PUBLIC "${agent_generated}")
-    target_link_libraries(packetia_agent_rpc PUBLIC packetia_agent_worker_api packetia_grpc)
+    target_link_libraries(packetia_agent_rpc PUBLIC packetia_agent_worker_api packetia_grpc PRIVATE LOGGER)
 endif()
 
 if(TARGET packetia_libwebsockets)

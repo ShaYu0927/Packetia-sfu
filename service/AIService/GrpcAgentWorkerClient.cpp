@@ -1,4 +1,5 @@
 #include "GrpcAgentWorkerClient.h"
+#include "logger.h"
 #include "agent/AgentRpcConfig.h"
 #include "agent_worker.grpc.pb.h"
 #include <grpcpp/grpcpp.h>
@@ -21,8 +22,11 @@ class GrpcAgentWorkerClient final : public AgentWorkerRegistry
 
     struct Worker
     {
-        explicit Worker(const std::string& address)
-            : stub(rpc::AgentWorker::NewStub(grpc::CreateChannel(address, grpc::InsecureChannelCredentials()))) {}
+        explicit Worker(const std::string& target)
+            : address(target),
+              stub(rpc::AgentWorker::NewStub(grpc::CreateChannel(target, grpc::InsecureChannelCredentials()))) {}
+
+        const std::string address;
 
         const std::unique_ptr<rpc::AgentWorker::Stub> stub;
         Clock::time_point expires_at;
@@ -89,6 +93,10 @@ class GrpcAgentWorkerClient final : public AgentWorkerRegistry
 
         void OnDone(const grpc::Status& status) override
         {
+            LOG_EVENT(status.ok() ? BaseLogger::INFO : BaseLogger::ERR,
+                      "agent_worker_rpc_finished", "Agent session RPC finished",
+                      {{"session_id", request_.session_id()}, {"worker_address", worker_->address},
+                       {"grpc_status", static_cast<int>(status.error_code())}});
             if (status.ok()) handler_({Kind::Stopped, {}, {}});
             else
             {
@@ -166,6 +174,8 @@ public:
         auto session = std::make_unique<Session>(*this, worker, std::move(job), std::move(handler));
         const auto inserted = sessions_.emplace(id, std::move(session));
         ++worker->reserved;
+        LOG_EVENT(BaseLogger::INFO, "agent_worker_selected", "Selected Agent Worker",
+                  {{"session_id", id}, {"worker_address", worker->address}, {"reserved", worker->reserved}});
         inserted.first->second->Run();
         return true;
     }
@@ -179,6 +189,9 @@ public:
         if (!capacity && found == workers_.end()) return;
         auto worker = found == workers_.end() ?
             workers_.emplace(address, std::make_shared<Worker>(address)).first : found;
+        if (worker->second->capacity != capacity || worker->second->expires_at <= now)
+            LOG_EVENT(BaseLogger::INFO, "agent_worker_capacity", "Agent Worker capacity updated",
+                      {{"worker_address", address}, {"capacity", capacity}});
         worker->second->capacity = capacity;
         worker->second->expires_at = now + rpc_config::kWorkerLease;
     }
@@ -195,7 +208,11 @@ private:
     {
         for (auto it = workers_.begin(); it != workers_.end();)
             if (!it->second->reserved && it->second->expires_at <= now)
+            {
+                LOG_EVENT(BaseLogger::INFO, "agent_worker_lease_expired", "Agent Worker lease expired",
+                          {{"worker_address", it->first}});
                 it = workers_.erase(it);
+            }
             else
                 ++it;
     }
