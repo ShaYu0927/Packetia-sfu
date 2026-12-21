@@ -1,6 +1,5 @@
 #include "RecordingService.h"
 #include "AIService.h"
-#include "UnavailableModelProvider.h"
 #include <chrono>
 #include <condition_variable>
 #include <filesystem>
@@ -125,8 +124,16 @@ void AIPolicies() {
     initial.streams[{"alice", "camera"}].ai = true;
     auto settings = std::make_shared<config::ConfigStore>(initial);
     auto processor = std::make_shared<Processor>();
-    service::ai::AIService ai(std::make_shared<service::ai::UnavailableModelProvider>(), router, processor, 128, settings);
+    service::ai::AIService idle(router);
+    Check(idle.Init() && idle.Start(), "AI without a processor must allow startup");
+    Check(!idle.Health().healthy && router->Publish(Frame("alice")) == 0, "idle AI should not consume frames");
+    for (const auto& thread : utils::ThreadManager::Instance().Snapshot())
+        Check(thread.options.group != "ai", "idle AI should not start a thread");
+    idle.Stop();
+
+    service::ai::AIService ai(router, processor, 128, settings);
     Check(ai.Init() && ai.Start(), "AI startup");
+    Check(ai.Health().healthy, "configured frame ingress should be ready");
     size_t registered = 0;
     for (const auto& thread : utils::ThreadManager::Instance().Snapshot())
         if (thread.options.group == "ai" && thread.options.model == utils::ThreadModel::Dedicated) ++registered;

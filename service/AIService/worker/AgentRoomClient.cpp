@@ -1,9 +1,4 @@
 #include "WebSocketAgentRoomClient.h"
-#include "third/nlohmann/json.hpp"
-#ifdef PACKETIA_AGENT_ASR
-#include "AgentAsrStream.h"
-#include "AgentAudioReceiver.h"
-#endif
 #include <libwebsockets.h>
 #include <cstring>
 #include <deque>
@@ -36,13 +31,8 @@ struct Connection
     std::string address;
     std::string resource;
 
-#ifdef PACKETIA_AGENT_ASR
-    int asr_port = 0;
-    AgentTranscript transcript;
-    uint64_t turn_id = 0;
-    std::unique_ptr<AgentAudioReceiver> audio;
-    std::unique_ptr<AgentAsrStream> asr;
-    std::string asr_track;
+    AgentEntryPoint entry;
+    std::unique_ptr<AgentJobSession> session;
     std::optional<Json> media_request;
 
     int PumpMedia()
@@ -51,19 +41,10 @@ struct Connection
         {
             if (!media_request)
             {
-                media_request = audio->NextRequest();
+                media_request = session->NextRequest();
                 if (media_request) lws_callback_on_writable(socket);
             }
-            const auto track = audio->ActiveTrack();
-            if (track != asr_track)
-            {
-                asr.reset();
-                asr_track = track;
-                if (!track.empty())
-                    asr = std::make_unique<AgentAsrStream>(lws_get_context(socket), asr_port, *audio,
-                        [this](std::string text) { transcript(request.session_id, ++turn_id, std::move(text)); });
-            }
-            if (asr) asr->Pump();
+            session->Pump();
             lws_set_timer_usecs(socket, 20 * LWS_US_PER_MS);
             return 0;
         }
@@ -73,15 +54,10 @@ struct Connection
             return -1;
         }
     }
-#endif
-
     void CloseMedia()
     {
-#ifdef PACKETIA_AGENT_ASR
-        asr.reset();
-        audio.reset();
+        session.reset();
         media_request.reset();
-#endif
     }
 
     void Finish(EventKind kind, const char* error = "")
@@ -130,13 +106,11 @@ struct Connection
             state = State::Leaving;
         }
 
-#ifdef PACKETIA_AGENT_ASR
         else if (state == State::Joined && media_request)
         {
             body = std::move(*media_request);
             media_request.reset();
         }
-#endif
         else return 0;
         const auto payload = body.dump();
         std::vector<unsigned char> buffer(LWS_PRE + payload.size());
@@ -173,13 +147,11 @@ struct Connection
             return -1;
         }
 
-#ifdef PACKETIA_AGENT_ASR
-        if (state == State::Joined && audio)
+        if (state == State::Joined && session)
         {
-            audio->Receive(body);
+            session->Receive(body);
             return PumpMedia();
         }
-#endif
 
         if (state != State::Joining) return 0;
         if (type == "error")
@@ -199,17 +171,20 @@ struct Connection
         if (stop_requested) SendLeave();
         else
         {
+            const auto& id = participant->get_ref<const std::string&>();
+            if (entry)
+            {
+                session = entry({request.session_id, request.room_id, request.agent_id, id}, lws_get_context(socket));
+                if (!session)
+                {
+                    Finish(EventKind::Failed, "agent_session_init_failed");
+                    return -1;
+                }
+            }
             state = State::Joined;
             lws_set_timer_usecs(socket, LWS_SET_TIMER_USEC_CANCEL);
-            completion({EventKind::Joined, participant->get<std::string>(), {}});
-
-#ifdef PACKETIA_AGENT_ASR
-            if (asr_port)
-            {
-                audio = std::make_unique<AgentAudioReceiver>(participant->get<std::string>());
-                return PumpMedia();
-            }
-#endif
+            completion({EventKind::Joined, id, {}});
+            if (session) return PumpMedia();
         }
         return 0;
     }
@@ -232,10 +207,8 @@ int OnSocket(lws* socket, lws_callback_reasons reason, void*, void* data, std::s
         case LWS_CALLBACK_CLIENT_WRITEABLE: return connection->Write();
         case LWS_CALLBACK_CLIENT_RECEIVE: return connection->Receive(data, size);
         case LWS_CALLBACK_TIMER:
-#ifdef PACKETIA_AGENT_ASR
-            if (connection->state == Connection::State::Joined && connection->audio)
+            if (connection->state == Connection::State::Joined && connection->session)
                 return connection->PumpMedia();
-#endif
             connection->Finish(EventKind::Failed, connection->stop_requested ? "agent_leave_timeout" : "agent_join_timeout");
             return -1;
         case LWS_CALLBACK_CLIENT_CONNECTION_ERROR:
@@ -258,21 +231,14 @@ int OnSocket(lws* socket, lws_callback_reasons reason, void*, void* data, std::s
     }
 }
 
-const lws_protocols kProtocols[] = {
-    {kRoomProtocol, OnSocket, 0, 0, 0, nullptr, 0},
-#ifdef PACKETIA_AGENT_ASR
-    {"packetia-asr", AgentAsrStream::OnSocket, 0, 0, 0, nullptr, 0},
-#endif
-    {}
-};
-
 class WebSocketAgentRoomClient final : public AgentRoomClient
 {
 public:
-#ifdef PACKETIA_AGENT_ASR
-    WebSocketAgentRoomClient(int asr_port = 0, AgentTranscript transcript = {})
-        : asr_port_(asr_port), transcript_(std::move(transcript)) {}
-#endif
+    WebSocketAgentRoomClient(AgentEntryPoint entry, const lws_protocols* protocol)
+        : entry_(std::move(entry))
+    {
+        if (protocol) protocols_[1] = *protocol;
+    }
     ~WebSocketAgentRoomClient() override { Stop(); }
 
     bool Start() override
@@ -280,7 +246,7 @@ public:
         if (thread_.joinable()) return false;
         lws_context_creation_info info{};
         info.port = CONTEXT_PORT_NO_LISTEN;
-        info.protocols = kProtocols;
+        info.protocols = protocols_;
         info.options = LWS_SERVER_OPTION_DO_SSL_GLOBAL_INIT;
         context_ = lws_create_context(&info);
         if (!context_) return false;
@@ -319,10 +285,7 @@ public:
             auto connection = std::make_unique<Connection>();
             connection->request = std::move(request);
             connection->completion = std::move(completion);
-#ifdef PACKETIA_AGENT_ASR
-            connection->asr_port = asr_port_;
-            connection->transcript = transcript_;
-#endif
+            connection->entry = entry_;
             const auto key = connection->request.session_id;
             const auto inserted = connections_.try_emplace(key, std::move(connection));
             if (inserted.second) Connect(*inserted.first->second);
@@ -452,22 +415,13 @@ private:
     std::deque<Command> pending_;
     std::unordered_map<std::string, std::unique_ptr<Connection>> connections_;
     std::thread thread_;
-#ifdef PACKETIA_AGENT_ASR
-    const int asr_port_;
-    const AgentTranscript transcript_;
-#endif
+    const AgentEntryPoint entry_;
+    lws_protocols protocols_[3]{{kRoomProtocol, OnSocket, 0, 0, 0, nullptr, 0}, {}, {}};
 };
 }
 
-std::shared_ptr<AgentRoomClient> MakeAgentRoomClient()
+std::shared_ptr<AgentRoomClient> MakeAgentRoomClient(AgentEntryPoint entry, const lws_protocols* protocol)
 {
-    return std::make_shared<WebSocketAgentRoomClient>();
+    return std::make_shared<WebSocketAgentRoomClient>(std::move(entry), protocol);
 }
-
-#ifdef PACKETIA_AGENT_ASR
-std::shared_ptr<AgentRoomClient> MakeAgentRoomClient(int asr_port, AgentTranscript transcript)
-{
-    return std::make_shared<WebSocketAgentRoomClient>(asr_port, std::move(transcript));
-}
-#endif
 }

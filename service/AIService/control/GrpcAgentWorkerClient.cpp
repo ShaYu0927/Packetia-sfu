@@ -1,5 +1,5 @@
 #include "GrpcAgentWorkerClient.h"
-#include "agent/AgentRpcConfig.h"
+#include "AgentRpcConfig.h"
 #include "agent_worker.grpc.pb.h"
 #include <grpcpp/grpcpp.h>
 #include <chrono>

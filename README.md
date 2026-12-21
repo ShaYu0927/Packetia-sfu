@@ -34,7 +34,7 @@
 | 录制 | H264/AAC fMP4 切片直接落盘、逐流启停、房间按需录制与文件路径返回 | 浏览器 Opus 音轨暂不参与录制，会议合成需要接入混流后端 |
 | 视频转码 | FFmpeg 软件编解码，支持 H264/H265/VP8/VP9/AV1，一次解码生成多档输出 | 依赖本机 FFmpeg 实现；尚无远程任务 API、派生流 RTP 输出与浏览器播放闭环 |
 | 混流 | 输入配置、任务生命周期、有界队列及输出接口 | 实际拼画面、混音和编解码后端需要实现 `IMixBackend` |
-| AI | 模型提供者接口、请求编排与帧处理入口 | 默认提供者未配置模型，不会执行实际推理 |
+| AI | 按流筛选编码帧，支持注入帧处理器 | 默认未配置帧处理器，不订阅媒体帧或启动处理线程 |
 | 语音 Agent | Control 管理会话和房主权限，独立 Worker 经 gRPC 接收任务，支持 WebSocket 入退房、Opus 订阅、外接 ASR 和文本客服 | 音频识别要求房间内恰有一条符合条件的 Opus 音轨，语音回复需接入 TTS 和音轨发布 |
 | 控制面 | 账号与会话、房间管理、节点注册与心跳、房间分配、JWT 准入 | 单控制服务与 SQLite；同一房间固定一个 SFU，尚无跨节点媒体分发和节点故障迁移 |
 | 监控 | HTTP 指标快照、Worker、发送队列与进程资源指标 | AI、混流和转码自有队列的指标尚未统一覆盖 |
@@ -75,7 +75,7 @@ RTP 接收 / 解包 → 完整编码帧 → EncodedFrameRouter
 | `service/meeting/`、`service/Cluster/` | 会议业务、节点租约和房间调度 |
 | `service/processing/` | 处理组件接口集合、工厂类型和默认本地组装 |
 | `service/RecordService/` | 逐流录制、fMP4 封装与切片完成通知 |
-| `service/AIService/` | 模型接口、AI 编排、帧入口和语音 Agent 会话框架 |
+| `service/AIService/` | 单进程帧处理入口，以及语音 Agent 的调度、Worker、会话与 RPC 协议 |
 | `service/ConferenceMixService/` | 混流任务和后端接口 |
 | `service/TranscodeService/` | 转码任务、队列和运行时 |
 | `media/` | 媒体类型、流与轨道、帧路由、端点、质量控制和 codec 适配 |
@@ -515,7 +515,7 @@ H.264 下行发送在 RTP 包上保留帧边界，`SendSideController` 用发送
 ### 2026-12-07 动态发布轨道、Agent 派发与集群日志
 
 - WebRTC 客户端可发送 `type: "offer"`、现有发布 `session_id` 与新 SDP，在原发布会话里新增、停用或恢复轨道。SDP 提交后按 MID 同步 Endpoint、媒体注册表与房间发布表，保留仍有效的轨道索引和订阅。房间用 `tracks_changed` 推送新列表。订阅轨道集合通过新订阅会话更新。[发布重协商](server/signaling/RoomSignalHandler.cpp) · [媒体注册表](media/core/MediaStreamRegistry.cpp)
-- Control 支持多个回环 gRPC Agent Worker。Worker 定期注册容量和续租，Control 按槽位占用比例派发。创建房间可传 `auto_start_agent`。Worker 退出后房主可以为原房间重试，Control 受理替代派发后清理旧会话，派发失败时保留旧错误。Worker 构建也覆盖纯信令模式。[Worker 配置](#多-worker-派发与建房自动启动) · [会话重试](service/AIService/VoiceAgentService.cpp)
+- Control 支持多个回环 gRPC Agent Worker。Worker 定期注册容量和续租，Control 按槽位占用比例派发。创建房间可传 `auto_start_agent`。Worker 退出后房主可以为原房间重试，Control 受理替代派发后清理旧会话，派发失败时保留旧错误。Worker 构建也覆盖纯信令模式。[Worker 配置](#多-worker-派发与建房自动启动) · [会话重试](service/AIService/control/VoiceAgentService.cpp)
 - Control 与 SFU 增加结构化的房间、成员、重连、轨道及媒体会话日志。使用 `room_id` 和 `assignment_id` 可以关联入房分配与 SFU 成员记录。公网部署支持将进程日志映射到宿主机，按启动时间命名文件。[日志配置](#日志)
 - 下行 `Tick()` 按传输索引遍历各自的订阅，取消订阅时清理对应分组。RTP 扇出把共享包放进 `WorkJob::payload`，让媒体 Worker 的字节预算计入实际载荷，并沿用上游延迟采样时间。TWCC 中同一份报告的普通媒体包共用缺包确认窗口，迟到回执归入首次报告缺包的窗口。完整的丢包报告对带宽估算的接入仍待补齐。[下行管理](media/endpoint/DownlinkTrackManager.cpp) · [RTP 扇出](media/endpoint/SfuEndpoint.cpp) · [TWCC 窗口](media/quality/SendSideController.cpp)
 - SIP 已拆出异步来电事件和应答命令，支持 TCP 入站 `INVITE` 的重复请求、取消、失败响应 ACK 和超时。默认应用拒绝来电并返回 `501`。接听成功和 SIP ↔ WebRTC 媒体桥接属于后续开发。[SIP 应用接口](protocol/sip/SipApplication.h) · [入站事务](protocol/sip/SipSession.cpp)
@@ -643,6 +643,19 @@ Worker 的 WebSocket 客户端使用 `packetia` 子协议连接该 SFU 并发送
 `packetia_agent_worker` 接收一个 `AgentRoomClient` 实现。外部 CMake 工程可通过 `add_subdirectory`
 引入 `service/AIService/agent`，链接 `packetia_agent_worker` 后使用 `MakeLocalAgentWorker` 注入自己的房间客户端。
 
+#### Worker 任务入口
+
+Control 负责派发和记录任务状态。Worker 收到 SFU 的 `joined` 并校验房间、身份后，才会调用
+[`AgentEntryPoint`](service/AIService/worker/WebSocketAgentRoomClient.h)。入口接收 `AgentJobContext` 和当前 WebSocket
+事件循环的 `lws_context*`。任务上下文只包含会话、房间、Agent 及参会者 ID。入房令牌由信令层处理。
+
+每个任务单独创建一个 [`AgentJobSession`](service/AIService/agent/AgentJobSession.h)。它通过
+`Receive` 接收房间事件，通过 `NextRequest` 提交信令，通过 `Pump` 推进处理。回调在房间事件循环上执行，
+耗时操作应异步提交。退房、断线和任务失败都会释放会话。未提供入口的 `MakeAgentRoomClient()` 只处理入退房。
+
+独立 Worker 可通过 `MakeVoiceAgentRoomClient` 注册[语音会话](service/AIService/agent/VoiceAgentSession.cpp)。
+每个会话独立管理音轨、ASR 流和转写轮次。语音依赖由 `packetia_agent_voice` 引入，Control 无需链接这部分实现。
+
 #### 独立 Agent Worker
 
 配置 CMake 时启用 `-DPACKETIA_WITH_GRPC=ON -DPACKETIA_WITH_LIBWEBSOCKETS=ON`，构建
@@ -669,7 +682,7 @@ Worker 启动后每 2 秒向 Control 续租，6 秒无心跳时退出可派发�
 
 #### 提交客服文本
 
-独立客服进程实现 `agent_worker.proto` 中的 `CustomerSupport.HandleCustomerMessage`。
+独立客服进程实现 [agent_worker.proto](service/AIService/proto/agent_worker.proto) 中的 `CustomerSupport.HandleCustomerMessage`。
 启动 Worker 时用 `PACKETIA_CUSTOMER_SUPPORT_ADDRESS` 指定客服进程的回环地址，例如 `127.0.0.1:50052`。
 Agent 入会后，调用 Worker 的 `SubmitTranscript`，携带 `x-packetia-agent-token`、`session_id`、正整数
 `turn_id` 和这一轮完整的 `text`。Worker 异步把请求发给客服进程，并将回复的 `text` 返回给调用方。

@@ -1,7 +1,6 @@
 #ifndef _AI_SERVICE_H_
 #define _AI_SERVICE_H_
 
-#include "AIOrchestrator.h"
 #include "AIFrameIngress.h"
 #include "IService.h"
 
@@ -16,8 +15,7 @@ namespace ai
 class AIService final : public IService
 {
 public:
-    explicit AIService(std::shared_ptr<IModelProvider> provider,
-                       std::shared_ptr<media::EncodedFrameRouter> frame_router,
+    explicit AIService(std::shared_ptr<media::EncodedFrameRouter> frame_router,
                        std::shared_ptr<IAIFrameProcessor> frame_processor = nullptr,
                        size_t frame_queue_size = 128,
                        std::shared_ptr<const config::ConfigStore> config = {});
@@ -31,16 +29,11 @@ public:
     ServiceState State() const override;
     ServiceHealth Health() const override;
 
-    AIRequestHandle Submit(AIRequest request,
-                           IModelProvider::ChunkCallback on_chunk,
-                           IModelProvider::CompleteCallback on_complete);
-    bool Cancel(AIRequestHandle handle);
     AIFrameIngressStats FrameStats() const;
 
 private:
     std::atomic<ServiceState> state_{ServiceState::Created};
     std::atomic<int> error_code_{0};
-    AIOrchestrator orchestrator_;
     std::shared_ptr<AIFrameIngress> frame_ingress_;
 };
 

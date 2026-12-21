@@ -9,7 +9,7 @@
 #include "AgentController.h"
 #ifdef PACKETIA_AGENT_RPC
 #include "GrpcAgentWorkerClient.h"
-#include "agent/AgentRpcConfig.h"
+#include "AgentRpcConfig.h"
 #include "ControlApiUtil.h"
 #endif
 #include "LocalAgentWorker.h"

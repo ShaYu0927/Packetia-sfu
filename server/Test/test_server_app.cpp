@@ -111,7 +111,8 @@ TEST(MediaProcessingServicesTest, CanControlAndDrainLocalServicesWithoutNetworkS
     for (int cycle = 0; cycle != 2; ++cycle)
     {
         ASSERT_TRUE(lifecycle.StartAll());
-        EXPECT_EQ(input->GetStats().active_subscriptions, 2u); // Recording and AI.
+        EXPECT_EQ(processing.ai->State(), service::ServiceState::Running);
+        EXPECT_EQ(input->GetStats().active_subscriptions, 1u); // Only recording has a frame consumer.
         EXPECT_EQ(processing.mix->State(), service::ServiceState::Running);
         EXPECT_EQ(processing.transcode->State(), service::ServiceState::Running);
         ASSERT_TRUE(processing.recording->StopRecording(stream));

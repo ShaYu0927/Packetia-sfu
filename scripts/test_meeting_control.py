@@ -240,7 +240,8 @@ class BrowserMedia:
             self.log.close()
 
 
-def run(control, sfu, media_node=None, media_report=None, agent_worker=None, agent_worker_registry=False):
+def run(control, sfu, media_node=None, media_report=None, agent_worker=None, agent_worker_registry=False,
+        agent_voice=False):
     processes, clients = [], []
     browser = None
     report = {'passed': False, 'source': 'browser-getStats', 'phases': []}
@@ -264,6 +265,9 @@ def run(control, sfu, media_node=None, media_report=None, agent_worker=None, age
                 worker_address = f'127.0.0.1:{port()}'
                 config['voice_agent_worker_address'] = worker_address
                 env['PACKETIA_AGENT_RPC_TOKEN'] = secrets.token_hex(32)
+                # No audio is published during this job. Exercise voice session setup without a model.
+                env['PACKETIA_AGENT_ASR_ADDRESS'] = f'127.0.0.1:{port()}' if agent_voice else ''
+                env['PACKETIA_CUSTOMER_SUPPORT_ADDRESS'] = f'127.0.0.1:{port()}' if agent_voice else ''
                 worker = Process(agent_worker, 'agent-worker', {}, directory, env, worker_address=worker_address)
                 processes.append(worker)
             processes.insert(0, Process(control, 'control', config, directory, env))
@@ -348,8 +352,9 @@ def run(control, sfu, media_node=None, media_report=None, agent_worker=None, age
             agent_session = {'session_id': agent['session_id']}
             agent_member = manage(rooms[0], 'participant', {'participant_id': agent['participant_id']})['participant']
             check(agent_member['subject_id'] == agent['agent_id'] and
-                not agent_member['permissions']['can_publish'] and not agent_member['permissions']['can_subscribe'],
-                'SFU participant did not have the agent identity and signaling-only grant')
+                not agent_member['permissions']['can_publish'] and
+                agent_member['permissions']['can_subscribe'] is agent_voice,
+                'SFU participant did not have the expected Agent identity and media grant')
             first_page = manage(rooms[0], 'participants', {'limit': 1})
             continuation = {'limit': 1, 'revision': first_page['revision'], 'cursor': first_page['next_cursor']}
             second_page = manage(rooms[0], 'participants', continuation)
@@ -677,6 +682,7 @@ if __name__ == '__main__':
     parser.add_argument('--control', required=True)
     parser.add_argument('--sfu', required=True)
     parser.add_argument('--agent-worker', help='Use a separate gRPC Agent Worker process')
+    parser.add_argument('--agent-voice', action='store_true', help='Start a voice job without publishing audio')
     parser.add_argument('--agent-worker-registry', action='store_true', help='Verify dispatch to registered Workers')
     parser.add_argument('--media-node', help='Node.js executable; enable the optional Playwright audio/video check')
     parser.add_argument('--media-report', help='Write browser counters without credentials or SDP (requires --media-node)')
@@ -685,4 +691,7 @@ if __name__ == '__main__':
         parser.error('--media-report requires --media-node')
     if args.agent_worker_registry and not args.agent_worker:
         parser.error('--agent-worker-registry requires --agent-worker')
-    run(args.control, args.sfu, args.media_node, args.media_report, args.agent_worker, args.agent_worker_registry)
+    if args.agent_voice and (not args.agent_worker or args.agent_worker_registry or args.media_node):
+        parser.error('--agent-voice requires a fixed Worker without browser media')
+    run(args.control, args.sfu, args.media_node, args.media_report, args.agent_worker, args.agent_worker_registry,
+        args.agent_voice)

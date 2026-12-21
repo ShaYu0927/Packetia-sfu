@@ -48,8 +48,6 @@ add_executable(test_stream_services
     ${PACKETIA_SERVER_ROOT}/service/RecordService/RecordingSession.cpp
     ${PACKETIA_SERVER_ROOT}/service/AIService/AIFrameIngress.cpp
     ${PACKETIA_SERVER_ROOT}/service/AIService/AIService.cpp
-    ${PACKETIA_SERVER_ROOT}/service/AIService/AIOrchestrator.cpp
-    ${PACKETIA_SERVER_ROOT}/service/AIService/UnavailableModelProvider.cpp
     ${PACKETIA_SERVER_ROOT}/media/routing/EncodedFrameRouter.cpp
     ${PACKETIA_SERVER_ROOT}/utils/WorkerRegistry.cpp
     ${PACKETIA_SERVER_ROOT}/utils/ShardedWorkerPool.cpp
