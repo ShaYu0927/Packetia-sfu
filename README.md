@@ -900,6 +900,17 @@ cmake --build build/dev --parallel
 PACKETIA_LOG_MODE=console ctest --test-dir build/dev --output-on-failure
 ```
 
+单独运行 [WebRTC 协商与 RTP 测试](network/Test/test_srs_webrtc.cpp)（配置时开启 `BUILD_TESTING`）：
+
+```sh
+cmake --build build/dev --target test_srs_webrtc --parallel
+ctest --test-dir build/dev -L '^srs$' --output-on-failure
+```
+
+用例参考 [SRS v7.0-r0 的 WebRTC 发布和播放场景](https://github.com/ossrs/srs/blob/v7.0-r0/trunk/src/utest/srs_utest_workflow_rtc_conn.cpp)，运行时无需 SRS。
+用例向 Packetia 的 `WebRtcSession` 显式传入能力，检查源编码约束、协商失败回滚、上下行独立 PT 和 SSRC，以及 BUNDLE 音视频分流。
+未指定源编码时只测试 Offer 顺序。传输、DTLS 和 SRTP 使用测试替身，覆盖范围不含房间预订阅、编解码、真实加密或端到端转发。
+
 本次模块拆分的相关回归入口：
 
 ```sh

@@ -77,6 +77,11 @@ target_link_libraries(test_webrtc_session PRIVATE WebRtc Interleaved)
 add_test(NAME test_webrtc_session COMMAND test_webrtc_session)
 set_tests_properties(test_webrtc_session PROPERTIES TIMEOUT 30)
 
+add_executable(test_srs_webrtc test_srs_webrtc.cpp)
+target_link_libraries(test_srs_webrtc PRIVATE WebRtc Interleaved GTest::gtest_main)
+add_test(NAME test_srs_webrtc COMMAND test_srs_webrtc)
+set_tests_properties(test_srs_webrtc PROPERTIES TIMEOUT 30 LABELS "srs;webrtc")
+
 if(PACKETIA_SRTP_AVAILABLE)
     add_executable(test_webrtc_crypto test_webrtc_crypto.cpp)
     target_link_libraries(test_webrtc_crypto PRIVATE WebRtc)
