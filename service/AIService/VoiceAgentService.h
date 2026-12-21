@@ -60,6 +60,7 @@ public:
 
     AgentSession CreateSession(const std::string& room, const std::string& owner);
     AgentSession GetSession(const std::string& session, const std::string& owner) const;
+    AgentSession GetSessionByRoom(const std::string& room, const std::string& owner) const;
     AgentSession StopSession(const std::string& session, const std::string& owner);
 
 protected:
@@ -70,6 +71,7 @@ protected:
 
 private:
     void RequireReady() const;
+    const AgentSession* FindRoomSession(const std::string& room) const;
     AgentSession& RequireSession(const std::string& session, const std::string& owner);
     AgentSession CreateSessionOnAgent(const std::string& room, const std::string& owner);
     void ReleaseAllSessions();

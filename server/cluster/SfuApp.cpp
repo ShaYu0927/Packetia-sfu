@@ -11,6 +11,10 @@
 #include "ApiResponse.h"
 #include "HttpServer.h"
 #include "MonitorService.h"
+#include "ConfigStore.h"
+#include "EncodedFrameRouter.h"
+#include "RecordingService.h"
+#include "RoomRecordingManager.h"
 
 namespace server::cluster
 {
@@ -20,6 +24,7 @@ struct SfuApp::Impl
     std::shared_ptr<service::MonitorService> monitor = std::make_shared<service::MonitorService>(metrics_context.Registry());
     EventLoop loop{3};
     WorkerRegistry workers;
+    std::shared_ptr<service::RecordingService> recording;
     std::shared_ptr<WebRtcService> rtc;
     std::shared_ptr<service::cluster::NodeLease> lease;
     std::unique_ptr<NodeClient> client;
@@ -28,7 +33,8 @@ struct SfuApp::Impl
     {
         const auto json = ReadConfig(path, {"node_id", "control_url", "signaling_url", "max_rooms",
             "listen_ip", "public_ip", "websocket_port", "udp_port", "max_participants",
-            "metrics_http_port", "metrics_listen_ip", "management_url", "internal_listen_ip", "internal_http_port"});
+            "metrics_http_port", "metrics_listen_ip", "management_url", "internal_listen_ip", "internal_http_port",
+            "recording_directory"});
         if (json.contains("metrics_http_port"))
         {
             protocol::http::HttpServerOptions http;
@@ -59,11 +65,20 @@ struct SfuApp::Impl
         config.webrtc.api_keys.emplace(JwtIssuer(), JwtSecret());
         config.websocket_port = Port(json, "websocket_port");
         config.udp_port = Port(json, "udp_port");
-        config.recording_enabled = config.ai_enabled = config.conference_mix_enabled = false;
+        config.recording_enabled = true;
+        config.ai_enabled = config.conference_mix_enabled = false;
+        config.stream_defaults.recording = false;
+        config.recording.directory = json.value("recording_directory", config.recording.directory);
         config.Validate();
+        const auto frames = std::make_shared<media::EncodedFrameRouter>();
+        const auto settings = std::make_shared<config::ConfigStore>(config);
+        const auto room_recording = std::make_shared<service::RoomRecordingManager>(settings, nullptr);
+        recording = std::make_shared<service::RecordingService>(frames, config.recording, room_recording, settings);
+        room_recording->AttachRecorder(recording);
+
         lease = std::make_shared<service::cluster::NodeLease>(node.id, node.instance);
-        rtc = std::make_shared<WebRtcService>(&loop, std::move(config), nullptr,
-            [lease = lease](const service::auth::AuthContext& context) { return lease->Allows(context); });
+        rtc = std::make_shared<WebRtcService>(&loop, std::move(config), frames,
+            [lease = lease](const service::auth::AuthContext& context) { return lease->Allows(context); }, room_recording);
         const auto credential = Env("PACKETIA_NODE_SECRET", 32);
         if (!node.management_url.empty())
         {
@@ -94,6 +109,7 @@ struct SfuApp::Impl
         if (metrics_api) metrics_api->Stop();
         if (client) client->Stop();
         if (rtc) rtc->Stop();
+        if (recording) recording->Stop();
         workers.Stop();
         loop.Stop();
         monitor->Stop();
@@ -106,7 +122,8 @@ SfuApp::~SfuApp() { Stop(); }
 bool SfuApp::Start()
 {
     if (!impl_->metrics_context.Activate() || !impl_->monitor->Init() || !impl_->monitor->Start() || !impl_->loop.Start() ||
-        impl_->workers.Start() != 0 || !impl_->rtc->Start() || (impl_->control_api && !impl_->control_api->Start()) || !impl_->client->Start() ||
+        impl_->workers.Start() != 0 || !impl_->recording->Init() || !impl_->recording->Start() || !impl_->rtc->Start() ||
+        (impl_->control_api && !impl_->control_api->Start()) || !impl_->client->Start() ||
         (impl_->metrics_api && !impl_->metrics_api->Start()))
     {
         Stop();

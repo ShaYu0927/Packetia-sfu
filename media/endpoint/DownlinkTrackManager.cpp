@@ -537,8 +537,7 @@ void DownlinkTrackManager::Probe(TransportGroup& group, const DownlinkBandwidthB
     SendProbePadding(group, now_ms);
 }
 
-bool DownlinkTrackManager::TryStartProbe(TransportGroup& group, const DownlinkBandwidthBudget& budget,
-    const std::vector<DownlinkDemand>& demands, uint64_t now_ms)
+bool DownlinkTrackManager::TryStartProbe(TransportGroup& group, const DownlinkBandwidthBudget& budget, const std::vector<DownlinkDemand>& demands, uint64_t now_ms)
 {
     const DownlinkDemand* candidate = nullptr;
     uint64_t active_bps = 0;
@@ -554,6 +553,8 @@ bool DownlinkTrackManager::TryStartProbe(TransportGroup& group, const DownlinkBa
         const auto& route = subscriptions_.at(demand.id);
         if (!demand.eligible || route->bandwidth_state.load() != DownlinkBandwidthState::Paused ||
             !route->bandwidth_policy.enabled || !parameters_.at(demand.id).config.transport_cc_extension_id) continue;
+
+        /* 计算最低预算 */
         const auto required = group.allocator.RequiredBudgetToResume(active_bps, demand.required_bps);
         if (!required || *required > budget.max_bps) continue;
         if (!candidate || demand.priority > candidate->priority || (demand.priority == candidate->priority && demand.id < candidate->id))

@@ -211,6 +211,10 @@ bool ProbeController::CanStartRecoveryProbe(const ProbeContext& context) const
     }
 
     const auto now_ms = context.request.now_ms;
+    const auto is_fresh = [now_ms](std::optional<uint64_t> at_ms)
+    {
+        return at_ms && now_ms >= *at_ms && now_ms - *at_ms <= kEstimateFreshnessMs;
+    };
     const auto signal_ms = *recovery_signal_ms_;
     if(now_ms < signal_ms || now_ms - signal_ms > kEstimateFreshnessMs)
     {
@@ -218,11 +222,15 @@ bool ProbeController::CanStartRecoveryProbe(const ProbeContext& context) const
     }
 
     const auto& estimate = context.bandwidth_estimate;
-    if(!estimate || !estimate->estimate_valid)
-    {
+    if (!estimate || !estimate->estimate_valid ||
+        estimate->usage != BandwidthUsage::kNormal ||
+        IsCongested(*estimate) || !is_fresh(context.bandwidth_estimate_time_ms))
         return false;
-    }
-    return true;
+
+    constexpr uint64_t kStableFeedbackMs = 300;
+    const bool trend_recovered = is_fresh(recovery_signal_ms_);
+
+    return trend_recovered;
 }
 
 bool ProbeController::CanContinueRecovery(const ProbeContext& context) const

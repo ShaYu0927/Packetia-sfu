@@ -13,11 +13,11 @@ struct AVFormatContext;
 struct AVPacket;
 struct AVIOContext;
 
-namespace service {
+namespace service
+{
 
-// Container muxing only. The writer owns an already-open random-access file;
-// all methods and file callbacks stay on the assigned recording worker.
-class Mp4Writer 
+
+class Mp4Writer
 {
 public:
     ~Mp4Writer();

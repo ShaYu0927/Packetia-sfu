@@ -65,12 +65,10 @@ AgentSession VoiceAgentService::CreateSessionOnAgent(const std::string& room, co
     meetings_->RequireRoomOwner(room, owner);
     if (!options_.enabled) throw Failure(503, "agent_disabled");
     std::string failed_session_id;
-    for (const auto& entry : sessions_)
+    if (const auto* existing = FindRoomSession(room))
     {
-        if (entry.second.room_id != room) continue;
-        if (entry.second.state != AgentSessionState::Failed) throw Failure(409, "agent_already_exists");
-        failed_session_id = entry.first;
-        break;
+        if (existing->state != AgentSessionState::Failed) throw Failure(409, "agent_already_exists");
+        failed_session_id = existing->session_id;
     }
     if (failed_session_id.empty() && sessions_.size() >= options_.max_sessions)
         throw Failure(409, "agent_capacity_reached");
@@ -141,6 +139,23 @@ AgentSession VoiceAgentService::GetSession(const std::string& session, const std
             throw Failure(404, "agent_not_found");
         return found->second;
     }).get();
+}
+
+AgentSession VoiceAgentService::GetSessionByRoom(const std::string& room, const std::string& owner) const
+{
+    RequireReady();
+    return executor_.Submit([this, room, owner] {
+        const auto* found = FindRoomSession(room);
+        if (!found || found->owner_id != owner) throw Failure(404, "agent_not_found");
+        return *found;
+    }).get();
+}
+
+const AgentSession* VoiceAgentService::FindRoomSession(const std::string& room) const
+{
+    for (const auto& entry : sessions_)
+        if (entry.second.room_id == room) return &entry.second;
+    return nullptr;
 }
 
 AgentSession& VoiceAgentService::RequireSession(const std::string& session, const std::string& owner)

@@ -58,7 +58,12 @@ Response AgentController::Create(const ApiRequest& request) const
 Response AgentController::Get(const ApiRequest& request) const
 {
     const auto owner = ResolveOwner(request);
-    Fields(request.json, {"session_id"});
+    Fields(request.json, {"session_id", "room_id"});
+    const bool by_session = request.json.contains("session_id");
+    const bool by_room = request.json.contains("room_id");
+    if (by_session == by_room) throw Failure(400, "invalid_request");
+    if (by_room)
+        return JsonResponse(200, Describe(agents_->GetSessionByRoom(String(request.json, "room_id"), owner)));
     return JsonResponse(200, Describe(agents_->GetSession(String(request.json, "session_id"), owner)));
 }
 

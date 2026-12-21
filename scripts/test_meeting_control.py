@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import secrets
 import select
+import shutil
 import signal
 import socket
 import struct
@@ -278,7 +279,7 @@ def run(control, sfu, media_node=None, media_report=None, agent_worker=None, age
                     'websocket_port': ws, 'udp_port': udp, 'control_url': internal,
                     'signaling_url': f'ws://127.0.0.1:{ws}/webrtc', 'max_rooms': 4 if agent_worker_registry else 1, 'max_participants': 16,
                     'management_url': f'http://127.0.0.1:{management}', 'internal_listen_ip': '127.0.0.1',
-                    'internal_http_port': management}
+                    'internal_http_port': management, 'recording_directory': str(directory / name / 'recordings')}
                 child = Process(sfu, name, node, directory, dict(env, PACKETIA_NODE_SECRET=credentials[name]))
                 processes.append(child)
                 nodes[name] = (node, child)
@@ -319,6 +320,13 @@ def run(control, sfu, media_node=None, media_report=None, agent_worker=None, age
             member, joined = connect(bob_admission)
             check(joined['type'] == 'joined', 'member join failed')
             post(public, agent_path, {'room_id': rooms[0]}, bob_token, 403)
+            recording_target = {'publisher_id': joined['participant_id']}
+            manage(rooms[0], 'recordings/start', recording_target, 401, token='')
+            manage(rooms[0], 'recordings/start', recording_target, 403, token=bob_token)
+            inactive = manage(rooms[0], 'recordings/start', recording_target, 409)
+            check(inactive.get('code') == 'publication_not_active', 'recording accepted an inactive publication')
+            missing = manage(rooms[0], 'recordings/start', {'publisher_id': 'missing'}, 404)
+            check(missing.get('code') == 'participant_not_found', 'recording did not reject an unknown publisher')
 
             def start_agent(room):
                 created = post(public, agent_path, {'room_id': room}, owner_token, 201)
@@ -443,6 +451,11 @@ def run(control, sfu, media_node=None, media_report=None, agent_worker=None, age
                 baseline = browser.request('start', publisher=admit(rooms[2], media_owner['session_token']),
                     viewer=admit(rooms[2], media_viewer['session_token']))
                 report['phases'].append({'name': 'before-outage', 'states': baseline})
+                isolation, isolation_joined = connect(admit(rooms[0]))
+                check(isolation_joined['type'] == 'joined', 'recording isolation room did not join')
+                verify_room_recording(manage, observer, rooms[2], rooms[0], baseline[0]['participant'],
+                    nodes, c['node_id'])
+                isolation.request({'type': 'leave'})
             # Refresh test credentials after browser startup so lease denial cannot
             # be confused with JWT expiry on a slow machine.
             c = admit(rooms[2])
@@ -530,6 +543,37 @@ def run(control, sfu, media_node=None, media_report=None, agent_worker=None, age
                 destination.write_text(json.dumps(report, indent=2) + '\n')
             if cleanup_errors and not failed:
                 raise cleanup_errors[0]
+
+
+def verify_room_recording(manage, observer, room, other_room, publisher, nodes, node_id):
+    output = Path(nodes[node_id][0]['recording_directory'])
+    target = {'publisher_id': publisher}
+    check(not list(output.iterdir()), 'published media was recorded before the HTTP request')
+    rejected = observer.request(dict(type='start_recording', **target))
+    check(rejected.get('type') == 'error', 'WebSocket started a cluster recording')
+    cross_room = manage(other_room, 'recordings/start', target, 404)
+    check(cross_room.get('code') == 'participant_not_found', 'recording crossed room boundaries')
+    started = manage(room, 'recordings/start', target)
+    check(started.get('type') == 'recording_started' and started.get('publisher_id') == publisher,
+        'HTTP recording failed to start')
+    recording_id = started['recording_id']
+    check(manage(room, 'recordings/start', target)['recording_id'] == recording_id,
+        'retry created a duplicate recording')
+    eventually(lambda: observer.request({'type': 'get_recording', 'recording_id': recording_id}).get('status') == 'recording')
+    stopped = observer.request({'type': 'stop_recording', 'recording_id': recording_id})
+    check(stopped.get('status') == 'completed' and stopped.get('files'), f'recording did not finish: {stopped}')
+    ffmpeg = shutil.which('ffmpeg')
+    for file in stopped['files']:
+        path = output / file
+        with path.open('rb') as mp4:
+            check(mp4.read(8)[4:] == b'ftyp', 'recording did not produce an MP4 on the assigned SFU')
+        if ffmpeg:
+            subprocess.run([ffmpeg, '-v', 'error', '-xerror', '-i', str(path), '-map', '0:v:0',
+                '-f', 'null', '-'], check=True, timeout=15)
+    for other_id, (node, _) in nodes.items():
+        if other_id != node_id:
+            check(not list(Path(node['recording_directory']).iterdir()), 'other SFU wrote the recording')
+    print('PASS HTTP recording, room isolation, idempotent retry and MP4 output', flush=True)
 
 
 def verify_agent_dispatch(public, internal, directory, env, processes, agent_worker, owner, rooms):

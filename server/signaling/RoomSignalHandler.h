@@ -133,6 +133,7 @@ private:
     /* 更新发布轨道或下行音频的静音状态 */
     Json HandleAudioControl(const std::string&, const SignalRequest&);
     Json HandleRecording(const std::string&, const SignalRequest&);
+    Json StartRoomRecording(const room::Room& room, const Json& body);
 
     /* 校验订阅轨道与 MID，并准备下行媒体参数 */
     Json HandleSubscribe(const std::string&, const SignalRequest&, const std::string&);

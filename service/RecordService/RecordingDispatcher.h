@@ -9,7 +9,6 @@
 #include <memory>
 #include <mutex>
 #include <vector>
-#include <condition_variable>
 #include <functional>
 
 namespace service 
@@ -61,6 +60,14 @@ public:
      */
     void Stop();
 
+    /**
+     * @brief 为手动录制预留一路名额并开启该流的录制策略。
+     * @param key 录制流标识。
+     * @param enable 发布录制策略的回调，在分发器锁内执行，不得重入分发器。
+     * @return 名额可用且策略开启成功时返回 true。
+     */
+    bool StartStream(const config::StreamKey& key, const std::function<void()>& enable);
+
      /**
      * @brief 提交一帧编码后的音视频数据。
      *
@@ -81,18 +88,8 @@ public:
      */
     QueueStats Stats() const;
     void RefreshStreamPolicies();
-    // The caller serializes with service Start/Stop. The callback publishes
-    // the admission setting atomically with Post; it must not reenter us.
-    bool DrainStream(const config::StreamKey& key, const std::function<void()>& disable);
-
 private:
-    /**
-     * @brief 录制流的唯一标识。
-     *
-     * 两个字符串的具体含义由业务决定，例如：
-     * {session_id, stream_id}、{room_id, track_id} 等。
-     */
-    using Key = std::pair<std::string, std::string>;
+    friend class RecordingService;
 
      /**
      * @brief 一路录制流对应的运行状态。
@@ -101,6 +98,11 @@ private:
      * 具体成员在实现文件中定义。
      */
     struct StreamEntry;
+
+    // BeginDrain runs under the service lifecycle lock. WaitForDrain runs
+    // after that lock is released so other streams can change admission.
+    std::shared_ptr<StreamEntry> BeginDrain(const config::StreamKey& key, const std::function<void()>& disable);
+    bool WaitForDrain(const std::shared_ptr<StreamEntry>& stream);
      /**
      * @brief 单帧录制任务。
      *
@@ -123,7 +125,7 @@ private:
      * @param key 录制流唯一标识。
      * @return 用于 ShardedWorkerPool 分片选择的哈希值。
      */
-    static uint64_t AffinityKey(const Key& key);
+    static uint64_t AffinityKey(const config::StreamKey& key);
 
     /**
      * @brief 完成一帧任务后的收尾处理。
@@ -136,15 +138,11 @@ private:
     void Complete(const std::shared_ptr<StreamEntry>& entry, size_t bytes);
 
     /**
-     * @brief 退出并清理指定的录制流。
-     *
-     * 当录制流结束且相关任务处理完成后，将其从 streams_ 中移除，
-     * 并释放对应的 Recorder 资源。
-     *
-     * @param key   录制流唯一标识。
+     * @brief 回收没有预留名额、待处理帧和活跃会话的流。
      * @param entry 对应的录制流状态对象。
+     * @pre 调用方持有 mutex_。
      */
-    void Retire(const Key& key, const std::shared_ptr<StreamEntry>& entry);
+    void RetireLocked(const std::shared_ptr<StreamEntry>& entry);
 
     const RecordingOptions options_;
     std::shared_ptr<const config::ConfigStore> config_;
@@ -153,10 +151,9 @@ private:
     std::atomic<uint64_t>& dropped_;
     std::atomic<uint64_t>& errors_;
     mutable std::mutex mutex_;
-    std::condition_variable drained_;
     bool accepting_ = false;
     QueueStats queued_;
-    std::map<Key, std::shared_ptr<StreamEntry>> streams_;
+    std::map<config::StreamKey, std::shared_ptr<StreamEntry>> streams_;
     std::unique_ptr<WorkerRegistry> workers_;
     bool started_ = false;
 };

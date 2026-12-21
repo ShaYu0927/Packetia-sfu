@@ -103,6 +103,7 @@ if(PACKETIA_WITH_LIBWEBSOCKETS)
         target_link_libraries(PacketiaSfu PRIVATE
             "$<$<PLATFORM_ID:Linux>:-Wl,--start-group>"
             server packetia_signaling ROOM_LIB media network utils WebRtc LOGGER packetia_auth packetia_cluster packetia_meeting packetia_control_http packetia_monitoring_api CURL::libcurl
+            packetia_recording_service
             "$<$<PLATFORM_ID:Linux>:-Wl,--end-group>")
         if(BUILD_TESTING)
             find_package(Python3 COMPONENTS Interpreter)

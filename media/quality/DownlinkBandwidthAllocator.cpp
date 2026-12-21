@@ -50,9 +50,9 @@ std::optional<uint64_t> DownlinkBandwidthAllocator::RequiredBudgetToResume(uint6
 
     const uint64_t required_usable_bps = active_bps + resume_cost;
     // 将商和余数分开计算，避免直接乘以 100 溢出，并向上取整到足够的连接目标码率。
-    const uint64_t whole = required_usable_bps / config_.usable_percent;
-    const uint64_t remainder = required_usable_bps % config_.usable_percent;
-    const uint64_t fraction = (remainder * 100 + config_.usable_percent - 1) / config_.usable_percent;
+    const uint64_t whole        = required_usable_bps / config_.usable_percent;
+    const uint64_t remainder    = required_usable_bps % config_.usable_percent;
+    const uint64_t fraction     = (remainder * 100 + config_.usable_percent - 1) / config_.usable_percent;
     if (whole > (maximum - fraction) / 100) return std::nullopt;
     return whole * 100 + fraction;
 }

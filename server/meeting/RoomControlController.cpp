@@ -15,16 +15,19 @@ void RoomControlController::RegisterRoutes(api::ApiRouter::Builder& builder) con
         const auto& command = request.json.at("command");
         if (!command.is_object() || !command.contains("type") || !command["type"].is_string()) throw Failure(400, "invalid_command");
         const auto type = command["type"].get<std::string>();
-        if (type != "participants" && type != "participant" && type != "update_participant" && type != "remove_participant" && type != "end_room")
+        if (type != "participants" && type != "participant" && type != "update_participant" &&
+            type != "remove_participant" && type != "end_room" && type != "start_recording")
             throw Failure(400, "invalid_command");
         auto result = rtc->ControlRoom(String(request.json, "room_id"), String(request.json, "assignment_id"), command);
         uint16_t status = 200;
         if (result.value("type", "") == "error")
         {
             const auto code = result.value("code", "");
-            status = code == "unavailable" ? 503 :
-                (code == "stale_assignment" || code == "snapshot_changed") ? 409 :
-                code == "participant_not_found" ? 404 : 400;
+            if (code == "unavailable") status = 503;
+            else if (code == "stale_assignment" || code == "snapshot_changed" ||
+                     code == "publication_not_active" || code == "recording_start_rejected") status = 409;
+            else if (code == "participant_not_found" || code == "room_not_running") status = 404;
+            else status = 400;
         }
         return JsonResponse(status, std::move(result));
     }));

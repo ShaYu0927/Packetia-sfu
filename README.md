@@ -4,13 +4,14 @@
 并提供录制、转码、混流及 AI 处理组件的接入边界。
 
 项目正在逐步拆清媒体核心、业务控制和处理组件的职责。当前支持单进程运行，以及独立控制服务与多个 SFU 节点；
-语音 Agent 支持独立 Worker。录制、转码和混流组件默认在单进程入口运行。
+语音 Agent 支持独立 Worker。录制支持单进程和集群 SFU，转码和混流组件在单进程入口运行。
 
 - [当前能力与限制](#当前能力与限制)
 - [架构与模块](#架构与模块)
 - [集群现状与演进方向](#集群现状与演进方向)
 - [构建与依赖](#构建与依赖)
 - [运行方式](#运行方式)
+- [接口文档](docs/api.md)
 - [SIP 设备注册](#sip-设备注册)
 - [发送侧控制与恢复](#发送侧控制与恢复)
 - [日志](#日志)
@@ -30,7 +31,7 @@
 | 断线恢复 | 信令恢复、参与者保留、同会话 ICE restart | 同进程内恢复，不包含服务重启或跨节点媒体迁移 |
 | TURN / STUN | UDP 中继、长期凭证认证、权限与通道、IPv4/IPv6 | 不支持 TURN TCP/TLS；TLS 传输组件尚未接入 WSS/TURN 监听 |
 | SIP | TCP 入站 `REGISTER`、Digest 鉴权、设备绑定的查询、续期和注销，以及 `INVITE` 的拒绝、取消和失败响应确认 | 注册表为进程内存，每个设备一个 `Contact`。来电入口覆盖失败响应流程，默认回 `501` |
-| 录制 | H264/AAC fMP4 切片直接落盘、逐流启停、单进程房间录制与文件路径返回 | 浏览器 Opus 音轨暂不参与录制，会议合成需要接入混流后端 |
+| 录制 | H264/AAC fMP4 切片直接落盘、逐流启停、房间按需录制与文件路径返回 | 浏览器 Opus 音轨暂不参与录制，会议合成需要接入混流后端 |
 | 视频转码 | FFmpeg 软件编解码，支持 H264/H265/VP8/VP9/AV1，一次解码生成多档输出 | 依赖本机 FFmpeg 实现；尚无远程任务 API、派生流 RTP 输出与浏览器播放闭环 |
 | 混流 | 输入配置、任务生命周期、有界队列及输出接口 | 实际拼画面、混音和编解码后端需要实现 `IMixBackend` |
 | AI | 模型提供者接口、请求编排与帧处理入口 | 默认提供者未配置模型，不会执行实际推理 |
@@ -623,7 +624,7 @@ Agent 接口沿用账号登录的 Bearer token，全部使用 POST 与 JSON 请�
 | 路径 | 请求体 | 成功结果 |
 | --- | --- | --- |
 | `/api/v1/agent-sessions` | `{"room_id":"..."}` | 201，返回 `session_id`、`room_id`、`agent_id`、`state: starting` |
-| `/api/v1/agent-sessions/get` | `{"session_id":"..."}` | 200，`running` 时返回 SFU 的 `participant_id`，`failed` 时返回错误码 |
+| `/api/v1/agent-sessions/get` | `{"session_id":"..."}` 或 `{"room_id":"..."}`，二选一 | 200，返回当前会话 ID 和状态，`running` 时附上 SFU 的 `participant_id`，`failed` 时附上错误码 |
 | `/api/v1/agent-sessions/stop` | `{"session_id":"..."}` | 200，返回 `stopping` 并异步退会；已失败的会话直接删除 |
 
 仅开放房间的房主可创建，只有创建者可查询或停止。每房间最多一个会话，默认总上限 128；
@@ -876,10 +877,15 @@ server::ServerApp app(config, {}, service::CreateLocalMediaProcessingServices);
 
 ```json
 {"type":"start_recording","publisher_id":"发布者 ID"}
+{"type":"get_recording","recording_id":1}
 {"type":"stop_recording","recording_id":1}
 ```
 
 启动响应 `recording_started` 返回 `recording_id`。停止时用实际返回的 ID，`recording_stopped` 的 `files` 列出 `recording.directory` 下已完成的文件相对路径。`status` 为 `completed`、`empty` 或 `failed`。房间清空时会停止房间录制。浏览器发布的 H.264 视频可以直接录制，当前录制器的音频输入支持 AAC，WebRTC 的 Opus 音轨会被跳过。[房间录制信令](server/signaling/RoomSignalHandler.cpp) · [房间录制任务](service/RecordService/RoomRecordingManager.cpp)
+
+`get_recording` 返回 `recording_status`，其中包含 `recording_id`、`status` 和已完成的 `files`。名额预留后是 `starting`，开始写入后是 `recording`。流空闲时进入 `waiting_for_media`，恢复写入后继续使用同一个 ID。停录触发 `stopping`，停录响应会等待封装完成。服务进程在内存中保留最近结束的 128 个任务，房间管理员可以继续查询本房间的最终状态。
+
+集群房主通过 Control 的 `POST /api/v1/rooms/recordings/start` 按需开录，SFU 默认关闭自动录制。开录返回的 `recording_id` 用于 WebSocket 查询和停录。MP4 写入房间所属 SFU 的 `recording_directory`，默认是进程工作目录下的 `recordings/`。 [HTTP 开录接口](docs/api.md#http-recording-start)
 
 会议合成服务默认关闭。启动时可用 `PACKETIA_CONFERENCE_MIX=1` 启用服务，再调用 `ServerApp::StartConference(config, backend)` 显式创建会议任务。`MixConfig.inputs` 指定各参会人的端点、轨道及发布流标识。任务从输入路由筛选轨道，在独立线程通过有界队列向 `IMixBackend` 交付帧，应用可通过 `MixedFrameRouter()` 获取合成输出路由。[应用入口](server/ServerApp.cpp) · [任务实现](service/ConferenceMixService/ConferenceMixer.cpp)
 
