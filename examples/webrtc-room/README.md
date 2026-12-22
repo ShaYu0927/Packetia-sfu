@@ -257,9 +257,14 @@ C++ 测试验证可重复的算法行为。`check:quality` 和 `check` 验证本
 测试检查选中的 ICE 候选对、实际瓶颈丢包和有效 TWCC。每个阶段记录首次解码时间、有新解码帧的采样窗口数、
 开始解码后的最长无新帧时长和阶段结束时的连续无新帧时长。`video_pauses_while_forwarding` 统计 SFU 从转发到暂停的次数。
 视频恢复指标的采样粒度约为一秒。音频窗口按收到的 RTP 负载统计。实验覆盖本机单向容量变化与排队溢出。
+在 700 kbps 和解除限速两个阶段，测试分别要求解码帧计数不回退、至少两个采样窗口有新帧，
+并且首次检测到解码进展后，连续无新帧时长小于 2.5 秒（容许两个约一秒的空窗口及采样抖动）。
+这些检查允许恢复前有等待时间，首个有新帧的窗口仍需单独对比。
 
 `qos_probe_result` 的 `reason` 给出探测中止的分支。`evidence_packets` 和 `evidence_lost_packets`
 记录该判定所用的包数。跨度判定同时记录 `send_span_ms` 和 `receive_span_ms`。
+集中报缺比例达到 20% 时，3 至 4 个 Padding 包报缺会等待 100 ms 的补报窗口。
+报缺总数达到 5 个，或扣除待确认的 Padding 后仍有至少 3 个包且占比达到 20% 时，探测立即中止。
 探测包首次被报告丢失后，发送历史会保留该包，等待正向回执或历史过期。迟到回执用于修正探测簇，
 `qos_sample.corrected_probe_packets_total` 统计该连接累计修正的探测包。常规 BWE 的样本和时间戳沿用首次反馈。
 
@@ -267,6 +272,34 @@ C++ 测试验证可重复的算法行为。`check:quality` 和 `check` 验证本
 用 `media_lost_packets_window / (media_received_packets_window + media_lost_packets_window)` 计算。
 这两个计数来自 TWCC，媒体包首次报缺后等待 100 ms 确认，Padding 由探测器单独统计。
 首个样本、路径切换或采样区间内没有包结果时，丢包率为 `null`。`loss_rate` 记录控制器最近一次采用的丢包率。
+
+### 视频丢包与抖动
+
+启动本机 Demo 后，在本目录分别运行以下命令。每次使用独立房间，先采样 6 秒基线，
+再注入 15 秒故障，最后观察 12 秒恢复。三个档位均不限速。
+
+```sh
+PACKETIA_WEAK_NETWORK_PROFILE=random-loss npm run check:weak-network
+PACKETIA_WEAK_NETWORK_PROFILE=burst-loss npm run check:weak-network
+PACKETIA_WEAK_NETWORK_PROFILE=jitter npm run check:weak-network
+```
+
+| 档位 | 订阅端视频原包处理方式 |
+| --- | --- |
+| random-loss | 每包以 3% 概率丢弃，实际比例随包数变化 |
+| burst-loss | 每 100 个原包丢弃前 3 个 |
+| jitter | 每包独立延迟 0 到 60 ms，允许乱序，不注入丢包 |
+
+随机丢包和抖动均使用种子 42。代理按订阅端视频 SSRC 选择 RTP 包，跳过 Padding、音频和控制报文。
+同一 SSRC、时间戳和序号的重复包直接放行，恢复阶段继续统计之前丢弃的包是否重传。
+`video_impairment_totals` 是累计值，`injected_drops` 和队列溢出分开记录。
+`retried_drops` 统计代理再次看到的已丢弃原包数，每个原包只计一次。浏览器端的 `video_nacks`
+按阶段统计 NACK 消息，一条消息可以请求多个包。`video_rtx_negotiated` 检查 SDP 应答是否包含 RTX 映射。
+浏览器没有提供重传接收计数时，`video_retransmitted_received` 保留为 `null`。
+
+两个丢包档位要求观察到 NACK 和至少一个被丢弃原包的同序号重传。抖动档位检查原包均经过延迟处理且没有主动丢包。
+三者都检查有效 TWCC、音频接收和恢复阶段的持续解码。结合 `min_bwe_target_bps`、
+`final_bwe_target_bps` 和视频状态变化评估拥塞控制。重传计数本身无法证明每个包都被解码器使用。
 
 ### 音频抖动缓冲
 

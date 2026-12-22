@@ -6,7 +6,7 @@ import {fileURLToPath} from 'node:url';
 import {chromium} from 'playwright';
 import {readDemoSettings} from './demo-config.mjs';
 import {readQosLog, selectRoom, summarizeQos} from './qos-log.mjs';
-import {openDownlinkProxy} from './weak-network-udp.mjs';
+import {impairments, openDownlinkProxy} from './weak-network-udp.mjs';
 
 const {httpPort, mediaPort, publicIp} = readDemoSettings();
 assert.equal(publicIp, '127.0.0.1', 'Start a local demo with a loopback media candidate');
@@ -16,12 +16,18 @@ const artifactDir = resolve(directory, 'artifacts', `weak-network-${now.toISOStr
 const room = `weak-network-${now.getTime()}-${process.pid}`;
 const maxQueueMs = 150;
 const profile = process.env.PACKETIA_WEAK_NETWORK_PROFILE ?? 'video';
-assert.ok(['video', 'audio'].includes(profile), 'PACKETIA_WEAK_NETWORK_PROFILE must be video or audio');
+const profiles = ['video', 'audio', ...Object.keys(impairments)];
+assert.ok(profiles.includes(profile), 'PACKETIA_WEAK_NETWORK_PROFILE must be one of ' + profiles.join(', '));
+const impairment = impairments[profile];
 const targetText = process.env.PACKETIA_AUDIO_JITTER_BUFFER_TARGET_MS;
 const audioTargetMs = targetText === undefined ? null : Number(targetText);
 assert.ok(audioTargetMs === null || (targetText.trim() && Number.isFinite(audioTargetMs) &&
   audioTargetMs >= 0 && audioTargetMs <= 4000), 'Audio buffer target must be 0–4000 ms');
-const stages = profile === 'audio' ? [
+const stages = impairment ? [
+  {name: 'baseline', seconds: 6},
+  {name: profile, impairment, seconds: 15},
+  {name: 'recovery', seconds: 12},
+] : profile === 'audio' ? [
   {name: 'audio-baseline', deliveryMs: 0, seconds: 16},
   {name: 'audio-batch-20ms', deliveryMs: 20, seconds: 16},
   {name: 'audio-batch-40ms', deliveryMs: 40, seconds: 16},
@@ -146,6 +152,9 @@ async function sample(publisher, viewer, proxy) {
       const video = [...report.values()].find(stat => stat.type === 'inbound-rtp' && stat.kind === 'video');
       const audio = [...report.values()].find(stat => stat.type === 'inbound-rtp' && stat.kind === 'audio');
       return {state, remote_port: remote?.port, remote_protocol: remote?.protocol,
+        video: video ? {ssrc: video.ssrc, nack: video.nackCount, pli: video.pliCount,
+          jitter_ms: video.jitter * 1000, retransmitted: video.retransmittedPacketsReceived ?? null,
+          rtx_negotiated: /^a=rtpmap:\d+ rtx\/90000/im.test(window.weakNetworkReceiver.remoteDescription.sdp)} : null,
         freeze_count: video?.freezeCount ?? null, freeze_seconds: video?.totalFreezesDuration ?? null,
         audio: audio ? {id: audio.id, ssrc: audio.ssrc, jitter_seconds: audio.jitter ?? null,
           delay_seconds: audio.jitterBufferDelay ?? null, target_seconds: audio.jitterBufferTargetDelay ?? null,
@@ -210,7 +219,21 @@ function summarizePhase({samples, started_at_ms, ended_at_ms}, records) {
     .map(record => record.data.target_bitrate_bps).filter(Number.isFinite);
   const states = inPhase.filter(record => record.event === 'qos_track_state');
   const resumed = states.find(record => record.data.to === 'forwarding');
+  const videoDelta = key => {
+    const a = first.receive.video, b = last.receive.video;
+    return a && b && a.ssrc === b.ssrc && Number.isFinite(a[key]) && Number.isFinite(b[key]) &&
+      b[key] >= a[key] ? b[key] - a[key] : null;
+  };
+  const jitter = samples.map(s => s.receive.video?.jitter_ms).filter(Number.isFinite);
   return {
+    video_nacks: videoDelta('nack'), video_plis: videoDelta('pli'),
+    video_retransmitted_received: videoDelta('retransmitted'),
+    video_rtx_negotiated: last.receive.video?.rtx_negotiated ?? null,
+    video_max_jitter_ms: jitter.length ? Math.max(...jitter) : null,
+    video_impairment_totals: last.proxy.video_impairment,
+    min_bwe_target_bps: targets.length ? Math.min(...targets) : null,
+    twcc_samples: inPhase.filter(r => r.event === 'qos_sample' && r.data.feedback_source === 'twcc' &&
+      r.data.feedback_valid && r.data.bwe_estimate_valid).length,
     video_fps: (last.receive.state.frames - first.receive.state.frames) / seconds,
     ...summarizeVideoProgress(samples, started_at_ms),
     audio_bytes: last.receive.state.audioBytes - first.receive.state.audioBytes,
@@ -253,9 +276,11 @@ try {
     receiver.jitterBufferTarget = targetMs;
     if (receiver.jitterBufferTarget !== targetMs) throw new Error('Audio buffer target was not accepted');
   }, audioTargetMs);
-  for (const {name, bps = 0, deliveryMs = 0, seconds} of stages) {
-    proxy.setProfile(bps, deliveryMs);
-    const phase = {name, capacity_bps: bps || null, delivery_interval_ms: deliveryMs,
+  for (const {name, bps = 0, deliveryMs = 0, seconds, impairment: config} of stages) {
+    const ssrc = result.phases.at(-1)?.samples.at(-1)?.receive.video?.ssrc;
+    if (config) assert.ok(Number.isInteger(ssrc), 'No video SSRC for impairment');
+    proxy.setProfile(bps, deliveryMs, config, ssrc);
+    const phase = {name, impairment: config, capacity_bps: bps || null, delivery_interval_ms: deliveryMs,
       started_at_ms: Date.now(), samples: []};
     result.phases.push(phase);
     console.log(`Measuring ${name} (${bps ? `${bps / 1000} kbps` : 'unlimited'}, ${seconds}s)`);
@@ -283,9 +308,38 @@ try {
     record.data.matched_feedback_packets_total > 0 && record.data.bwe_estimate_valid), 'No valid downlink TWCC estimate');
   const [baseline, bottleneck] = result.phases.map(phase => phase.summary);
   assert.ok(baseline.video_fps > 0 && baseline.audio_bytes > 0, 'No baseline audio/video forwarding');
-  if (profile === 'video') {
-    assert.ok(bottleneck.downlink_dropped_packets > 0 && bottleneck.max_queue_wait_ms > 0, 'Bottleneck was not exercised');
-    assert.ok(bottleneck.downlink_ip_bps <= stages[1].bps * 1.05, 'Measured traffic exceeded the bottleneck');
+  if (impairment) {
+    const recovery = result.phases[2].summary;
+    const stats = recovery.video_impairment_totals;
+    assert.ok(stats.originals > 0 && bottleneck.twcc_samples > 0 && recovery.twcc_samples > 0,
+      'Missing video or valid TWCC samples during impairment or recovery');
+    assert.ok(bottleneck.audio_bytes > 0 && recovery.audio_bytes > 0, 'Downlink audio stopped');
+    assert.ok(result.phases.every(p => p.summary.downlink_dropped_packets === 0), 'Unexpected queue overflow');
+    if (profile === 'jitter') {
+      assert.equal(stats.injected_drops, 0);
+      assert.equal(stats.delayed, stats.originals);
+      assert.ok(stats.max_delay_ms > 0);
+    } else {
+      assert.ok(stats.injected_drops > 0, 'No loss injected');
+      assert.ok(bottleneck.video_nacks > 0 || recovery.video_nacks > 0, 'No video NACK observed');
+      assert.ok(stats.retried_drops > 0, 'No dropped RTP sequence retransmitted by the SFU');
+    }
+  }
+  if (profile === 'video' || impairment) {
+    if (!impairment) {
+      assert.ok(bottleneck.downlink_dropped_packets > 0 && bottleneck.max_queue_wait_ms > 0, 'Bottleneck was not exercised');
+      assert.ok(bottleneck.downlink_ip_bps <= stages[1].bps * 1.05, 'Measured traffic exceeded the bottleneck');
+    }
+    for (const phase of result.phases.slice(2)) {
+      if ((phase.capacity_bps ?? Infinity) <= stages[1].bps) continue;
+      const {name, summary, samples} = phase;
+      assert.ok(samples.every((sample, i) => !i || sample.receive.state.frames >= samples[i - 1].receive.state.frames),
+        `${name}: decoded frame counter reset`);
+      assert.ok(summary.video_windows_with_decoded_frames >= 2,
+        `${name}: expected decoding progress in at least two sampling windows`);
+      assert.ok(summary.video_longest_no_decode_ms_after_progress < 2500,
+        `${name}: decoding stalled for ${summary.video_longest_no_decode_ms_after_progress} ms after recovery`);
+    }
   } else {
     assert.ok(result.phases.every(phase => phase.summary.audio_playout.jitter_buffer_ms !== null &&
       phase.summary.audio_playout.received_samples > 0), 'Audio playout statistics did not progress');

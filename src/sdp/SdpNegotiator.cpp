@@ -1,6 +1,7 @@
 #include "SdpNegotiator.h"
 #include "SdpCodec.h"
 #include "Sdp.h"
+#include "Simulcast.h"
 
 #include <algorithm>
 #include <atomic>
@@ -582,6 +583,17 @@ bool SdpNegotiator::CreateAnswer(const SdpSession& local, SdpSession& answer, bo
                     negotiated.direction = Direction(CanSend(negotiated.direction) && CanSend(media.direction),
                         CanReceive(negotiated.direction) && CanReceive(media.direction));
                     if (negotiated.direction != MediaDirection::Inactive) media.headerExtensions.push_back(std::move(negotiated));
+                }
+                if (media.media == "video" && media.direction == MediaDirection::RecvOnly &&
+                    remote.HasAttribute("simulcast") && std::any_of(media.headerExtensions.begin(),
+                        media.headerExtensions.end(), [](const auto& ext) {
+                            return ext.uri == kRidUri && CanReceive(ext.direction);
+                        }))
+                {
+                    const auto ids = SimulcastRids(remote, "send");
+                    if (ids.empty()) return Reject("Expected two active simulcast send RIDs");
+                    for (const auto& id : ids) media.attributes.push_back({"rid", id + " recv"});
+                    media.attributes.push_back({"simulcast", "recv " + ids.front() + ";" + ids.back()});
                 }
                 const bool transportCc = std::any_of(media.headerExtensions.begin(), media.headerExtensions.end(),
                     [](const auto& extension) { return extension.uri == "http://www.ietf.org/id/draft-holmer-rmcat-transport-wide-cc-extensions-01"; });

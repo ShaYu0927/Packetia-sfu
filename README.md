@@ -913,15 +913,15 @@ cmake --build build/dev --parallel
 PACKETIA_LOG_MODE=console ctest --test-dir build/dev --output-on-failure
 ```
 
-单独运行 [WebRTC 协商与 RTP 测试](network/Test/test_srs_webrtc.cpp)（配置时开启 `BUILD_TESTING`）：
+开启 `BUILD_TESTING` 后，用以下命令构建并运行从 [SRS v7.0-r0](https://github.com/ossrs/srs/tree/v7.0-r0/trunk/src/utest) 移植的 C++ GTest 用例（[MIT 许可](tests/srs/LICENSE)）。
 
 ```sh
-cmake --build build/dev --target test_srs_webrtc --parallel
-ctest --test-dir build/dev -L '^srs$' --output-on-failure
+cmake --build build/dev --target check_srs --parallel
 ```
 
-用例参考 [SRS v7.0-r0 的 WebRTC 发布和播放场景](https://github.com/ossrs/srs/blob/v7.0-r0/trunk/src/utest/srs_utest_workflow_rtc_conn.cpp)，运行时无需 SRS。
-用例向 Packetia 的 `WebRtcSession` 显式传入能力，检查源编码约束、协商失败回滚、上下行独立 PT 和 SSRC，以及 BUNDLE 音视频分流。
+[RTCP](tests/srs/test_rtcp.cpp)、[RTP](tests/srs/test_rtp.cpp) 和 [SDP](tests/srs/test_sdp.cpp) 测试直接使用源码中的报文和属性，覆盖复合包校验、接收回调、NACK、RTP 扩展和 SDP 往返。上游简化 TWCC 样本仅通过包头校验，完整解析应拒绝不完整的状态块。
+
+[WebRTC 会话测试](network/Test/test_srs_webrtc.cpp) 向 Packetia 的 `WebRtcSession` 显式传入能力，检查源编码约束、协商失败回滚、上下行独立 PT 和 SSRC，以及 BUNDLE 音视频分流。
 未指定源编码时只测试 Offer 顺序。传输、DTLS 和 SRTP 使用测试替身，覆盖范围不含房间预订阅、编解码、真实加密或端到端转发。
 
 本次模块拆分的相关回归入口：

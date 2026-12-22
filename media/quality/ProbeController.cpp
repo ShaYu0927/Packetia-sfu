@@ -30,10 +30,13 @@ bool IsCongested(const BweResult& estimate)
         !std::isfinite(estimate.loss_rate) || estimate.loss_rate > kMaxLossRate;
 }
 
-size_t EarlyLossCount(size_t packets, size_t lost, size_t confirmed_lost)
+size_t EarlyLossCount(size_t packets, size_t lost, size_t confirmed_lost, size_t pending_probes)
 {
-    // Concentrated loss stops the padding before its confirmation window elapses.
-    if (lost >= 3 && lost * 5 >= packets) return lost;
+    // A small burst of missing padding can be corrected by the next TWCC.
+    // Keep the immediate stop for a full burst or concentrated media loss.
+    if (lost >= kMinFeedbackPackets && lost * 5 >= packets) return lost;
+    const auto actionable = lost - pending_probes;
+    if (actionable >= 3 && actionable * 5 >= packets) return actionable;
     if (packets >= kMinEarlyLossPackets && confirmed_lost * 20 > packets) return confirmed_lost;
     return 0;
 }
@@ -396,14 +399,15 @@ void ProbeController::Evaluate(uint64_t now_ms)
         last_probe_receive = std::max(last_probe_receive, packet.receive_time_ms);
     }
     const auto all_packets = cluster.packets.size();
-    if (const auto early_lost = EarlyLossCount(all_packets, all_lost, all_confirmed_lost))
+    const auto pending_probes = lost - confirmed_lost;
+    if (const auto early_lost = EarlyLossCount(all_packets, all_lost, all_confirmed_lost, pending_probes))
     {
         Complete(ProbeOutcome::Congested, now_ms, 0,
             {.reason = ProbeResultReason::FeedbackLoss, .packets = all_packets, .lost = early_lost});
         return;
     }
     if (probes < kMinFeedbackPackets) return;
-    if (const auto early_lost = EarlyLossCount(probes, lost, confirmed_lost))
+    if (const auto early_lost = EarlyLossCount(probes, lost, confirmed_lost, pending_probes))
     {
         Complete(ProbeOutcome::Congested, now_ms, 0,
             {.reason = ProbeResultReason::PaddingLoss, .packets = probes, .lost = early_lost});

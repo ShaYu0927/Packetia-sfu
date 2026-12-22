@@ -52,7 +52,9 @@ public:
      * @param codec 该轨道使用的编解码格式。
      * @return 参数保存成功时返回 true，配置无效或与现有轨道冲突时返回 false。
      */
-    bool Configure(const std::string& id, const rtsp::RtpSenderTrackConfig& config, std::shared_ptr<IMediaTransport> transport, CodecId codec);
+    bool Configure(const std::string& id, const rtsp::RtpSenderTrackConfig& config,
+        std::shared_ptr<IMediaTransport> transport, CodecId codec, std::string rid = {});
+    std::string RequestedRid(const std::string& id) const;
 
     /**
      * @brief 建立下行订阅，将其加入传输分组，并向 RTCP 分发器注册发送器。

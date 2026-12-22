@@ -9,6 +9,7 @@
 #include "EndpointBase.h"
 #include "Sdp.h"
 #include "SdpCodec.h"
+#include "Simulcast.h"
 #include "logger.h"
 #include "SfuEndpoint.h"
 #include "TrackPublication.h"
@@ -97,6 +98,7 @@ std::vector<WebRtcMediaDescription> Capabilities()
     // 能力表使用占位 ID，SDP answer 沿用 offer 中协商出的扩展 ID。
     video.headerExtensions.push_back({2, RtpHeaderExtensionUri::TRANSPORT_CC, MediaDirection::RecvOnly, {}});
     audio.headerExtensions = video.headerExtensions;
+    video.headerExtensions.push_back({3, RtpHeaderExtensionUri::SDES_RTP_STREAM_ID, MediaDirection::RecvOnly, {}});
     return {std::move(video), std::move(audio)};
 }
 
@@ -148,6 +150,7 @@ struct RoomSignalHandler::Subscription
 {
     std::string track_id;
     WebRtcMediaDescription media;
+    std::string rid;
 };
 
 /* 按连接和媒体方向查找会话 */
@@ -568,6 +571,18 @@ Json RoomSignalHandler::HandleSubscribe(const std::string& connection, const Sig
         auto media = FindPublishedMedia(connection, trackId);
         if (!media) return Error("Track is unavailable in this room");
         Subscription subscription{trackId, std::move(*media)};
+        const auto rids = sdp::SimulcastRids(subscription.media, "recv");
+        if (binding.contains("rid"))
+        {
+            if (!binding["rid"].is_string()) return Error("Invalid subscription RID");
+            subscription.rid = binding["rid"].get<std::string>();
+            if (std::find(rids.begin(), rids.end(), subscription.rid) == rids.end())
+                return Error("Requested RID is unavailable");
+        }
+        subscription.media.attributes.erase(std::remove_if(subscription.media.attributes.begin(),
+            subscription.media.attributes.end(), [](const auto& attr) {
+                return attr.key == "rid" || attr.key == "simulcast";
+            }), subscription.media.attributes.end());
         subscription.media.mid = mid;
         subscription.media.direction = MediaDirection::SendOnly;
         // Opus 内置 FEC 是接收端偏好，发布侧的声明只适用于上行。
@@ -1008,7 +1023,7 @@ std::optional<std::string> RoomSignalHandler::SubscribeRoomTracks(Session& sessi
         }
         const auto codec = media->media == "video" ? CodecId::H264 : CodecId::OPUS;
         session.room_subscriptions.push_back(subscription.track_id);
-        if (!session.endpoint->ConfigureSubscription(subscription.track_id, sender, session.transport, codec) ||
+        if (!session.endpoint->ConfigureSubscription(subscription.track_id, sender, session.transport, codec, subscription.rid) ||
             !member.room->SubscribeTrack(member.participant->Id(), subscription.track_id))
             return "Could not connect room subscription";
     }

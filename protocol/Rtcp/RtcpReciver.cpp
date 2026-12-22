@@ -178,6 +178,16 @@ bool rtcpx::RtcpReceiverImpl::OnRtcpPacket(const uint8_t* data, size_t len)
             return false;
         }
 
+        // Check mandatory fields before dispatching any part of the compound.
+        // SR/RR may carry profile-specific extensions after the report blocks.
+        const auto size = header.ContentSize();
+        const auto type = header.PacketType();
+        const size_t report_bytes = 24u * header.ReportCount();
+        if ((type == RTCP_PT_SR && size < 28 + report_bytes) ||
+            (type == RTCP_PT_RR && size < 8 + report_bytes) ||
+            ((type == RTCP_PT_RTPFB || type == RTCP_PT_PSFB) && size < 12))
+            return false;
+
         PendingPacket packet{header, std::nullopt};
         if (header.PacketType() == RTCP_PT_RTPFB && header.CountOrFmt() == 15)
         {

@@ -31,11 +31,21 @@ using SendRtcpCallback = std::function<bool(const uint8_t*, std::size_t)>;
 struct Subscription;
 
 // 发布源的协商描述、下游关系与共享关键帧请求预算。
+struct SimulcastLayer
+{
+    std::string rid;
+    std::optional<uint32_t> ssrc;
+    std::shared_ptr<SourceBitrateEstimator> bitrate = std::make_shared<SourceBitrateEstimator>();
+    KeyFrameRequestLimiter keyframe_requests;
+};
+
 struct PublishedTrack
 {
     std::shared_ptr<RtpTrackDescription> description;       /* RTP track description shared by the published track. */
     std::string mid;                                        /* Media identifier associated with this track. */
     uint8_t mid_extension_id = 0;                           /* RTP MID header extension ID; 0 means unset. */
+    uint8_t rid_extension_id = 0;
+    std::vector<SimulcastLayer> layers;
     SendRtcpCallback send_rtcp;                             /* Callback for sending RTCP feedback to the publisher. */
     std::vector<std::weak_ptr<Subscription>> subscribers;   /* Subscribers referenced without extending their lifetimes. */
     KeyFrameRequestLimiter keyframe_requests;               /* Rate limiter for keyframe requests to the publisher. */
@@ -58,6 +68,7 @@ struct Subscription
     std::weak_ptr<SfuEndpoint> source;
     std::weak_ptr<SfuEndpoint> destination;
     std::string source_track_id;
+    std::string source_rid;
     // 选中的编码源，由发布端点同步访问。
     std::optional<uint32_t> source_ssrc;
     std::shared_ptr<rtsp::RtpSenderTrack> sender;
@@ -103,6 +114,7 @@ struct Subscription
 // 连接由会话拥有；闲置的协商信息不能延长连接寿命。
 struct SubscriptionParameters
 {
+    std::string rid;
     rtsp::RtpSenderTrackConfig config;
     std::weak_ptr<IMediaTransport> transport;
     CodecId codec = CodecId::Unknown;

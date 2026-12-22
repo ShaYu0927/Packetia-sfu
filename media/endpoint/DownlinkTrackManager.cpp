@@ -119,7 +119,14 @@ void DownlinkTrackManager::SetDispatcher(rtsp::RtcpDispatcher* dispatcher)
     dispatcher_ = dispatcher;
 }
 
-bool DownlinkTrackManager::Configure(const std::string& id, const rtsp::RtpSenderTrackConfig& config, std::shared_ptr<IMediaTransport> transport, CodecId codec)
+std::string DownlinkTrackManager::RequestedRid(const std::string& id) const
+{
+    const auto it = parameters_.find(id);
+    return it == parameters_.end() ? std::string{} : it->second.rid;
+}
+
+bool DownlinkTrackManager::Configure(const std::string& id, const rtsp::RtpSenderTrackConfig& config,
+    std::shared_ptr<IMediaTransport> transport, CodecId codec, std::string rid)
 {
     Prune();
     if (id.empty() || !transport || codec == CodecId::Unknown || !config.local_ssrc ||
@@ -143,7 +150,7 @@ bool DownlinkTrackManager::Configure(const std::string& id, const rtsp::RtpSende
             return false;
          }
     }
-    parameters_[id] = {config, std::move(transport), codec};
+    parameters_[id] = {std::move(rid), config, std::move(transport), codec};
     parameters_[id].config.rewrite_payload_type = true;
     parameters_[id].config.rewrite_header_extensions = true;
     return true;
@@ -164,7 +171,7 @@ bool DownlinkTrackManager::Subscribe(const std::string& id, const ::TrackInfo& s
     const auto controller = transport->GetSendSideController();
     auto group = transports_.find(transport_id);
     if (group != transports_.end() && group->second.controller != controller) return false;
-    if (source_info.ssrc) route->source_ssrc = source_info.ssrc;
+    if (route->source_rid.empty() && source_info.ssrc) route->source_ssrc = source_info.ssrc;
     try
     {
         if (ref.Valid())
