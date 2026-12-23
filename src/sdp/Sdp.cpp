@@ -1,3 +1,8 @@
+/**
+ * @file Sdp.cpp
+ * @brief Validate codec descriptions and convert session data to and from SDP text.
+ */
+
 #include "Sdp.h"
 #include "SdpUtil.h"
 #include "SdpWebRtc.h"
@@ -14,6 +19,7 @@ namespace sdp
 {
 namespace
 {
+/// @brief Test whether a codec token contains only permitted ASCII characters.
 bool CodecToken(const std::string& value)
 {
     return !value.empty() && std::all_of(value.begin(), value.end(), [](char c)
@@ -23,6 +29,7 @@ bool CodecToken(const std::string& value)
     });
 }
 
+/// @brief Reject control characters other than horizontal tabs in codec attributes.
 bool CodecAttributeValue(const std::string& value)
 {
     return std::none_of(value.begin(), value.end(), [](unsigned char c)
@@ -31,6 +38,7 @@ bool CodecAttributeValue(const std::string& value)
     });
 }
 
+/// @brief Check the media kind for recognized codec names.
 bool CodecMediaMatches(std::string name, const std::string& kind)
 {
     for (auto& c : name)
@@ -43,6 +51,7 @@ bool CodecMediaMatches(std::string name, const std::string& kind)
     return true;
 }
 
+/// @brief Identify RTCP feedback that applies to every payload type.
 bool WildcardFeedback(const SdpAttribute& attribute)
 {
     if (attribute.key != "rtcp-fb") return false;

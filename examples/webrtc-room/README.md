@@ -236,6 +236,11 @@ C++ 测试验证可重复的算法行为。`check:quality` 和 `check` 验证本
 
 ## 下行弱网实验
 
+使用 `PACKETIA_SIMULCAST=1 npm run check:weak-network` 可在默认视频实验中发布两层 H.264。
+按 SDP 顺序从低到高发送 q 和 f。未指定 RID 的订阅按带宽自动选层，指定 RID 的订阅固定该层。
+实验检查限速时解码宽度降低、恢复后宽度回升和下行 SSRC 不变。服务端日志的
+`qos_allocation` 和 `qos_track_state` 通过 `selected_rid` 标识当前选择的层。
+
 在本地启动 `npm start`，再从本目录运行 `npm run check:weak-network`。测试启动两个独立的 Chrome 进程。
 发布端使用 360p30 固定运动画面、模拟音频和 Chrome 编码码率提示，实际发流码率会随编码器变化。
 订阅端的媒体 UDP 经过本机代理。代理对 SFU 到订阅端的报文按包含 IPv4 和 UDP 头部的字节数限速，

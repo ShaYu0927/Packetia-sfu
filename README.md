@@ -27,7 +27,7 @@
 | 模块 | 已有能力 | 当前边界 |
 | --- | --- | --- |
 | WebRTC / SFU | WebSocket 信令、H264/Opus 协商、ICE-Lite、DTLS/SRTP、独立发布与订阅双会话，支持在原发布会话中重协商轨道 | 每个订阅会话最多 8 条轨道，订阅轨道集合通过新的订阅会话更新 |
-| RTP / RTCP | 接收排序、H264 组帧、NACK、PLI/FIR、TWCC/RR、发送侧带宽控制与 WebRTC 有界 Pacer | Opus 内置 FEC 支持上行 SDP 协商。simulcast/SVC 选层和其他视频格式的完整 RTP 接入仍待完善 |
+| RTP / RTCP | 接收排序、H264 组帧、NACK、PLI/FIR、TWCC/RR、发送侧带宽控制、H264 Simulcast 按带宽选层与 WebRTC 有界 Pacer | Opus 内置 FEC 支持上行 SDP 协商。SVC、切层时即时清队列和其他视频格式的完整 RTP 接入仍待完善 |
 | 断线恢复 | 信令恢复、参与者保留、同会话 ICE restart | 同进程内恢复，不包含服务重启或跨节点媒体迁移 |
 | TURN / STUN | UDP 中继、长期凭证认证、权限与通道、IPv4/IPv6 | 不支持 TURN TCP/TLS；TLS 传输组件尚未接入 WSS/TURN 监听 |
 | SIP | TCP 入站 `REGISTER`、Digest 鉴权、设备绑定的查询、续期和注销，以及 `INVITE` 的拒绝、取消和失败响应确认 | 注册表为进程内存，每个设备一个 `Contact`。来电入口覆盖失败响应流程，默认回 `501` |
@@ -358,11 +358,21 @@ PACKETIA_LOG_MODE=console PACKETIA_LOG_FORMAT=json PACKETIA_LOG_LEVEL=debug \
     └─ PacedSendQueue：按发送速率释放 RTP → UDP 发送队列 → socket
 ```
 
-分配器借鉴 LiveKit 的阶段划分，当前仍对单层视频做整流准入，音频优先预留，
-视频按优先级分配。提交时先扣除尚在暂停等待期内的发送占用，再恢复其他轨道。
+分配器借鉴 LiveKit 的阶段划分，音频优先预留，视频按优先级分配。
+单层视频按整流准入处理；Simulcast 视频按 SDP 中从低到高的 RID 顺序和各层近期实测码率，
+选择预算内可转发的层。提交时先扣除尚在暂停等待期内的发送占用，再恢复其他轨道或提交升层。
 默认使用目标带宽的 85%，暂停等待 300 ms，恢复等待 1000 ms，并要求 20% 恢复余量。
 过期或无效的预算保留已有视频允许状态；恢复余量不会计入实际请求带宽。
 源码对照、带宽变化量和具体算例见[下行分配阅读指南](docs/downlink-allocation-livekit.md)。
+
+未指定 RID 的 Simulcast 订阅自动选层，显式指定 RID 的订阅固定该编码源。
+切层时保持下行 SSRC，重建 RTP 序号和时间戳映射，清理重传及恢复缓存，并等待新层完整关键帧。
+每条订阅用 `media_generation` 标记切层代次，跨 Worker 任务携带投递时的代次，
+发送有效性回调继续传递到 Pacer 和 UDP 队列。旧代次包在处理或发送前丢弃，
+即使切回同一 RID 也不会重新放行；音频和其他订阅不受该视频切层影响。
+当前按出队检查释放旧包占用，尚未实现切层时定向清空队列；
+已经入队并分配序号的包被丢弃后，仍可能留下下行 RTP 序号空洞。
+[选层与代次校验](media/endpoint/DownlinkTrackManager.cpp) · [跨 Worker 投递](media/endpoint/SfuEndpoint.cpp)
 
 趋势检测已引入固定版本的 WebRTC `TrendlineEstimator`，保留原始源码、许可证与适配版本，
 并通过测试对照默认配置的逐步输出。包分组、接收速率估计和码率控制仍使用本项目实现。
@@ -410,7 +420,7 @@ Pacer 之后的 `UdpSendQueue` 同样有容量限制，默认最多 4096 包、4
 `SfuEndpoint::OnTrackPli()` 已使用发布端反馈快照中的 RTT 计算限流间隔，
 并通过同一发布轨道共享的 `KeyFrameRequestLimiter` 合并多个订阅者的请求。
 `DownlinkTrackManager::Tick()` 的重试调度仍固定为一秒，限流间隔变短不会自动提高它的触发频率。
-Simulcast/SVC 选层、RTT 驱动的完整重试调度和多协议适配仍待后续实现。
+SVC 选层、RTT 驱动的完整重试调度和多协议适配仍待后续实现。
 
 ## 日志
 
@@ -461,6 +471,25 @@ H.264 下行发送在 RTP 包上保留帧边界，`SendSideController` 用发送
 开启 `PACKETIA_QOS_LOG=1` 后，`qos_video_recovery_frame` 记录 H.264 恢复关键帧首包发出后 1 秒内开始发送、且收齐 TWCC 回执的帧。`keyframe` 标出本次恢复的关键帧，`size_bytes` 和 `packets` 记录帧大小与包数。`send_span_us` 和 `receive_span_us` 分别是帧内首尾包的发送和到达跨度。按同一进程内的 `transport_id`、`path_epoch`、`sender_ssrc` 和单调时间，可对齐帧样本与 `qos_track_state`、`qos_control_state`。[逐帧日志实现](media/quality/QosTrace.cpp) · [弱网复跑步骤](examples/webrtc-room/README.md#下行弱网实验)
 
 ## 近期改动与验证
+
+### 2026-12-23 SDP 协商拆分、Simulcast 选层与旧包失效
+
+- 将 SDP 会话校验、单媒体协商与协商状态管理拆分到独立实现。每条 m-line 通过 `MediaProcess` 依次处理编码和 RTP 扩展，保留 Offer 的 PT、扩展 ID 及合法方向；Answer 校验失败时保留原状态供重试。补充 SDP 模型、编解码器及协商接口注释。[媒体处理链](src/sdp/MediaProcessUnit.h) · [会话协商](src/sdp/SdpSessionNegotiation.cpp) · [媒体协商](src/sdp/SdpMediaNegotiation.cpp)
+- 支持发布端 RID/Simulcast 协商及按 SSRC 绑定编码层。兼容的重新协商保留各层身份和码率估计，发布轨道更新先准备与校验，再集中提交。TWCC 反馈能力要求同时协商出对应扩展。[协商校验](src/sdp/SdpMediaNegotiation.cpp) · [发布轨道更新](media/endpoint/SfuEndpointTracks.cpp)
+- 下行分配器根据共享预算、轨道优先级和各层近期实测码率自动选层，沿用音频优先、升降层等待和恢复余量。切层保留下行 SSRC，从新层完整关键帧恢复，并重新衔接源 RTP 序号与时间戳。[带宽分配](media/quality/DownlinkBandwidthAllocator.cpp) · [发送映射](protocol/Rtsp/Rtp/RtpForwardingState.h)
+- 订阅增加 `media_generation`，覆盖 Worker 投递和发送队列校验。旧媒体包及重传包在切层后永久失效，避免新层恢复或切回原 RID 后旧包再次发出。当前仍在出队时丢弃，定向释放旧包容量和消除已分配 RTP 序号空洞尚未实现。[失效检查](media/endpoint/DownlinkTrackManager.cpp) · [回归测试](protocol/Rtsp/Test/test_downlink_bandwidth.cpp)
+- 浏览器弱网脚本增加 `PACKETIA_SIMULCAST=1`，发布 q/f 两层 H.264，并检查限速降分辨率、恢复升分辨率和下行 SSRC 稳定；QoS 分配与状态事件增加 `selected_rid`。本次未运行真实 Chrome Simulcast 弱网实验。[运行步骤](examples/webrtc-room/README.md#下行弱网实验)
+
+本机相关 8 项 CTest 全部通过，弱网脚本使用 Node.js 24 完成语法检查。复测入口：
+
+```bash
+cmake --build build --target test_sdp_parser test_sdp_codec test_sdp_negotiator \
+  test_sdp_media_process test_rtp_input test_weak_network_manual \
+  test_media_pacer test_datagram_transport -j 6
+ctest --test-dir build --output-on-failure \
+  -R '^(test_sdp_parser|test_sdp_codec|test_sdp_negotiator|test_sdp_media_process|test_rtp_input|test_weak_network_manual|media_pacer|test_datagram_transport)$'
+node --check examples/webrtc-room/check-weak-network.mjs
+```
 
 ### 2026-12-17 下行恢复续探与逐帧诊断
 

@@ -72,6 +72,8 @@ struct WorkJob
     uint64_t target_id = 0;
     // Optional negotiated media binding (e.g. an RTSP SETUP track).
     std::string media_track_id;
+    // Subscription media generation captured before cross-worker forwarding.
+    uint64_t media_generation = 0;
     WorkType type = WorkType::Invalid;
 
     // Byte ownership and bounds always travel together across the queue.

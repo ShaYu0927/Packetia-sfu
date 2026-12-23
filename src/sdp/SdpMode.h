@@ -16,7 +16,7 @@
 namespace sdp 
 {
 
-/// 单行解析结果。以 a=mid:1 为例，type 为 'a'，value 为 "mid:1"。
+/// @brief 单行解析结果。以 a=mid:1 为例，type 为 'a'，value 为 "mid:1"。
 struct SdpLine
 {
     char type = '\0';
@@ -25,14 +25,14 @@ struct SdpLine
     int line_no = 0;
 };
 
-/// a= 属性按首个冒号拆分。rtcp-mux 这类无参数属性的 value 为空。
+/// @brief a= 属性按首个冒号拆分。rtcp-mux 这类无参数属性的 value 为空。
 struct SdpAttribute
 {
     std::string key;
     std::string value;
 };
 
-/// c= 连接信息，依次对应网络类型、地址类型和地址，如 IN IP4 0.0.0.0。
+/// @brief c= 连接信息，依次对应网络类型、地址类型和地址，如 IN IP4 0.0.0.0。
 struct SdpConnection
 {
     std::string net_type;
@@ -40,7 +40,7 @@ struct SdpConnection
     std::string address;
 };
 
-/// a=rtpmap 将当前媒体段的载荷类型（PT）映射到编码名、RTP 时钟频率和可选声道数。
+/// @brief a=rtpmap 将当前媒体段的载荷类型（PT）映射到编码名、RTP 时钟频率和可选声道数。
 struct SdpRtpMap
 {
     int payloadType = -1;
@@ -49,31 +49,33 @@ struct SdpRtpMap
     int channels = 0;   ///< 0 表示 rtpmap 省略了声道数。
 };
 
-/// a=fmtp 中指定 PT 的编码参数。params 保留 PT 之后的参数串。
+/// @brief a=fmtp 中指定 PT 的编码参数。params 保留 PT 之后的参数串。
 struct SdpFmtp
 {
     int payloadType = -1;
     std::string params;
 };
 
-/// Generic 保留通用 SDP 字段，WebRtc 进一步解析编解码器、传输参数和媒体方向。
+/// @brief Generic 保留通用 SDP 字段，WebRtc 进一步解析编解码器、传输参数和媒体方向。
 enum class SdpProfile { Generic, WebRtc };
 
-/// a=rtcp-fb 的反馈能力。例如 nack pli 的 type 为 nack，parameter 为 pli。
+/// @brief a=rtcp-fb 的反馈能力。例如 nack pli 的 type 为 nack，parameter 为 pli。
 struct RtcpFeedback
 {
     std::string type;
     std::string parameter;
 
+    /// @brief 构造空的 RTCP 反馈描述。
     RtcpFeedback() = default;
 
+    /// @brief 用反馈类型及可选参数描述一项反馈能力。
     RtcpFeedback(const std::string& type_, const std::string& parameter_ = "")
         : type(type_), parameter(parameter_)
     {
     }
 };
 
-/// 由信令指定的描述类型，SDP 正文中没有对应字段。
+/// @brief 由信令指定的描述类型，SDP 正文中没有对应字段。
 enum class SdpType
 {
     Offer,
@@ -82,7 +84,7 @@ enum class SdpType
     Rollback   ///< 回滚尚未完成的协商。
 };
 
-/// ICE 连接检查使用的凭据、候选地址和能力声明。
+/// @brief ICE 连接检查使用的凭据、候选地址和能力声明。
 struct IceParameters
 {
     std::string ufrag;
@@ -93,7 +95,7 @@ struct IceParameters
     bool endOfCandidates = false;         ///< 当前描述是否声明候选收集结束，与连通性检查结果无关。
 };
 
-/// a=setup 指定 DTLS 握手角色，独立于媒体的收发方向。
+/// @brief a=setup 指定 DTLS 握手角色，独立于媒体的收发方向。
 enum class DtlsSetup
 {
     Unspecified,
@@ -103,27 +105,27 @@ enum class DtlsSetup
     HoldConn
 };
 
-/// a=fingerprint 中的哈希算法和证书指纹，用于核对 DTLS 握手收到的证书。
+/// @brief a=fingerprint 中的哈希算法和证书指纹，用于核对 DTLS 握手收到的证书。
 struct DtlsFingerprint
 {
     std::string algorithm;
     std::string value;
 };
 
-/// 一条 DTLS 传输的角色和证书指纹，可声明多种哈希算法。
+/// @brief 一条 DTLS 传输的角色和证书指纹，可声明多种哈希算法。
 struct DtlsParameters
 {
     DtlsSetup setup = DtlsSetup::Unspecified;
     std::vector<DtlsFingerprint> fingerprints;
 };
 
-/// a=group:BUNDLE 按声明顺序列出共用传输的媒体段 MID。
+/// @brief a=group:BUNDLE 按声明顺序列出共用传输的媒体段 MID。
 struct BundleParameters
 {
     std::vector<std::string> mids;
 };
 
-/// 以当前 SDP 的生成方为视角。例如远端的 SendOnly 对应本地的 RecvOnly。
+/// @brief 以当前 SDP 的生成方为视角。例如远端的 SendOnly 对应本地的 RecvOnly。
 enum class MediaDirection
 {
     SendRecv,
@@ -132,7 +134,7 @@ enum class MediaDirection
     Inactive
 };
 
-/// WebRTC 按 PT 汇总的编码配置，合并 rtpmap、fmtp 和该 PT 专属的 RTCP 反馈。
+/// @brief WebRTC 按 PT 汇总的编码配置，合并 rtpmap、fmtp 和该 PT 专属的 RTCP 反馈。
 struct RtpCodecParameters
 {
     int payloadType = -1;
@@ -143,7 +145,7 @@ struct RtpCodecParameters
     std::vector<RtcpFeedback> rtcpFeedback;
 };
 
-/// a=extmap 将 RTP 包头扩展的数字 ID 映射到 URI，收发时按协商结果识别扩展。
+/// @brief a=extmap 将 RTP 包头扩展的数字 ID 映射到 URI，收发时按协商结果识别扩展。
 struct RtpHeaderExtensionParameters
 {
     int id = 0;
@@ -152,21 +154,21 @@ struct RtpHeaderExtensionParameters
     std::string attributes;
 };
 
-/// 同一同步源的多条 a=ssrc 属性归入一项，例如 cname 和 msid。
+/// @brief 同一同步源的多条 a=ssrc 属性归入一项，例如 cname 和 msid。
 struct RtpSsrcParameters
 {
     uint32_t ssrc = 0;
     std::vector<sdp::SdpAttribute> attributes;
 };
 
-/// a=ssrc-group 中相关联的源。SSRC 顺序取决于分组语义，例如 FID 中主源在前。
+/// @brief a=ssrc-group 中相关联的源。SSRC 顺序取决于分组语义，例如 FID 中主源在前。
 struct RtpSsrcGroup
 {
     std::string semantics;
     std::vector<uint32_t> ssrcs;
 };
 
-/// a=rid 声明一条 RTP 编码流及其限制。同一媒体段的多个 RID 可以使用相同的 PT。
+/// @brief a=rid 声明一条 RTP 编码流及其限制。同一媒体段的多个 RID 可以使用相同的 PT。
 /// 可选上限未赋值时，表示该 RID 没有声明对应限制。
 struct RidDescription
 {
@@ -180,14 +182,14 @@ struct RidDescription
     std::optional<uint32_t> max_kbps;  ///< 模型内码率上限，单位为 kbit/s。
 };
 
-/// a=simulcast 列表中的一个 RID 引用，例如 ~q 表示 q 层初始暂停。
+/// @brief a=simulcast 列表中的一个 RID 引用，例如 ~q 表示 q 层初始暂停。
 struct SimulcastLayer
 {
     std::string rid;
     bool paused = false;
 };
 
-/// 按声明顺序分别保存收发层。例如 send q;f 对应 send_layers 中的 q、f。
+/// @brief 按声明顺序分别保存收发层。例如 send q;f 对应 send_layers 中的 q、f。
 /// 当前每层只保存一个 RID，无法表达逗号分隔的同层备选编码。
 struct SimulcastDescription
 {
@@ -214,9 +216,9 @@ struct SdpMedia
     std::vector<SdpRtpMap> rtpmaps;
     std::vector<SdpFmtp> fmtps;
 
-    /// 只查当前媒体段的 attributes，返回首个匹配值。缺失和无参数属性均返回空串。
+    /// @brief 只查当前媒体段的 attributes，返回首个匹配值。缺失和无参数属性均返回空串。
     std::string GetAttribute(const std::string& key) const;
-    /// 判断 attributes 中是否存在该键。已解析到专用字段的属性应直接读取对应成员。
+    /// @brief 判断 attributes 中是否存在该键。已解析到专用字段的属性应直接读取对应成员。
     bool HasAttribute(const std::string& key) const;
 
     int portCount = 1;  ///< m= 端口后的可选数量，例如 5004/2 表示两个端口。
@@ -239,7 +241,7 @@ struct SdpMedia
     std::vector<std::string> msids;
 };
 
-/// o= 描述会话发起者。sess_id 标识会话，sess_version 用于判断描述是否更新。
+/// @brief o= 描述会话发起者。sess_id 标识会话，sess_version 用于判断描述是否更新。
 struct SdpOrigin
 {
     std::string username;
@@ -251,7 +253,7 @@ struct SdpOrigin
 };
 
 
-/// 一份完整的 SDP，medias 按 m= 出现顺序保存，协商时依此对应 Offer 和 Answer。
+/// @brief 一份完整的 SDP，medias 按 m= 出现顺序保存，协商时依此对应 Offer 和 Answer。
 struct SdpSession
 {
     int version = 0;  ///< v= 协议版本，通常为 0，独立于 o= 中的会话版本。
@@ -273,12 +275,13 @@ struct SdpSession
 
 
 
-/// 通用 SDP 单行解析接口，各字段解析器共享会话和当前媒体段的上下文。
+/// @brief 通用 SDP 单行解析接口，各字段解析器共享会话和当前媒体段的上下文。
 class ISdpFieldParser
 {
 public:
+    /// @brief 允许通过解析器接口释放具体实现。
     virtual ~ISdpFieldParser() = default;
-    /// 首个 m= 之前 current_media 为空。解析 m= 时更新该指针，后续字段写入对应媒体段。
+    /// @brief 首个 m= 之前 current_media 为空。解析 m= 时更新该指针，后续字段写入对应媒体段。
     /// 解析失败时返回 false，并通过 err 说明原因。
     virtual bool Parse(const SdpLine& line,
                        SdpSession& session,

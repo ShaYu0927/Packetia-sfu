@@ -67,6 +67,12 @@ public:
         /* 转发发生中断，使用当前包重新建立序列号映射基准。 */
         if (rebase_pending_)
         {
+            // 不同 RID 的源时钟起点独立，切层后的首帧接续下行播放时间。
+            if (switch_step_ && started_ && has_sent_)
+            {
+                base_in_ts_ = source_ts;
+                base_out_ts_ = last_out_ts_ + switch_step_;
+            }
             /* 按现有时间戳映射计算当前包的输出时间戳。 */
             const auto mapped = started_ ? base_out_ts_ + (source_ts - base_in_ts_) : source_ts;
 
@@ -88,9 +94,7 @@ public:
              *
              * 这样可隐藏主动跳过的一段上游序列号。
              */
-            base_out_seq_ = has_sent_
-                ? uint16_t(last_out_seq_ + 1)
-                : base_in_seq_;
+            base_out_seq_ = has_sent_ ? uint16_t(last_out_seq_ + 1) : base_in_seq_;
 
             /* 记录恢复边界，后续拒绝比这个位置更旧的包。 */
             resume_floor_seq_ = base_in_seq_;
@@ -125,8 +129,7 @@ public:
          * 正常转发期间保留上游序号间隔；
          * 只有重新设置基准时才会跳过中断区间。
          */
-        out_seq = uint16_t(
-            base_out_seq_ + uint16_t(source_seq - base_in_seq_));
+        out_seq = uint16_t(base_out_seq_ + uint16_t(source_seq - base_in_seq_));
 
         /* 首次准备媒体包时，建立时间戳映射基准。 */
         if (!started_)
@@ -161,19 +164,20 @@ public:
 
         /* 恢复后的媒体包已成功发送，结束本次重新设置基准。 */
         rebase_pending_ = false;
+        switch_step_ = 0;
 
         /* 扩展源时间戳只向前更新，避免迟到包改变回绕参考点。 */
         if (has_resume_floor_)
         {
-            latest_source_ts_ =
-                std::max(latest_source_ts_, source_ts);
+            latest_source_ts_ = std::max(latest_source_ts_, source_ts);
         }
     }
 
     /* 标记转发中断，下一次 Prepare() 将重新建立序列号基准。 */
-    void BeginDiscontinuity()
+    void BeginDiscontinuity(uint32_t switch_step = 0)
     {
         rebase_pending_ = true;
+        if (switch_step) switch_step_ = switch_step;
     }
 
     /*
@@ -209,6 +213,7 @@ public:
 
 private:
     bool started_ = false;          /* 是否已初始化媒体映射基准。 */
+    uint32_t switch_step_ = 0;
     bool has_sent_ = false;         /* 是否已发送过媒体或 Padding。 */
     bool rebase_pending_ = false;   /* 是否等待中断后的基准重建及发送提交。 */
     bool has_resume_floor_ = false; /* 是否已建立恢复点过滤边界。 */

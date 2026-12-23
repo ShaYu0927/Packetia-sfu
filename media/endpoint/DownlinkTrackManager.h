@@ -91,7 +91,8 @@ public:
      * @param route 对应的下行订阅路由。
      * @param packet 源轨道收到的 RTP 包视图。
      */
-    void Deliver(const std::shared_ptr<Subscription>& route, common::BufferView packet);
+    void Deliver(const std::shared_ptr<Subscription>& route, common::BufferView packet, const std::string& rid = {},
+        std::optional<uint64_t> generation = {});
 
     /**
      * @brief 设置请求调度下行维护的回调。

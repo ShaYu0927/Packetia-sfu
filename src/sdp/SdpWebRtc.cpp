@@ -1,3 +1,8 @@
+/**
+ * @file SdpWebRtc.cpp
+ * @brief Decode WebRTC attributes and reconstruct them for SDP serialization.
+ */
+
 #include "SdpWebRtc.h"
 #include "StringUtil.h"
 
@@ -14,13 +19,16 @@ namespace sdp::detail
 {
 namespace
 {
+/// @brief Carry an attribute validation failure to the WebRTC parser entry point.
 struct ParseError : std::runtime_error { using std::runtime_error::runtime_error; };
 
+/// @brief Raise a parse error when a WebRTC field violates a required constraint.
 void Require(bool condition, const std::string& message)
 {
     if (!condition) throw ParseError(message);
 }
 
+/// @brief Split an attribute value into whitespace-delimited fields.
 std::vector<std::string> Words(const std::string& text)
 {
     std::vector<std::string> result;
@@ -29,6 +37,7 @@ std::vector<std::string> Words(const std::string& text)
     return result;
 }
 
+/// @brief Parse a decimal attribute field within the allowed numeric range.
 uint64_t Number(const std::string& text, uint64_t maximum, const std::string& field)
 {
     uint64_t value = 0;
@@ -39,6 +48,7 @@ uint64_t Number(const std::string& text, uint64_t maximum, const std::string& fi
     return value;
 }
 
+/// @brief Require a nonempty printable ASCII token without spaces.
 void Token(const std::string& text, const std::string& field)
 {
     Require(!text.empty() && std::all_of(text.begin(), text.end(), [](unsigned char ch) {
@@ -46,16 +56,19 @@ void Token(const std::string& text, const std::string& field)
     }), "Invalid token in " + field);
 }
 
+/// @brief Reject a second occurrence of a single-valued attribute.
 void Once(std::set<std::string>& seen, const std::string& key)
 {
     Require(seen.insert(key).second, "Duplicate SDP attribute: " + key);
 }
 
+/// @brief Check that a flag attribute has no value.
 void Flag(const sdp::SdpAttribute& attribute)
 {
     Require(attribute.value.empty(), "Unexpected value on a=" + attribute.key);
 }
 
+/// @brief Convert an SDP direction token to the corresponding media direction.
 MediaDirection Direction(const std::string& text)
 {
     if (text == "sendrecv") return MediaDirection::SendRecv;
@@ -65,11 +78,13 @@ MediaDirection Direction(const std::string& text)
     throw ParseError("Invalid media direction: " + text);
 }
 
+/// @brief Recognize the four SDP media direction keywords.
 bool IsDirection(const std::string& text)
 {
     return text == "sendrecv" || text == "sendonly" || text == "recvonly" || text == "inactive";
 }
 
+/// @brief Check the required ICE candidate fields and numeric bounds.
 void ValidateCandidate(const std::string& value)
 {
     const auto fields = Words(value);
@@ -86,6 +101,7 @@ void ValidateCandidate(const std::string& value)
     }
 }
 
+/// @brief Decode a DTLS fingerprint and check its digest length and byte format.
 DtlsFingerprint Fingerprint(const std::string& value)
 {
     const auto fields = Words(value);
@@ -104,6 +120,7 @@ DtlsFingerprint Fingerprint(const std::string& value)
     return {algorithm, std::move(digest)};
 }
 
+/// @brief Parse the extension ID, optional direction, URI and extension attributes.
 RtpHeaderExtensionParameters Extension(const std::string& value)
 {
     const auto fields = Words(value);
@@ -123,6 +140,7 @@ RtpHeaderExtensionParameters Extension(const std::string& value)
     return result;
 }
 
+/// @brief Apply transport, direction and extension attributes at session or media scope.
 void CommonAttributes(const std::vector<sdp::SdpAttribute>& attributes,
     IceParameters& ice, DtlsParameters& dtls, MediaDirection& direction,
     std::vector<RtpHeaderExtensionParameters>& extensions)
@@ -201,6 +219,7 @@ void CommonAttributes(const std::vector<sdp::SdpAttribute>& attributes,
     }
 }
 
+/// @brief Resolve a supported static payload type without an explicit rtpmap.
 RtpCodecParameters StaticCodec(const std::string& media, int payload)
 {
     RtpCodecParameters result;
@@ -218,11 +237,13 @@ RtpCodecParameters StaticCodec(const std::string& media, int payload)
     return result;
 }
 
+/// @brief Recognize media sections using an RTP transport profile.
 bool IsRtp(const sdp::SdpMedia& media)
 {
     return media.proto.find("RTP/") != std::string::npos;
 }
 
+/// @brief Assemble codec mappings, format parameters and feedback in m-line order.
 void CodecAttributes(SdpMedia& media)
 {
     if (!IsRtp(media)) return;
@@ -287,6 +308,7 @@ void CodecAttributes(SdpMedia& media)
     }
 }
 
+/// @brief Decode media identity, source groups, RTCP settings and codec attributes.
 void MediaAttributes(SdpMedia& media)
 {
     std::set<std::string> seen;
@@ -366,6 +388,7 @@ void MediaAttributes(SdpMedia& media)
     Require(!media.mid.empty(), "Missing media MID");
     CodecAttributes(media);
 }
+/// @brief Remove attribute entries represented by dedicated model fields.
 void RemoveModeledAttributes(std::vector<SdpAttribute>& attributes)
 {
     attributes.erase(std::remove_if(attributes.begin(), attributes.end(), [](const auto& attribute) {
@@ -385,6 +408,7 @@ void RemoveModeledAttributes(std::vector<SdpAttribute>& attributes)
     }), attributes.end());
 }
 
+/// @brief Convert a media direction to its SDP keyword.
 const char* DirectionName(MediaDirection direction)
 {
     switch (direction)
@@ -396,6 +420,7 @@ const char* DirectionName(MediaDirection direction)
     }
 }
 
+/// @brief Append the selected ICE and DTLS attributes for serialization.
 void AddTransport(std::vector<SdpAttribute>& attributes, const IceParameters& ice,
                   const DtlsParameters& dtls, bool sessionLevel = false)
 {
@@ -429,6 +454,7 @@ void AddTransport(std::vector<SdpAttribute>& attributes, const IceParameters& ic
     for (const auto& fp : dtls.fingerprints) attributes.push_back({"fingerprint", fp.algorithm + " " + fp.value});
 }
 
+/// @brief Emit RTCP feedback attributes for a payload type or wildcard.
 void AddFeedback(std::vector<SdpAttribute>& attributes, const std::string& pt,
                  const std::vector<RtcpFeedback>& feedback)
 {

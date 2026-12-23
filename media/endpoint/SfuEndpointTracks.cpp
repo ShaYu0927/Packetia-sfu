@@ -2,6 +2,7 @@
 #include "MediaStreamAffinity.h"
 #include "SdpTrackBinding.h"
 #include "Sdp.h"
+#include "Simulcast.h"
 #include "RtpTrackAdapter.h"
 #include "RtpHeaderExtensions.h"
 
@@ -12,6 +13,40 @@ namespace media
 {
 namespace
 {
+bool HasLiveSubscribers(const endpoint::PublishedTrack& track)
+{
+    for (const auto& weak : track.subscribers)
+        if (const auto route = weak.lock(); route && !route->Closed()) return true;
+    return false;
+}
+
+bool HasRepairGroup(const sdp::SdpMedia& media)
+{
+    for (const auto& group : media.ssrcGroups)
+        if (group.semantics == "FID" || group.semantics == "FEC" || group.semantics == "FEC-FR") return true;
+    return false;
+}
+
+// Keep each RID's SSRC and rate estimator across compatible reoffers.
+bool ConfigureLayers(endpoint::PublishedTrack& track, const sdp::SdpMedia& media)
+{
+    const auto ids = sdp::SimulcastRids(media, "recv");
+    const auto extension = FindRtpExtensionId(media, sdp::kRidUri);
+    if (media.HasAttribute("simulcast") && (ids.empty() || !extension || media.media != "video")) return false;
+    const bool same = ids.size() == track.layers.size() &&
+        std::equal(ids.begin(), ids.end(), track.layers.begin(),
+            [](const auto& id, const auto& layer) { return id == layer.rid; });
+    if (!same)
+    {
+        // Live senders cannot change their RTP sequence base during a reoffer.
+        if (HasLiveSubscribers(track)) return false;
+        track.layers.clear();
+        for (const auto& id : ids) track.layers.emplace_back().rid = id;
+    }
+    track.rid_extension_id = ids.empty() ? 0 : extension;
+    return true;
+}
+
 /**
  * 比较影响媒体解码的编码参数。
  * channels 至少按 1 处理，因此 0 和 1 在这里视为等价。
@@ -91,216 +126,252 @@ bool SfuEndpoint::AddPublishedTrack(const std::string& id, const sdp::SdpMedia& 
 {
     std::lock_guard<std::recursive_mutex> guard(runtime_mutex_);
     ::TrackInfo info;
-    if (!BuildRtpTrackInfo(media, track_index, info)) return false;
-    for (const auto& group : media.ssrcGroups)
-        if (group.semantics == "FID" || group.semantics == "FEC" || group.semantics == "FEC-FR") return false;
+    if (HasRepairGroup(media) || !BuildRtpTrackInfo(media, track_index, info)) return false;
     for (const auto& ssrc : media.ssrcs)
         if (ssrc_bindings_.count(ssrc.ssrc)) return false;
+    PublishedTrack layers;
+    if (!ConfigureLayers(layers, media)) return false;
     if (!AddPublishedTrack(id, std::make_shared<RtpTrackDescription>(info), media.mid,
         FindRtpExtensionId(media, "urn:ietf:params:rtp-hdrext:sdes:mid"))) return false;
+    auto& track = published_tracks_.at(id);
+    track.layers = std::move(layers.layers);
+    track.rid_extension_id = layers.rid_extension_id;
     for (const auto& ssrc : media.ssrcs) BindSsrc(id, ssrc.ssrc);
     return true;
 }
 
-/**
- * 根据新的媒体协商结果更新整套发布轨道。
- * 输入的每个媒体项必须有唯一、非空的 MID，并且只包含一个选定的编码。
- * 优先按 MID 复用旧轨道身份；新轨道分配新索引；消失的旧轨道进入暂停集合。
- * 活动订阅不允许不兼容的编码变化或当前发送器无法处理的源 SSRC 切换。
- * 先构建和校验临时容器，再集中替换；提交阶段被调用函数的异常行为另需确认。
- * 函数使用 function-try-block，捕获 std::bad_alloc 并返回 false。
- */
-bool SfuEndpoint::ReplacePublishedTracks(const std::vector<sdp::SdpMedia>& medias)
+namespace
 {
-    // 候选轨道只保存新协商信息；此阶段不修改端点当前运行状态。
-    struct Candidate
-    {
-        ::TrackInfo info;
-        std::string mid;
-        uint8_t mid_extension = 0;
-        std::vector<uint32_t> ssrcs;
-    };
-    // 检查新配置内部的 MID 和显式 SSRC 是否重复。
-    std::vector<Candidate> candidates;
+struct TrackCandidate
+{
+    const sdp::SdpMedia& media;
+    ::TrackInfo info;
+    uint8_t mid_extension;
+    std::vector<uint32_t> ssrcs;
+};
+
+/** @brief 在加锁前校验协商结果，确保 MID 和显式 SSRC 在本次发布中唯一。 */
+bool BuildTrackCandidates(const std::vector<sdp::SdpMedia>& medias, std::vector<TrackCandidate>& candidates)
+{
     std::unordered_set<std::string> mids;
-    std::unordered_set<uint32_t> offeredSsrcs;
+    std::unordered_set<uint32_t> sources;
+    candidates.reserve(medias.size());
     for (const auto& media : medias)
     {
-        if (media.mid.empty() || !mids.insert(media.mid).second || media.codecs.size() != 1) return false;
+        if (media.mid.empty() || !mids.insert(media.mid).second) return false;
+        if (media.codecs.size() != 1 || HasRepairGroup(media)) return false;
         const auto& codec = media.codecs.front();
         if (codec.payloadType < 0 || codec.payloadType > 127 || codec.clockRate <= 0 || codec.channels < 0)
             return false;
-        for (const auto& group : media.ssrcGroups)
-            if (group.semantics == "FID" || group.semantics == "FEC" || group.semantics == "FEC-FR") return false;
-        Candidate candidate;
+
+        TrackCandidate candidate{media, {}, FindRtpExtensionId(media, "urn:ietf:params:rtp-hdrext:sdes:mid"), {}};
         if (!BuildRtpTrackInfo(media, 0, candidate.info)) return false;
-        candidate.mid = media.mid;
-        candidate.mid_extension = FindRtpExtensionId(media, "urn:ietf:params:rtp-hdrext:sdes:mid");
         for (const auto& source : media.ssrcs)
         {
-            if (!source.ssrc || !offeredSsrcs.insert(source.ssrc).second) return false;
+            if (!source.ssrc || !sources.insert(source.ssrc).second) return false;
             candidate.ssrcs.push_back(source.ssrc);
         }
         candidates.push_back(std::move(candidate));
     }
-    // 收集需要清理订阅发送器的目标端点，解锁后再向其所属 Worker 投递任务
-    std::vector<std::weak_ptr<SfuEndpoint>> prune;
+    return true;
+}
+
+bool ContainsSsrc(const std::vector<uint32_t>& sources, uint32_t ssrc)
+{
+    return std::find(sources.begin(), sources.end(), ssrc) != sources.end();
+}
+}
+
+/** @brief 持锁准备一次发布变更。只有 Commit 会修改端点和现有订阅。 */
+struct SfuEndpoint::PublishedTrackUpdate
+{
+    explicit PublishedTrackUpdate(SfuEndpoint& source)
+        : endpoint(source), paused(source.paused_published_tracks_), retired(source.retired_ssrcs_) {}
+
+    bool Prepare(std::vector<TrackCandidate>& candidates)
+    {
+        // 暂停的轨道仍占用原索引，恢复时要沿用它。
+        int highest = -1;
+        for (const auto& [id, track] : endpoint.published_tracks_)
+            highest = std::max(highest, track.description->getTrackIndex());
+        for (const auto& [id, saved] : paused)
+            highest = std::max(highest, saved.track.description->getTrackIndex());
+        if (highest == std::numeric_limits<int>::max()) return false;
+
+        int nextIndex = highest + 1;
+        for (auto& candidate : candidates)
+            if (!StageTrack(candidate, nextIndex)) return false;
+
+        PauseMissingTracks();
+        for (const auto& [ssrc, id] : endpoint.ssrc_bindings_)
+        {
+            const bool removed = !bindings.count(ssrc);
+            if (removed) retired.insert(ssrc);
+            if (removed || reset.count(id)) removeReceivers.push_back(ssrc);
+        }
+        return true;
+    }
+
+    std::vector<std::shared_ptr<Subscription>> Commit()
+    {
+        for (const auto ssrc : removeReceivers) endpoint.RemoveMediaStreamOnOwner(ssrc);
+        for (const auto& route : deactivate) route->Close();
+        endpoint.published_tracks_.swap(tracks);
+        endpoint.paused_published_tracks_.swap(paused);
+        endpoint.ssrc_bindings_.swap(bindings);
+        endpoint.retired_ssrcs_.swap(retired);
+        return std::move(deactivate);
+    }
+
+private:
+    struct TrackMatch
+    {
+        std::string id;
+        const PublishedTrack* track;
+        const PausedPublishedTrack* saved;
+    };
+
+    TrackMatch FindByMid(const std::string& mid) const
+    {
+        for (const auto& [id, track] : endpoint.published_tracks_)
+            if (track.mid == mid || (track.mid.empty() && id == mid)) return {id, &track, nullptr};
+        for (const auto& [id, saved] : paused)
+            if (saved.track.mid == mid) return {id, &saved.track, &saved};
+        return {mid, nullptr, nullptr};
+    }
+
+    std::vector<uint32_t> BoundSsrcs(const std::string& id) const
+    {
+        std::vector<uint32_t> sources;
+        for (const auto& [ssrc, owner] : endpoint.ssrc_bindings_)
+            if (owner == id) sources.push_back(ssrc);
+        return sources;
+    }
+
+    bool StageTrack(TrackCandidate& candidate, int& nextIndex)
+    {
+        const auto match = FindByMid(candidate.media.mid);
+        const auto& id = match.id;
+        if (tracks.count(id)) return false;
+
+        if (match.track)
+        {
+            const auto& old = match.track->description->getTrackInfo();
+            candidate.info.track_index = old.track_index;
+            if (!SameEncoding(old, candidate.info) && HasLiveSubscribers(*match.track)) return false;
+            if (!SameReceiver(old, candidate.info)) reset.insert(id);
+        }
+        else
+        {
+            if (endpoint.published_tracks_.count(id) || paused.count(id) || endpoint.retired_track_ids_.count(id))
+                return false;
+            if (nextIndex == std::numeric_limits<int>::max()) return false;
+            candidate.info.track_index = nextIndex++;
+        }
+
+        PublishedTrack track = match.track ? *match.track : PublishedTrack();
+        track.description = std::make_shared<RtpTrackDescription>(candidate.info);
+        track.mid = candidate.media.mid;
+        track.mid_extension_id = candidate.mid_extension;
+        if (!ConfigureLayers(track, candidate.media)) return false;
+        if (candidate.ssrcs.empty())
+            candidate.ssrcs = match.saved ? match.saved->ssrcs : BoundSsrcs(id);
+        if (!BindSources(match, track, candidate.ssrcs)) return false;
+
+        tracks.emplace(id, std::move(track));
+        paused.erase(id);
+        return true;
+    }
+
+    bool BindSources(const TrackMatch& match, PublishedTrack& track, const std::vector<uint32_t>& sources)
+    {
+        for (const auto ssrc : sources)
+        {
+            const auto old = endpoint.ssrc_bindings_.find(ssrc);
+            if (old != endpoint.ssrc_bindings_.end() && old->second != match.id) return false;
+
+            // 只有原轨道恢复时才允许重新使用它保留的退役 SSRC。
+            if (endpoint.retired_ssrcs_.count(ssrc) && (!match.saved || !ContainsSsrc(match.saved->ssrcs, ssrc)))
+                return false;
+            for (const auto& [id, saved] : paused)
+                if (id != match.id && ContainsSsrc(saved.ssrcs, ssrc)) return false;
+            if (!bindings.emplace(ssrc, match.id).second) return false;
+            retired.erase(ssrc);
+        }
+
+        // 重协商不能绕过订阅端的切层流程直接替换当前源。
+        for (const auto& weak : track.subscribers)
+        {
+            const auto route = weak.lock();
+            if (!route || route->Closed()) continue;
+            const auto ssrc = route->layers.empty() ? route->source_ssrc :
+                track.layers[route->selected_layer.load()].ssrc;
+            if (ssrc && !ContainsSsrc(sources, *ssrc)) return false;
+        }
+        for (auto& layer : track.layers)
+            if (layer.ssrc && !bindings.count(*layer.ssrc)) layer.ssrc.reset();
+        return true;
+    }
+
+    void PauseMissingTracks()
+    {
+        for (const auto& [id, track] : endpoint.published_tracks_)
+        {
+            if (tracks.count(id)) continue;
+            PausedPublishedTrack saved{track, BoundSsrcs(id)};
+            saved.track.subscribers.clear();
+            paused.insert_or_assign(id, std::move(saved));
+            for (const auto& weak : track.subscribers)
+                if (auto route = weak.lock(); route && !route->Closed()) deactivate.push_back(std::move(route));
+        }
+    }
+
+    SfuEndpoint& endpoint;
+    std::unordered_map<std::string, PublishedTrack> tracks;
+    std::unordered_map<std::string, PausedPublishedTrack> paused;
+    std::unordered_map<uint32_t, std::string> bindings;
+    std::unordered_set<uint32_t> retired;
+    std::unordered_set<std::string> reset;
+    std::vector<uint32_t> removeReceivers;
+    std::vector<std::shared_ptr<Subscription>> deactivate;
+};
+
+/** @brief 按 MID 更新发布轨道，整批校验通过后再替换现有绑定。 */
+bool SfuEndpoint::ReplacePublishedTracks(const std::vector<sdp::SdpMedia>& medias)
+{
+    std::vector<TrackCandidate> candidates;
+    if (!BuildTrackCandidates(medias, candidates)) return false;
+
+    std::vector<std::shared_ptr<Subscription>> closed;
     {
         std::lock_guard<std::recursive_mutex> guard(runtime_mutex_);
         if (GetState() == State::kStopped || GetState() == State::kStopping) return false;
-        std::unordered_map<std::string, PublishedTrack> tracks;
-        std::unordered_map<uint32_t, std::string> bindings;
-        auto paused = paused_published_tracks_;
-        auto retired = retired_ssrcs_;
-        std::unordered_set<std::string> reset;
-        std::vector<std::shared_ptr<Subscription>> deactivate;
-        int nextIndex = 0;
-        const auto reserveIndex = [&](const PublishedTrack& track)
-        {
-            const int index = track.description->getTrackIndex();
-            if (index == std::numeric_limits<int>::max()) return false;
-            nextIndex = std::max(nextIndex, index + 1);
-            return true;
-        };
 
-        // 新索引从当前轨道和暂停轨道使用过的最大索引之后开始分配。
-        // 保留旧索引，使轨道在重新协商或恢复时尽量保持内部身份稳定。
-        for (const auto& entry : published_tracks_) if (!reserveIndex(entry.second)) return false;
-        for (const auto& entry : paused) if (!reserveIndex(entry.second.track)) return false;
-
-        for (auto& candidate : candidates)
-        {
-            // 新轨道默认以 MID 作为业务 ID；找到旧轨道后沿用原有业务 ID。
-            std::string id = candidate.mid;
-            const PublishedTrack* previous = nullptr;
-            const PausedPublishedTrack* suspended = nullptr;
-            for (const auto& entry : published_tracks_)
-                if (entry.second.mid == candidate.mid || (entry.second.mid.empty() && entry.first == candidate.mid))
-                {
-                    id = entry.first;
-                    previous = &entry.second;
-                    break;
-                }
-            // 当前发布集合没有匹配项时，再查找之前暂停保存的轨道。
-            if (!previous)
-                for (const auto& entry : paused)
-                    if (entry.second.track.mid == candidate.mid)
-                    {
-                        id = entry.first;
-                        previous = &entry.second.track;
-                        suspended = &entry.second;
-                        break;
-                    }
-            
-            // 防止新候选之间冲突，以及新身份占用已有、暂停或退役的轨道 ID。
-            if (tracks.count(id) || (!previous && (published_tracks_.count(id) || paused.count(id) ||
-                retired_track_ids_.count(id)))) return false;
-            if (!previous && nextIndex == std::numeric_limits<int>::max()) return false;
-            candidate.info.track_index = previous ? previous->description->getTrackIndex() : nextIndex++;
-            PublishedTrack track;
-            if (previous)
-            {
-                track = *previous;
-                const auto& oldInfo = previous->description->getTrackInfo();
-                // 有活动订阅时拒绝编码变更，避免现有下游继续按旧编码解释 RTP。
-                if (!SameEncoding(oldInfo, candidate.info))
-                    for (const auto& weak : previous->subscribers)
-                        if (const auto route = weak.lock(); route && !route->Closed()) return false;
-                // PT/TWCC 等接收参数改变后，旧接收状态不再继续沿用。
-                if (!SameReceiver(oldInfo, candidate.info)) reset.insert(id);
-            }
-            track.description = std::make_shared<RtpTrackDescription>(candidate.info);
-            track.mid = candidate.mid;
-            track.mid_extension_id = candidate.mid_extension;
-            
-            // 新媒体项没有显式声明 SSRC 时，恢复暂停轨道的 SSRC 或沿用现有绑定。
-            if (candidate.ssrcs.empty())
-            {
-                if (suspended) candidate.ssrcs = suspended->ssrcs;
-                else
-                    for (const auto& binding : ssrc_bindings_)
-                        if (binding.second == id) candidate.ssrcs.push_back(binding.first);
-            }
-
-            // 逐个检查来源 SSRC：不能抢占其他轨道或暂停轨道保留的身份。
-            // 退役 SSRC 仅允许由保存了该 SSRC 的暂停轨道恢复。
-            for (const auto ssrc : candidate.ssrcs)
-            {
-                const auto old = ssrc_bindings_.find(ssrc);
-                if (old != ssrc_bindings_.end() && old->second != id) return false;
-                if (retired_ssrcs_.count(ssrc) && (!suspended ||
-                    std::find(suspended->ssrcs.begin(), suspended->ssrcs.end(), ssrc) == suspended->ssrcs.end()))
-                    return false;
-                for (const auto& entry : paused)
-                    if (entry.first != id && std::find(entry.second.ssrcs.begin(), entry.second.ssrcs.end(), ssrc)
-                        != entry.second.ssrcs.end()) return false;
-                if (!bindings.emplace(ssrc, id).second) return false;
-                retired.erase(ssrc);
-            }
-
-            // 活动路由如果已经锁定源 SSRC，新列表必须继续包含该源。
-            // 当前实现不在这里完成源切换所需的输出序号、时间戳连续性映射。
-            for (const auto& weak : track.subscribers)
-                if (const auto route = weak.lock(); route && !route->Closed() && route->source_ssrc &&
-                    std::find(candidate.ssrcs.begin(), candidate.ssrcs.end(), *route->source_ssrc) == candidate.ssrcs.end())
-                    // The current sender cannot translate a new source's
-                    // sequence/timestamp base into the existing output SSRC.
-                    return false;
-            tracks.emplace(id, std::move(track));
-            paused.erase(id);
-        }
-         // 旧轨道在新列表中消失：保存描述和 SSRC，停用其活动路由，等待目标端清理。
-        for (const auto& entry : published_tracks_)
-        {
-            if (tracks.count(entry.first)) continue;
-            PausedPublishedTrack saved;
-            saved.track = entry.second;
-            for (const auto& binding : ssrc_bindings_)
-                if (binding.second == entry.first) saved.ssrcs.push_back(binding.first);
-            for (const auto& weak : entry.second.subscribers)
-                if (const auto route = weak.lock(); route && !route->Closed())
-                {
-                    deactivate.push_back(route);
-                    prune.push_back(route->destination);
-                }
-            saved.track.subscribers.clear();
-            paused.insert_or_assign(entry.first, std::move(saved));
-        }
-
-        // 消失的 SSRC 进入退役集合；消失或配置改变的来源需要移除旧接收器。
-        std::vector<uint32_t> removeReceivers;
-        for (const auto& binding : ssrc_bindings_)
-        {
-            if (!bindings.count(binding.first)) retired.insert(binding.first);
-            if (!bindings.count(binding.first) || reset.count(binding.second)) removeReceivers.push_back(binding.first);
-        }
-
-        // 提交：在当前端点状态锁保护下移除旧接收状态、停用路由并替换各个集合。
-        // 这里的 active 标志先阻止后续投递，目标端发送器的回收可以稍后执行
-        for (const auto ssrc : removeReceivers) RemoveMediaStreamOnOwner(ssrc);
-        for (const auto& route : deactivate) route->Close();
-        published_tracks_.swap(tracks);
-        paused_published_tracks_.swap(paused);
-        ssrc_bindings_.swap(bindings);
-        retired_ssrcs_.swap(retired);
+        PublishedTrackUpdate update(*this);
+        if (!update.Prepare(candidates)) return false;
+        closed = update.Commit();
     }
-    // Route flags already prevent delivery. Reclaim destination senders on
-    // their owners; their next RTCP/control operation also prunes them.
-    for (const auto& target : prune)
-        try
+
+    for (const auto& route : closed)
+    {
+        try { ScheduleSubscriptionPrune(route->destination); }
+        catch (const std::bad_alloc&) { /* 路由已关闭，目标端下次处理控制消息时仍会清理。 */ }
+    }
+    return true;
+}
+
+/** @brief 在目标端所属的媒体 Worker 上回收已关闭的订阅。 */
+void SfuEndpoint::ScheduleSubscriptionPrune(std::weak_ptr<SfuEndpoint> target)
+{
+    if (const auto destination = target.lock())
+        WorkerService::post_fn(POOL_MEDIA, destination->Id(), [target]
         {
             if (const auto endpoint = target.lock())
-                WorkerService::post_fn(POOL_MEDIA, endpoint->Id(), [target]
-                {
-                    if (const auto endpoint = target.lock())
-                    {
-                        std::lock_guard<std::recursive_mutex> guard(endpoint->runtime_mutex_);
-                        endpoint->PruneSubscriptions();
-                    }
-                });
-        }
-        catch (const std::bad_alloc&) {}
-    return true;
+            {
+                std::lock_guard<std::recursive_mutex> guard(endpoint->runtime_mutex_);
+                endpoint->PruneSubscriptions();
+            }
+        });
 }
 
 /**
@@ -351,16 +422,7 @@ bool SfuEndpoint::RemovePublishedTrack(const std::string& id, bool retire_identi
         if (auto route = weak.lock()) 
         {
             route->Close();
-            if (auto destination = route->destination.lock()) 
-            {
-                const std::weak_ptr<SfuEndpoint> target = destination;
-                WorkerService::post_fn(POOL_MEDIA, destination->Id(), [target] {
-                    if (auto endpoint = target.lock()) {
-                        std::lock_guard<std::recursive_mutex> lock(endpoint->runtime_mutex_);
-                        endpoint->PruneSubscriptions();
-                    }
-                });
-            }
+            ScheduleSubscriptionPrune(route->destination);
         }
     }
     // 一条轨道可能绑定多个 SSRC，必须遍历并清理全部对应的接收状态。
@@ -439,6 +501,22 @@ bool SfuEndpoint::ResolveRtpTrack(common::BufferView packet, const std::string& 
     // 即使已经识别出轨道，仍需核对包的 PT 是否与该轨道配置一致。
     const auto track = published_tracks_.find(selected);
     if (track == published_tracks_.end() || track->second.description->getPayloadType() != pt) return false;
+    auto& layers = track->second.layers;
+    if (!layers.empty())
+    {
+        const auto rid = extensions.find(track->second.rid_extension_id);
+        const auto boundLayer = std::find_if(layers.begin(), layers.end(),
+            [ssrc](const auto& layer) { return layer.ssrc == ssrc; });
+        // RID may be omitted once the receiver has learned the source.
+        if (boundLayer != layers.end())
+            return rid == extensions.end() || rid->second == boundLayer->rid;
+        if (rid == extensions.end()) return false;
+        const auto layer = std::find_if(layers.begin(), layers.end(),
+            [&](const auto& item) { return item.rid == rid->second; });
+        if (layer == layers.end() || layer->ssrc || !BindSsrc(selected, ssrc)) return false;
+        layer->ssrc = ssrc;
+        return true;
+    }
     return BindSsrc(selected, ssrc);
 }
 
@@ -516,11 +594,11 @@ SfuEndpoint::SendRtcpCallback SfuEndpoint::RtcpSenderFor(uint32_t ssrc)
 }
 
 bool SfuEndpoint::ConfigureSubscription(const std::string& id, const rtsp::RtpSenderTrackConfig& config,
-    std::shared_ptr<IMediaTransport> transport, CodecId codec)
+    std::shared_ptr<IMediaTransport> transport, CodecId codec, std::string rid)
 {
     std::lock_guard<std::recursive_mutex> guard(runtime_mutex_);
     if (GetState() == State::kStopped) return false;
-    return downlinks_.Configure(id, config, std::move(transport), codec);
+    return downlinks_.Configure(id, config, std::move(transport), codec, std::move(rid));
 }
 
 bool SfuEndpoint::Subscribe(const std::string& id, const std::shared_ptr<SfuEndpoint>& source,
@@ -539,26 +617,33 @@ bool SfuEndpoint::Subscribe(const std::string& id, const std::shared_ptr<SfuEndp
     route->destination = shared_from_this();
     route->source_track_id = source_track_id;
     route->source_bitrate = track->second.source_bitrate;
+    route->source_rid = downlinks_.RequestedRid(id);
+    const auto& layers = track->second.layers;
+    if (route->source_rid.empty() && layers.size() > 1)
+    {
+        for (const auto& layer : layers) route->layers.push_back({layer.rid, layer.bitrate});
+        route->selected_layer.store(layers.size() - 1);
+    }
+    else if (!route->source_rid.empty() || !layers.empty())
+    {
+        if (route->source_rid.empty()) route->source_rid = layers.back().rid;
+        const auto layer = std::find_if(layers.begin(), layers.end(),
+            [&](const auto& item) { return item.rid == route->source_rid; });
+        if (layer == layers.end()) return false;
+        route->source_bitrate = layer->bitrate;
+        route->source_ssrc = layer->ssrc;
+    }
     const std::weak_ptr<Subscription> weak = route;
     const auto destination = weak_from_this();
     endpoint::DownlinkTrackManager::Callbacks callbacks;
-    callbacks.source_closed = [destination] {
-        // 先由消费闸门阻止投递，再回到目标 Worker 回收发送器。
-        if (const auto target = destination.lock())
-            WorkerService::post_fn(POOL_MEDIA, target->Id(), [destination] {
-                if (const auto endpoint = destination.lock())
-                {
-                    std::lock_guard<std::recursive_mutex> guard(endpoint->runtime_mutex_);
-                    endpoint->PruneSubscriptions();
-                }
-            });
-    };
+    callbacks.source_closed = [destination] { ScheduleSubscriptionPrune(destination); };
     callbacks.request_keyframe = [weak] {
         if (const auto route = weak.lock(); route && route->CanDeliver())
             if (const auto upstream = route->source.lock())
                 WorkerService::post_fn(POOL_MEDIA, upstream->Id(), [weak] {
                     if (const auto current = weak.lock(); current && current->CanDeliver())
-                        if (auto publisher = current->source.lock()) publisher->RequestKeyFrame(current->source_track_id);
+                        if (auto publisher = current->source.lock())
+                            publisher->RequestKeyFrame(current->source_track_id, current->SelectedRid());
                 });
     };
     callbacks.schedule_retransmit = [weak](std::function<void()> task) {
@@ -610,21 +695,30 @@ void SfuEndpoint::PruneSubscriptions()
     downlinks_.Prune();
 }
 
-void SfuEndpoint::Deliver(const std::shared_ptr<Subscription>& route, common::SharedBuffer packet)
+void SfuEndpoint::Deliver(const std::shared_ptr<Subscription>& route, common::SharedBuffer packet,
+    const std::string& rid, uint64_t generation)
 {
     std::lock_guard<std::recursive_mutex> guard(runtime_mutex_);
-    if (IsRunning()) downlinks_.Deliver(route, packet.View());
+    if (IsRunning()) downlinks_.Deliver(route, packet.View(), rid, generation);
 }
 
 /**
  * 请求指定发布轨道的关键帧。
- * 找到该轨道绑定的各个 SSRC，分别调用 OnTrackPli。
+ * 指定 RID 时只向对应的编码层发送 PLI。
  * 本函数不直接构造 RTCP 字节；PLI 的生成、合并或限频需查看 OnTrackPli 实现。
  */
-void SfuEndpoint::RequestKeyFrame(const std::string& track_id)
+void SfuEndpoint::RequestKeyFrame(const std::string& track_id, const std::string& rid)
 {
     std::lock_guard<std::recursive_mutex> guard(runtime_mutex_);
     if (!IsRunning()) return;
+    if (!rid.empty())
+    {
+        const auto track = published_tracks_.find(track_id);
+        if (track == published_tracks_.end()) return;
+        for (const auto& layer : track->second.layers)
+            if (layer.rid == rid && layer.ssrc) OnTrackPli(*layer.ssrc);
+        return;
+    }
     for (const auto& binding : ssrc_bindings_)
         if (binding.second == track_id) OnTrackPli(binding.first);
 }

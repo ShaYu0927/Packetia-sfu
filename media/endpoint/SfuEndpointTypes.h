@@ -59,6 +59,7 @@ struct DownlinkBandwidthStatus
     DownlinkBandwidthState state = DownlinkBandwidthState::Forwarding;
     DownlinkSubscriptionPolicy policy;
     uint32_t required_bps = 0;
+    std::string selected_rid;
 };
 
 // 一条端点转发关系，弱引用两端；拥有本订阅的发送器和投递闸门。
@@ -69,6 +70,20 @@ struct Subscription
     std::weak_ptr<SfuEndpoint> destination;
     std::string source_track_id;
     std::string source_rid;
+    struct Layer
+    {
+        std::string rid;
+        std::shared_ptr<SourceBitrateEstimator> bitrate;
+    };
+    // 层列表在建立订阅后只读，目标端选层，发布端按同一索引过滤。
+    std::vector<Layer> layers;
+    std::atomic<size_t> selected_layer{0};
+    // Queued packets retain their generation even if this RID is selected again.
+    std::atomic<uint64_t> media_generation{0};
+    const std::string& SelectedRid() const
+    {
+        return layers.empty() ? source_rid : layers[selected_layer.load()].rid;
+    }
     // 选中的编码源，由发布端点同步访问。
     std::optional<uint32_t> source_ssrc;
     std::shared_ptr<rtsp::RtpSenderTrack> sender;

@@ -16,6 +16,7 @@ const artifactDir = resolve(directory, 'artifacts', `weak-network-${now.toISOStr
 const room = `weak-network-${now.getTime()}-${process.pid}`;
 const maxQueueMs = 150;
 const profile = process.env.PACKETIA_WEAK_NETWORK_PROFILE ?? 'video';
+const simulcast = process.env.PACKETIA_SIMULCAST === '1';
 const profiles = ['video', 'audio', ...Object.keys(impairments)];
 assert.ok(profiles.includes(profile), 'PACKETIA_WEAK_NETWORK_PROFILE must be one of ' + profiles.join(', '));
 const impairment = impairments[profile];
@@ -38,7 +39,7 @@ const stages = impairment ? [
   {name: 'partial-recovery', bps: 700_000, seconds: 18},
   {name: 'unlimited-recovery', bps: 0, seconds: 12},
 ];
-const result = {room, profile, audio_jitter_buffer_target_ms: audioTargetMs,
+const result = {room, profile, simulcast, audio_jitter_buffer_target_ms: audioTargetMs,
   generated_at: now.toISOString(), max_queue_ms: maxQueueMs, phases: []};
 const browserServers = [];
 const pageErrors = [];
@@ -152,7 +153,8 @@ async function sample(publisher, viewer, proxy) {
       const video = [...report.values()].find(stat => stat.type === 'inbound-rtp' && stat.kind === 'video');
       const audio = [...report.values()].find(stat => stat.type === 'inbound-rtp' && stat.kind === 'audio');
       return {state, remote_port: remote?.port, remote_protocol: remote?.protocol,
-        video: video ? {ssrc: video.ssrc, nack: video.nackCount, pli: video.pliCount,
+        video: video ? {ssrc: video.ssrc, width: video.frameWidth, height: video.frameHeight,
+          nack: video.nackCount, pli: video.pliCount,
           jitter_ms: video.jitter * 1000, retransmitted: video.retransmittedPacketsReceived ?? null,
           rtx_negotiated: /^a=rtpmap:\d+ rtx\/90000/im.test(window.weakNetworkReceiver.remoteDescription.sdp)} : null,
         freeze_count: video?.freezeCount ?? null, freeze_seconds: video?.totalFreezesDuration ?? null,
@@ -266,6 +268,18 @@ try {
   const viewer = await openPage('viewer', proxy.port);
   await publisher.locator('#framerate').selectOption('30');
   await publisher.locator('#max-bitrate').fill('500');
+  if (simulcast) await publisher.evaluate(() => {
+    const add = RTCPeerConnection.prototype.addTransceiver;
+    RTCPeerConnection.prototype.addTransceiver = function(track, options) {
+      if (track.kind === 'video' && options?.direction === 'sendonly') {
+        options = {...options, sendEncodings: [
+          {rid: 'q', maxBitrate: 60000, maxFramerate: 15, scaleResolutionDownBy: 4},
+          {rid: 'f', ...options.sendEncodings[0], scaleResolutionDownBy: 1},
+        ]};
+      }
+      return add.call(this, track, options);
+    };
+  });
   await publisher.evaluate(() => window.demo.publish());
   await viewer.waitForFunction(() => !document.getElementById('watch').disabled);
   await viewer.evaluate(() => window.demo.watch());
@@ -308,6 +322,16 @@ try {
     record.data.matched_feedback_packets_total > 0 && record.data.bwe_estimate_valid), 'No valid downlink TWCC estimate');
   const [baseline, bottleneck] = result.phases.map(phase => phase.summary);
   assert.ok(baseline.video_fps > 0 && baseline.audio_bytes > 0, 'No baseline audio/video forwarding');
+  if (simulcast && profile === 'video') {
+    const [normal, limited, partial, recovered] = result.phases;
+    const initial = normal.samples.at(-1).receive.video;
+    const samples = result.phases.flatMap(phase => phase.samples);
+    assert.ok(samples.every(s => s.receive.video?.ssrc === initial.ssrc), 'Downlink SSRC changed');
+    const low = limited.samples.find(s => s.receive.video.width < initial.width);
+    assert.ok(low, 'No lower resolution decoded under the bottleneck');
+    assert.ok([...partial.samples, ...recovered.samples].some(s => s.receive.video.width > low.receive.video.width),
+      'No higher resolution decoded after recovery');
+  }
   if (impairment) {
     const recovery = result.phases[2].summary;
     const stats = recovery.video_impairment_totals;

@@ -28,11 +28,20 @@ add_executable(test_sdp_negotiator test_sdp_negotiator.cpp
     "${PACKETIA_SDP_TEST_ROOT}/src/sdp/SdpUtil.cpp"
     "${PACKETIA_SDP_TEST_ROOT}/src/sdp/SdpWebRtc.cpp"
     "${PACKETIA_SDP_TEST_ROOT}/src/sdp/SdpCodec.cpp"
-    "${PACKETIA_SDP_TEST_ROOT}/src/sdp/SdpNegotiator.cpp")
+    "${PACKETIA_SDP_TEST_ROOT}/src/sdp/SdpNegotiator.cpp"
+    "${PACKETIA_SDP_TEST_ROOT}/src/sdp/MediaProcessUnit.cpp"
+    "${PACKETIA_SDP_TEST_ROOT}/src/sdp/RtpCodecUnit.cpp"
+    "${PACKETIA_SDP_TEST_ROOT}/src/sdp/RtpExtensionUnit.cpp"
+    "${PACKETIA_SDP_TEST_ROOT}/src/sdp/SdpSessionNegotiation.cpp"
+    "${PACKETIA_SDP_TEST_ROOT}/src/sdp/SdpMediaNegotiation.cpp")
 target_compile_features(test_sdp_negotiator PRIVATE cxx_std_17)
 target_include_directories(test_sdp_negotiator PRIVATE "${PACKETIA_SDP_TEST_ROOT}/src/sdp")
 add_test(NAME test_sdp_negotiator COMMAND test_sdp_negotiator)
 set_tests_properties(test_sdp_negotiator PROPERTIES TIMEOUT 20)
+
+add_executable(test_sdp_media_process test_sdp_media_process.cpp)
+target_link_libraries(test_sdp_media_process PRIVATE Interleaved GTest::gtest_main)
+add_test(NAME test_sdp_media_process COMMAND test_sdp_media_process)
 
 add_executable(test_datagram_transport
     test_datagram_protocol_classifier.cpp

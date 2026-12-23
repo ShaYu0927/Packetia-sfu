@@ -92,8 +92,9 @@ private:
         const auto route = route_.lock();
         const int cluster = probe_cluster_id >= 0 ? probe_cluster_id :
             padding && route ? route->probe_cluster_id.load() : -1;
+        const auto generation = route ? route->media_generation.load() : 0;
         const std::weak_ptr<SendSideController> controller = transport_->GetSendSideController();
-        return [weak = route_, controller, type, cluster, valid = std::move(valid)] {
+        return [weak = route_, controller, type, cluster, generation, valid = std::move(valid)] {
             const auto route = weak.lock();
             if (!route || !route->CanDeliver() || (valid && !valid())) return false;
             if (cluster >= 0)
@@ -102,7 +103,8 @@ private:
                 return route->probe_cluster_id.load() == cluster && current &&
                     current->IsProbeActive(cluster, NowMs());
             }
-            return type != MediaPacketType::Rtp || route->CanSendMedia();
+            return type != MediaPacketType::Rtp ||
+                (route->media_generation.load() == generation && route->CanSendMedia());
         };
     }
     const std::shared_ptr<IMediaTransport> transport_;
@@ -171,7 +173,7 @@ bool DownlinkTrackManager::Subscribe(const std::string& id, const ::TrackInfo& s
     const auto controller = transport->GetSendSideController();
     auto group = transports_.find(transport_id);
     if (group != transports_.end() && group->second.controller != controller) return false;
-    if (route->source_rid.empty() && source_info.ssrc) route->source_ssrc = source_info.ssrc;
+    if (route->SelectedRid().empty() && source_info.ssrc) route->source_ssrc = source_info.ssrc;
     try
     {
         if (ref.Valid())
@@ -280,9 +282,12 @@ size_t DownlinkTrackManager::Count() const
         [](const auto& entry) { return !entry.second->Closed(); });
 }
 
-void DownlinkTrackManager::Deliver(const std::shared_ptr<Subscription>& route, common::BufferView packet)
+void DownlinkTrackManager::Deliver(const std::shared_ptr<Subscription>& route, common::BufferView packet,
+    const std::string& rid, std::optional<uint64_t> generation)
 {
     const auto now_ms = NowMs();
+    if (route && generation && route->media_generation.load() != *generation) return;
+    if (route && !route->layers.empty() && route->SelectedRid() != rid) return;
     if (route && route->CanDeliver() && !packet.Empty() &&
         route->bandwidth_state.load() == DownlinkBandwidthState::Paused)
     {
@@ -294,6 +299,9 @@ void DownlinkTrackManager::Deliver(const std::shared_ptr<Subscription>& route, c
     }
     Tick(now_ms);
     if (!route || !route->CanDeliver() || packet.Empty()) return;
+    if (generation && route->media_generation.load() != *generation) return;
+    // Tick can change the selected RID after the publisher queued this packet.
+    if (!route->layers.empty() && route->SelectedRid() != rid) return;
     const auto state = route->bandwidth_state.load();
     if (state != DownlinkBandwidthState::Forwarding)
     {
@@ -335,7 +343,17 @@ void DownlinkTrackManager::ApplyVideoAllocation(Subscription& route, const Downl
 {
     const auto state = route.bandwidth_state.load();
     const bool allowed = !route.bandwidth_policy.enabled || allocation.allowed;
-    if (!allowed && state != DownlinkBandwidthState::Paused)
+    if (allowed && !route.layers.empty() && allocation.layer != route.selected_layer.load())
+    {
+        route.media_generation.fetch_add(1);
+        route.selected_layer.store(allocation.layer);
+        route.sender->BeginDiscontinuity(true);
+        route.recovery.Reset();
+        route.next_keyframe_request_ms = 0;
+        route.bandwidth_state.store(DownlinkBandwidthState::WaitingKeyFrame);
+        TraceState(route, state, "layer_changed", now_ms);
+    }
+    else if (!allowed && state != DownlinkBandwidthState::Paused)
     {
         route.bandwidth_state.store(DownlinkBandwidthState::Paused);
         route.sender->BeginDiscontinuity();
@@ -381,12 +399,13 @@ void DownlinkTrackManager::TraceState(const Subscription& route, DownlinkBandwid
         {"path_epoch", controller ? std::optional<uint64_t>(controller->PathEpoch()) : std::nullopt},
         {"source_track_id", route.source_track_id}, {"sender_ssrc", route.sender->GetSsrc()},
         {"from", name(before)}, {"to", name(after)}, {"reason", reason},
-        {"required_bps", RequiredBitrate(route)}});
+        {"selected_rid", route.SelectedRid()}, {"required_bps", RequiredBitrate(route)}});
 }
 
 uint32_t DownlinkTrackManager::RequiredBitrate(const Subscription& route) const
 {
-    const auto measured = route.source_bitrate ? route.source_bitrate->Bitrate() : 0;
+    const auto& estimator = route.layers.empty() ? route.source_bitrate : route.layers[route.selected_layer.load()].bitrate;
+    const auto measured = estimator ? estimator->Bitrate() : 0;
     return measured ? measured : route.bandwidth_policy.bitrate_hint_bps ?
         route.bandwidth_policy.bitrate_hint_bps : route.audio ? 32000 : 500000;
 }
@@ -418,7 +437,7 @@ std::optional<DownlinkBandwidthStatus> DownlinkTrackManager::GetStatus(const std
     const auto it = subscriptions_.find(id);
     if (it == subscriptions_.end() || it->second->Closed()) return std::nullopt;
     return DownlinkBandwidthStatus{it->second->bandwidth_state.load(),
-        it->second->bandwidth_policy, RequiredBitrate(*it->second)};
+        it->second->bandwidth_policy, RequiredBitrate(*it->second), it->second->SelectedRid()};
 }
 
 void DownlinkTrackManager::Tick(uint64_t now_ms, bool force)
@@ -482,6 +501,10 @@ void DownlinkTrackManager::Tick(uint64_t now_ms, bool force)
             // Policy-exempt tracks keep flowing, but still reserve their cost.
             demands.push_back({id, route->audio || !route->bandwidth_policy.enabled,
                 route->CanDeliver(), route->bandwidth_policy.priority, RequiredBitrate(*route)});
+            auto& demand = demands.back();
+            demand.current_layer = route->selected_layer.load();
+            for (const auto& layer : route->layers)
+                demand.layer_bps.push_back(layer.bitrate->RecentBitrate(now_ms));
         }
         if (group.path_epoch != budget.path_epoch || group.probe_generation != budget.probe_generation)
         {
@@ -495,17 +518,27 @@ void DownlinkTrackManager::Tick(uint64_t now_ms, bool force)
         for (const auto& allocation : allocations)
         {
             const auto& route = subscriptions_.at(allocation.id);
+            if (!route->audio) ApplyVideoAllocation(*route, allocation, budget.network_available, now_ms);
             if (trace_sample)
                 WriteQosEvent("qos_allocation", {{"transport_id", entry.transport_id}, {"monotonic_ms", now_ms},
                     {"path_epoch", budget.path_epoch}, {"subscription_id", allocation.id},
                     {"source_track_id", route->source_track_id}, {"sender_ssrc", route->sender->GetSsrc()},
                     {"kind", route->audio ? "audio" : "video"}, {"eligible", route->CanDeliver()},
                     {"priority", route->bandwidth_policy.priority}, {"policy_enabled", route->bandwidth_policy.enabled},
-                    {"required_bps", RequiredBitrate(*route)}, {"allowed", allocation.allowed},
+                    {"selected_rid", route->SelectedRid()}, {"required_bps", RequiredBitrate(*route)}, {"allowed", allocation.allowed},
                     {"committed_bps", allocation.bandwidth_requested_bps}, {"delta_bps", allocation.bandwidth_delta_bps},
                     {"budget_estimate_valid", budget.estimate_valid}, {"budget_measured_at_ms", budget.measured_at_ms},
                     {"budget_target_bps", budget.target_bps}});
-            if (!route->audio) ApplyVideoAllocation(*route, allocation, budget.network_available, now_ms);
+        }
+        // Probe for the cheapest live encoding of a paused track.
+        for (auto& demand : demands)
+        {
+            if (demand.layer_bps.empty()) continue;
+            const auto& route = subscriptions_.at(demand.id);
+            demand.required_bps = RequiredBitrate(*route);
+            if (route->bandwidth_state.load() == DownlinkBandwidthState::Paused)
+                for (auto rate : demand.layer_bps)
+                    if (rate) demand.required_bps = std::min(demand.required_bps, rate);
         }
         Probe(group, budget, demands, now_ms);
         if (QosTraceEnabled())

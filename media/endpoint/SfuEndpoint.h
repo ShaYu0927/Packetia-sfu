@@ -97,7 +97,7 @@ public:
     // 处理接收侧补包与关键帧请求，关键帧预算由发布轨道共享。
     void OnTrackNack(uint32_t media_ssrc, const std::vector<uint16_t>& lost_seqs);
     void OnTrackPli(uint32_t media_ssrc);
-    void RequestKeyFrame(const std::string& track_id);
+    void RequestKeyFrame(const std::string& track_id, const std::string& rid = {});
 
     // 在媒体 Worker 上推进恢复；ScheduleRecoveryTick 负责异步投递。
     // 无新 RTP 到达时仍可处理补包重试及超时。
@@ -124,11 +124,14 @@ private:
     using Subscription = endpoint::Subscription;
     using PublishedTrack = endpoint::PublishedTrack;
     using PausedPublishedTrack = endpoint::PausedPublishedTrack;
+    struct PublishedTrackUpdate;
 
     bool ResolveRtpTrack(common::BufferView packet, const std::string& hint);
     SendRtcpCallback RtcpSenderFor(uint32_t ssrc);
-    void Deliver(const std::shared_ptr<Subscription>& subscription, common::SharedBuffer packet);
+    void Deliver(const std::shared_ptr<Subscription>& subscription, common::SharedBuffer packet,
+        const std::string& rid, uint64_t generation);
     void PruneSubscriptions();
+    static void ScheduleSubscriptionPrune(std::weak_ptr<SfuEndpoint> target);
     void UpdateDownlinkBandwidth();
 
     // 发布身份、协商绑定和转发关系；控制操作与媒体任务共用此锁。

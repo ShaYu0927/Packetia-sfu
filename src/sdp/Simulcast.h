@@ -1,3 +1,8 @@
+/**
+ * @file Simulcast.h
+ * @brief Helpers for two active RID streams on one RTP media section.
+ */
+
 #pragma once
 
 #include "SdpMode.h"
@@ -5,9 +10,10 @@
 
 namespace sdp
 {
+/// @brief RTP header extension URI used to identify the encoding stream.
 inline constexpr auto kRidUri = "urn:ietf:params:rtp-hdrext:sdes:rtp-stream-id";
 
-// Two active, unrestricted RID streams on one video m-line (RFC 8853).
+/// @brief Return two unrestricted RIDs in simulcast order, or an empty list for unsupported declarations.
 inline std::vector<std::string> SimulcastRids(const SdpMedia& media, const std::string& direction)
 {
     std::string list;

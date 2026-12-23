@@ -92,7 +92,10 @@ PacedSendQueue::Result PacedSendQueue::Send(Priority priority, const uint8_t* da
             (probe && (probe->cluster_id < 0 || !std::isfinite(probe->interval_ms) || probe->interval_ms <= 0)) ||
             size > kByteLimits[lane] - state->bytes[lane] ||
             state->packets[lane] >= kPacketLimits[lane])
-        { ++state->rejected; return Result::Full; }
+        {
+            ++state->rejected;
+            return Result::Full;
+        }
         // Check capacity before copying, so overload cannot accumulate packet tasks.
         try
         {

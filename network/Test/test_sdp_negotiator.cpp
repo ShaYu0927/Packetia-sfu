@@ -1,4 +1,5 @@
 #include "SdpNegotiator.h"
+#include "Simulcast.h"
 #include "SdpCodec.h"
 #include "Sdp.h"
 
@@ -808,6 +809,78 @@ void LegalCodecAnswers()
     }
 }
 
+void TransportFeedbackRequiresExtension()
+{
+    auto local = Description("local");
+    auto remote = Description("remote");
+    for (auto* session : {&local, &remote})
+    {
+        auto& video = session->medias.back();
+        video.headerExtensions.push_back({3,
+            "http://www.ietf.org/id/draft-holmer-rmcat-transport-wide-cc-extensions-01",
+            MediaDirection::SendRecv, {}});
+        video.rtcpFeedback.push_back({"transport-cc", ""});
+    }
+    SdpNegotiator sender, peer;
+    SdpSession offer, answer;
+    CHECK(sender.CreateOffer(local, offer));
+    CHECK(peer.ApplyOffer(offer));
+    CHECK(peer.CreateAnswer(remote, answer));
+    auto invalid = answer;
+    invalid.medias.back().headerExtensions.pop_back();
+    CHECK(!sender.ApplyAnswer(invalid));
+    CHECK(!sender.PendingReady());
+    CHECK(sender.ApplyAnswer(answer));
+    CHECK(sender.Commit());
+}
+
+void SimulcastNegotiation()
+{
+    auto publisher = Description("remote");
+    auto receiver = Description("local");
+    auto& video = publisher.medias.back();
+    video.direction = MediaDirection::SendOnly;
+    video.headerExtensions.push_back({4, kRidUri, MediaDirection::SendOnly, {}});
+    video.attributes.push_back({"rid", "q send"});
+    video.attributes.push_back({"rid", "f send"});
+    video.attributes.push_back({"simulcast", "send q;f"});
+    auto& capability = receiver.medias.back();
+    capability.direction = MediaDirection::RecvOnly;
+    capability.headerExtensions.push_back({7, kRidUri, MediaDirection::RecvOnly, {}});
+
+    SdpNegotiator sender, peer;
+    SdpSession offer, answer;
+    CHECK(sender.CreateOffer(publisher, offer));
+    CHECK(peer.ApplyOffer(offer));
+    CHECK(peer.CreateAnswer(receiver, answer));
+    CHECK(answer.medias.back().GetAttribute("simulcast") == "recv q;f");
+    CHECK(answer.medias.back().headerExtensions.back().id == 4);
+    CHECK(peer.PendingRemote().medias.back().GetAttribute("simulcast") == "send q;f");
+    auto invalid = answer;
+    invalid.medias.back().attributes = {{"rid", "q recv"}, {"rid", "x recv"}, {"simulcast", "recv q;x"}};
+    CHECK(!sender.ApplyAnswer(invalid));
+    CHECK(!sender.PendingReady());
+    CHECK(sender.ApplyAnswer(answer));
+    CHECK(sender.Commit());
+    CHECK(peer.Commit());
+
+    const auto committed = Snapshot(peer.CurrentLocal());
+    auto bad = offer;
+    bad.origin.sess_version = "1";
+    bad.medias.back().attributes.back().value = "send q;q";
+    CHECK(peer.ApplyOffer(bad));
+    CHECK(!peer.CreateAnswer(receiver, answer));
+    CHECK(!peer.Commit());
+    peer.Rollback();
+    CHECK(Snapshot(peer.CurrentLocal()) == committed);
+
+    capability.headerExtensions.pop_back();
+    CHECK(peer.ApplyOffer(offer));
+    CHECK(peer.CreateAnswer(receiver, answer));
+    CHECK(!answer.medias.back().HasAttribute("simulcast"));
+    CHECK(!peer.PendingRemote().medias.back().HasAttribute("rid"));
+}
+
 void InvalidOffers()
 {
     const std::vector<std::pair<std::string, Mutation>> mutations = {
@@ -866,6 +939,8 @@ int main()
         BrowserAnswerExtensionDirections();
         StrictAnswers();
         LegalCodecAnswers();
+        SimulcastNegotiation();
+        TransportFeedbackRequiresExtension();
         InvalidOffers();
         std::cout << "SDP negotiation transactions, effective views and validation tests passed\n";
         return 0;

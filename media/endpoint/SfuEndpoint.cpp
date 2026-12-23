@@ -384,6 +384,8 @@ void SfuEndpoint::OnTrackPli(uint32_t media_ssrc)
         auto track = published_tracks_.find(binding->second);
         if (track == published_tracks_.end()) return;
         limiter = &track->second.keyframe_requests;
+        for (auto& layer : track->second.layers)
+            if (layer.ssrc == media_ssrc) limiter = &layer.keyframe_requests;
     }
 
     const uint64_t interval_ms = ComputeKeyFrameRetryIntervalMs(publisher_rtt_ms);
@@ -519,8 +521,12 @@ void SfuEndpoint::ForwardRtpToSubscribers(uint32_t source_ssrc, const uint8_t* d
     const auto binding = ssrc_bindings_.find(source_ssrc);
     if (binding != ssrc_bindings_.end()) 
     {
-        published_tracks_.at(binding->second).source_bitrate->Observe(len, SteadyNowMs());
-        auto& routes = published_tracks_.at(binding->second).subscribers;
+        auto& track = published_tracks_.at(binding->second);
+        const auto layer = std::find_if(track.layers.begin(), track.layers.end(),
+            [source_ssrc](const auto& item) { return item.ssrc == source_ssrc; });
+        if (!track.layers.empty() && layer == track.layers.end()) return;
+        (track.layers.empty() ? track.source_bitrate : layer->bitrate)->Observe(len, SteadyNowMs());
+        auto& routes = track.subscribers;
         routes.erase(std::remove_if(routes.begin(), routes.end(), [](const auto& weak) {
             const auto route = weak.lock();
             return !route || route->Closed();
@@ -535,8 +541,13 @@ void SfuEndpoint::ForwardRtpToSubscribers(uint32_t source_ssrc, const uint8_t* d
         {
             const auto route = weak.lock();
             if (!route || !route->CanDeliver()) continue;
-            if (!route->source_ssrc) route->source_ssrc = source_ssrc;
-            if (*route->source_ssrc != source_ssrc) continue;
+            const auto generation = route->media_generation.load();
+            if (layer != track.layers.end() && route->SelectedRid() != layer->rid) continue;
+            if (route->layers.empty())
+            {
+                if (!route->source_ssrc) route->source_ssrc = source_ssrc;
+                if (*route->source_ssrc != source_ssrc) continue;
+            }
             if (const auto destination = route->destination.lock(); destination && destination->Id())
             {
                 WorkJob job;
@@ -544,6 +555,8 @@ void SfuEndpoint::ForwardRtpToSubscribers(uint32_t source_ssrc, const uint8_t* d
                 job.type = WorkType::Function;
                 job.payload = packet;
                 job.owner = route;
+                job.media_generation = generation;
+                if (!route->layers.empty()) job.media_track_id = layer->rid;
                 job.media_trace = trace;
                 job.handler = [](WorkJob& job, void*) {
                     const auto route = std::static_pointer_cast<Subscription>(job.owner);
@@ -552,7 +565,7 @@ void SfuEndpoint::ForwardRtpToSubscribers(uint32_t source_ssrc, const uint8_t* d
                             job.media_trace.enqueue_ns, media_latency::NowNs());
                     media_latency::PacketScope scope(job.media_trace);
                     if (auto target = route->destination.lock())
-                        target->Deliver(route, std::move(job.payload));
+                        target->Deliver(route, std::move(job.payload), job.media_track_id, job.media_generation);
                 };
                 WorkerService::post(POOL_MEDIA, std::move(job));
             }

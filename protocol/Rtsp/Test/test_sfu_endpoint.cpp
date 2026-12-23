@@ -586,6 +586,54 @@ TEST_F(SfuConference, ReplacePublishedTracksPausesAndResumesMidWithOriginalIndex
     EXPECT_EQ(feedback, 1U);
 }
 
+TEST_F(SfuConference, NegotiatedRidsRouteEachSsrcToItsSubscriberAcrossReoffers)
+{
+    auto source = std::make_shared<media::SfuEndpoint>(1102);
+    auto low = std::make_shared<media::SfuEndpoint>(1103);
+    auto high = std::make_shared<media::SfuEndpoint>(1104);
+    auto video = Negotiated("v", false, 102);
+    video.headerExtensions.push_back({2, "urn:ietf:params:rtp-hdrext:sdes:rtp-stream-id",
+        sdp::MediaDirection::RecvOnly, {}});
+    video.attributes = {{"rid", "q recv"}, {"rid", "f recv"}, {"simulcast", "recv q;f"}};
+    ASSERT_TRUE(source->ReplacePublishedTracks({video}));
+    ASSERT_TRUE(source->Start());
+    ASSERT_TRUE(low->Start());
+    ASSERT_TRUE(high->Start());
+    auto lowTransport = std::make_shared<CaptureTransport>();
+    auto highTransport = std::make_shared<CaptureTransport>();
+    rtsp::RtpSenderTrackConfig config;
+    config.local_ssrc = 777;
+    config.payload_type = 96;
+    config.sample_rate = 90000;
+    ASSERT_TRUE(low->ConfigureSubscription("video", config, lowTransport, CodecId::H264, "q"));
+    Configure(high, "video", highTransport, false, 778, 96);
+    ASSERT_TRUE(low->Subscribe("video", source, "v"));
+    ASSERT_TRUE(high->Subscribe("video", source, "v"));
+    const auto send = [&](uint32_t ssrc, const std::string& rid) {
+        auto packet = Packet(ssrc, 102, 1, rid);
+        packet[16] = 0x20; // One-byte RID extension, id 2, length 1.
+        Input(source, packet);
+    };
+    const auto drain = [&] {
+        Drain(media_affinity::MakeStreamKey(low->Id(), 777));
+        Drain(media_affinity::MakeStreamKey(high->Id(), 778));
+    };
+    Input(source, Packet(99, 102));
+    send(99, "x");
+    send(22, "f");
+    drain();
+    EXPECT_EQ(lowTransport->Count(), 0U);
+    EXPECT_EQ(highTransport->Count(), 1U);
+    send(11, "q");
+    send(33, "q");
+    ASSERT_TRUE(source->ReplacePublishedTracks({video}));
+    Input(source, Packet(11, 102, 2));
+    Input(source, Packet(22, 102, 2));
+    drain();
+    EXPECT_EQ(lowTransport->Count(), 2U);
+    EXPECT_EQ(highTransport->Count(), 2U);
+}
+
 TEST_F(SfuConference, ReplacePublishedTracksChangesPayloadAndAddsTrackWithoutResettingOtherReceiversOrRoutes)
 {
     auto source = std::make_shared<media::SfuEndpoint>(1102);

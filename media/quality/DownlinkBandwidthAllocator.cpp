@@ -131,6 +131,7 @@ std::vector<DownlinkBandwidthAllocator::AllocationPlan> DownlinkBandwidthAllocat
         auto& slot = slots_[demand.id];
         if (reset_pending || !demand.eligible) slot.pending = false;
         plans.push_back({&demand, &slot, slot.allowed});
+        plans.back().committed_layer = demand.current_layer;
     }
     for (auto it = slots_.begin(); it != slots_.end();)
         if (!present.count(it->first)) it = slots_.erase(it); else ++it;
@@ -170,15 +171,21 @@ std::vector<DownlinkBandwidthAllocator::AllocationPlan*> DownlinkBandwidthAlloca
     });
     for (auto* plan : videos)
     {
-        // 每条视频按单层需求分配。已放行的按实际码率计，暂停的还要预留恢复余量。
-        const uint64_t cost = plan->slot->allowed ? plan->demand->required_bps :
-            ResumeCostBps(plan->demand->required_bps);
-        // 码率为零表示需求未知，本轮先跳过该视频。
-        plan->wanted = cost != 0 && cost <= remaining;
-        if (plan->wanted)
+        // 从最高层开始试配，升层和暂停后恢复都需预留余量。
+        const auto& demand = *plan->demand;
+        plan->wanted = false;
+        for (size_t count = std::max<size_t>(1, demand.layer_bps.size()); count > 0; --count)
         {
+            const auto layer = count - 1;
+            const auto rate = demand.Rate(layer);
+            const bool increasing = !plan->slot->allowed || layer > demand.current_layer;
+            const uint64_t cost = increasing ? ResumeCostBps(rate) : rate;
+            if (!cost || cost > remaining) continue;
+            plan->wanted = true;
+            plan->target_layer = layer;
             plan->reserved_bps = cost;
             remaining -= cost;
+            break;
         }
     }
     return videos;
@@ -211,18 +218,30 @@ std::vector<DownlinkAllocation> DownlinkBandwidthAllocator::Commit(
             continue;
         }
         if (!valid) continue; // 反馈失效期间保留已提交的视频转发状态。
-        if (plan.wanted == slot.allowed) { slot.pending = false; continue; }
+        if (plan.wanted == slot.allowed && (!plan.wanted || plan.target_layer == demand.current_layer))
+        {
+            slot.pending = false;
+            continue;
+        }
+        const auto target = plan.wanted ? std::optional<size_t>(plan.target_layer) : std::nullopt;
         // 期望状态首次变化或时钟回退时，重新开始暂停或恢复计时。
-        if (!slot.pending || now_ms < slot.since_ms)
+        if (!slot.pending || target != slot.pending_layer || now_ms < slot.since_ms)
         {
             slot.pending = true;
+            slot.pending_layer = target;
             slot.since_ms = now_ms;
         }
-        const auto delay = plan.wanted ? config_.resume_delay_ms : config_.pause_delay_ms;
+        const bool increasing = plan.wanted && (!slot.allowed || plan.target_layer > demand.current_layer);
+        const auto delay = increasing ? config_.resume_delay_ms : config_.pause_delay_ms;
         if (now_ms - slot.since_ms >= delay)
         {
-            if (plan.wanted) plan.resume_ready = true;
-            else { slot.allowed = false; slot.pending = false; }
+            if (increasing) plan.resume_ready = true;
+            else
+            {
+                slot.allowed = plan.wanted;
+                if (slot.allowed) plan.committed_layer = plan.target_layer;
+                slot.pending = false;
+            }
         }
     }
 
@@ -234,21 +253,27 @@ std::vector<DownlinkAllocation> DownlinkBandwidthAllocator::Commit(
     {
         if (plan.demand->eligible && plan.slot->allowed)
         {
-            available -= std::min<uint64_t>(available, plan.demand->required_bps);
-            probed_available -= std::min<uint64_t>(probed_available, plan.demand->required_bps);
+            const auto rate = plan.demand->Rate(plan.committed_layer);
+            available -= std::min<uint64_t>(available, rate);
+            probed_available -= std::min<uint64_t>(probed_available, rate);
         }
     }
     for (auto* plan : videos)
     {
-        if (plan->slot->allowed || !plan->reserved_bps || plan->reserved_bps > available) continue;
+        if (!plan->wanted || !plan->slot->pending) continue;
+        // 已在转发的低层已扣过一次，升层只扣新增预算。
+        const uint64_t current = plan->slot->allowed ? plan->demand->required_bps : 0;
+        const auto extra = plan->reserved_bps - std::min(current, plan->reserved_bps);
+        if (extra > available) continue;
         // 快速恢复同时受当前分配预算和实测探测带宽约束。
-        const bool probe_resume_ready = recovery_probe && plan->slot->pending &&
+        const bool probe_resume_ready = recovery_probe && !plan->slot->allowed &&
             plan->reserved_bps <= probed_available &&
             now_ms - std::max(plan->slot->since_ms, recovery_probe->completed_at_ms) >= kProbeResumeDelayMs;
         if (!plan->resume_ready && !probe_resume_ready) continue;
 
-        available -= plan->reserved_bps;
-        probed_available -= std::min(probed_available, plan->reserved_bps);
+        available -= extra;
+        probed_available -= std::min(probed_available, extra);
+        plan->committed_layer = plan->target_layer;
         plan->resumed_after_probe = !plan->resume_ready;
         plan->slot->allowed = true;
         plan->slot->pending = false;
@@ -260,10 +285,10 @@ std::vector<DownlinkAllocation> DownlinkBandwidthAllocator::Commit(
     {
         auto& slot = *plan.slot;
         // 恢复余量参与放行判断，提交给调用方的码率按实际需求计算。
-        const uint32_t requested = plan.demand->eligible && slot.allowed ? plan.demand->required_bps : 0;
+        const uint32_t requested = plan.demand->eligible && slot.allowed ? plan.demand->Rate(plan.committed_layer) : 0;
         const int64_t delta = static_cast<int64_t>(requested) - slot.bandwidth_requested_bps;
         slot.bandwidth_requested_bps = requested;
-        result.push_back({plan.demand->id, slot.allowed, requested, delta, plan.resumed_after_probe});
+        result.push_back({plan.demand->id, slot.allowed, requested, delta, plan.resumed_after_probe, plan.committed_layer});
     }
     return result;
 }
@@ -296,6 +321,7 @@ void SourceBitrateEstimator::Observe(size_t bytes, uint64_t now_ms)
     const uint32_t sample = static_cast<uint32_t>(std::min<uint64_t>(bytes_ * 8000 / elapsed, UINT32_MAX));
     smoothing_.AddSample(sample, now_ms);
     bitrate_.store(static_cast<uint32_t>(*smoothing_.GetValue(now_ms)), std::memory_order_relaxed);
+    sampled_ms_.store(now_ms);
     start_ms_ = now_ms;
     bytes_ = 0;
 }
