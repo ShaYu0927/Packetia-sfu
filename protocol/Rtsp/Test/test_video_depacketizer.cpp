@@ -144,6 +144,7 @@ TEST(VideoDepacketizerTest, InterfaceOutputsOwningAnnexBFrameAndMetadata)
     EXPECT_TRUE(frame.IsComplete());
     EXPECT_EQ(frame.info.codec, CodecType::H264);
     EXPECT_EQ(frame.info.media_type, media::MediaType::Video);
+    EXPECT_EQ(frame.bitstream, media::EncodedBitstream::AnnexB);
     EXPECT_EQ(frame.info.timestamp.time_base_den, 90000);
     EXPECT_EQ(frame.info.timestamp.receive_time_ms, 100);
     EXPECT_EQ(frame.rtp.ssrc, 42U);

@@ -80,7 +80,6 @@ bool RtmpProtocol::HandleC0C1(std::vector<RtmpMessage>&)
         return false;
     }
 
-    // Simple handshake: S2 echoes C1; S1 contains the server time and zeros.
     outbound_data_.resize(1 + 2 * kHandshakeSize, 0);
     outbound_data_[0] = kPlainHandshakeVersion;
     std::copy_n(handshake_buffer_.begin() + 1, kHandshakeSize, outbound_data_.begin() + 1 + kHandshakeSize);
@@ -120,11 +119,35 @@ bool RtmpProtocol::HandleC2(std::vector<RtmpMessage>&)
 bool RtmpProtocol::HandleRtmp(std::vector<RtmpMessage>& messages)
 {
     if (handshake_buffer_.empty()) return false;
+    const auto first = messages.size();
+    received_bytes_ += handshake_buffer_.size();
     if (!chunk_codec_.Feed(handshake_buffer_.data(), handshake_buffer_.size(), messages)) {
         Fail("invalid RTMP chunk");
+    } else {
+        for (auto index = first; index < messages.size(); ++index) HandleControl(messages[index]);
+        if (acknowledgement_window_ && received_bytes_ - acknowledged_bytes_ >= acknowledgement_window_) {
+            RtmpMessage acknowledgement{2, 0, 0, MessageType::kAcknowledgement, std::vector<uint8_t>(4)};
+            WriteBe32(acknowledgement.payload.data(), static_cast<uint32_t>(received_bytes_));
+            Encode(acknowledgement, outbound_data_);
+            acknowledged_bytes_ = received_bytes_;
+        }
     }
     handshake_buffer_.clear();
     return false;
+}
+
+void RtmpProtocol::HandleControl(const RtmpMessage& message)
+{
+    const auto& data = message.payload;
+    if (message.type == MessageType::kWindowAcknowledgementSize && data.size() == 4) {
+        acknowledgement_window_ = (uint32_t{data[0]} << 24) | (uint32_t{data[1]} << 16) |
+                                  (uint32_t{data[2]} << 8) | data[3];
+    } else if (message.type == MessageType::kUserControl && data.size() == 6 &&
+               data[0] == 0 && data[1] == static_cast<uint8_t>(UserControlEvent::kPingRequest)) {
+        RtmpMessage pong{2, 0, 0, MessageType::kUserControl, data};
+        pong.payload[1] = static_cast<uint8_t>(UserControlEvent::kPingResponse);
+        Encode(pong, outbound_data_);
+    }
 }
 
 void RtmpProtocol::SetRtmpStep()

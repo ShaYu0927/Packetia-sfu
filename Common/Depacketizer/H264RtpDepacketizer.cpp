@@ -44,6 +44,7 @@ bool H264RtpDepacketizer::PopFrame(EncodedFrame& out)
     EncodedFrame frame;
     frame.info.media_type = MediaType::Video;
     frame.info.codec = CodecType::H264;
+    frame.bitstream = EncodedBitstream::AnnexB;
     // Retain the existing DTS fallback for streams without frame reordering.
     // RTP alone does not provide DTS for streams containing B pictures.
     frame.info.timestamp.dts = au.timestamp;
