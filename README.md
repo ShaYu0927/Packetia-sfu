@@ -27,7 +27,7 @@
 | 模块 | 已有能力 | 当前边界 |
 | --- | --- | --- |
 | WebRTC / SFU | WebSocket 信令、H264/Opus 协商、ICE-Lite、DTLS/SRTP、独立发布与订阅双会话，支持在原发布会话中重协商轨道 | 每个订阅会话最多 8 条轨道，订阅轨道集合通过新的订阅会话更新 |
-| RTP / RTCP | 接收排序、H264 组帧、NACK、PLI/FIR、TWCC/RR、发送侧带宽控制、H264 Simulcast 按带宽选层与 WebRTC 有界 Pacer | Opus 内置 FEC 支持上行 SDP 协商。SVC、切层时即时清队列和其他视频格式的完整 RTP 接入仍待完善 |
+| RTP / RTCP | 接收排序、H264 组帧、NACK、PLI/FIR、TWCC/RR、发送侧带宽控制、H264 Simulcast 自动选层及升层探测、切层时定向清理 Pacer 与 WebRTC 有界 Pacer | Opus 内置 FEC 支持上行 SDP 协商。SVC、丢弃已编号包后的序号空洞和其他视频格式的完整 RTP 接入仍待完善 |
 | 断线恢复 | 信令恢复、参与者保留、同会话 ICE restart | 同进程内恢复，不包含服务重启或跨节点媒体迁移 |
 | TURN / STUN | UDP 中继、长期凭证认证、权限与通道、IPv4/IPv6 | 不支持 TURN TCP/TLS；TLS 传输组件尚未接入 WSS/TURN 监听 |
 | SIP | TCP 入站 `REGISTER`、Digest 鉴权、设备绑定的查询、续期和注销，以及 `INVITE` 的拒绝、取消和失败响应确认 | 注册表为进程内存，每个设备一个 `Contact`。来电入口覆盖失败响应流程，默认回 `501` |
@@ -367,12 +367,17 @@ PACKETIA_LOG_MODE=console PACKETIA_LOG_FORMAT=json PACKETIA_LOG_LEVEL=debug \
 
 未指定 RID 的 Simulcast 订阅自动选层，显式指定 RID 的订阅固定该编码源。
 切层时保持下行 SSRC，重建 RTP 序号和时间戳映射，清理重传及恢复缓存，并等待新层完整关键帧。
-每条订阅用 `media_generation` 标记切层代次，跨 Worker 任务携带投递时的代次，
+每条订阅用共享的 `media_queue->generation` 标记切层代次，跨 Worker 任务携带投递时的代次，
 发送有效性回调继续传递到 Pacer 和 UDP 队列。旧代次包在处理或发送前丢弃，
 即使切回同一 RID 也不会重新放行；音频和其他订阅不受该视频切层影响。
-当前按出队检查释放旧包占用，尚未实现切层时定向清空队列；
+切层时按订阅身份和代次立即移除 Pacer 中旧视频包并释放容量；已经进入 UDP 队列的旧包在发送前检查并丢弃。
 已经入队并分配序号的包被丢弃后，仍可能留下下行 RTP 序号空洞。
 [选层与代次校验](media/endpoint/DownlinkTrackManager.cpp) · [跨 Worker 投递](media/endpoint/SfuEndpoint.cpp)
+
+仍在低层转发的自动选层订阅也可申请升层探测。候选必须有近期测得码率的更高层，且当前预算不足、连接上限允许；
+预算已经足够时由分配器完成稳定等待。升层预算使用高层替换低层占用，探测期间低层和音频继续转发。
+固定 RID、最高层、未知或失活编码层不触发升层探测；切层、媒体代次变化、等待关键帧或关闭策略时中止旧探测。
+恢复与升层共用现有拥塞判断、冷却、探测时长和总码率限制，日志用 `purpose=resume/upgrade`、`from_layer`、`to_layer` 区分。
 
 趋势检测已引入固定版本的 WebRTC `TrendlineEstimator`，保留原始源码、许可证与适配版本，
 并通过测试对照默认配置的逐步输出。包分组、接收速率估计和码率控制仍使用本项目实现。
@@ -471,6 +476,16 @@ H.264 下行发送在 RTP 包上保留帧边界，`SendSideController` 用发送
 开启 `PACKETIA_QOS_LOG=1` 后，`qos_video_recovery_frame` 记录 H.264 恢复关键帧首包发出后 1 秒内开始发送、且收齐 TWCC 回执的帧。`keyframe` 标出本次恢复的关键帧，`size_bytes` 和 `packets` 记录帧大小与包数。`send_span_us` 和 `receive_span_us` 分别是帧内首尾包的发送和到达跨度。按同一进程内的 `transport_id`、`path_epoch`、`sender_ssrc` 和单调时间，可对齐帧样本与 `qos_track_state`、`qos_control_state`。[逐帧日志实现](media/quality/QosTrace.cpp) · [弱网复跑步骤](examples/webrtc-room/README.md#下行弱网实验)
 
 ## 近期改动与验证
+
+### 2026-12-24 切层队列清理与升层探测
+
+- 为视频排队包附加订阅身份和媒体代次，切层时定向释放 Pacer 旧包容量，入队锁内拒绝迟到的旧代次包；保留最终 UDP 发送前校验。补充满队列、零速率、并发入队和发送中清理测试。[发送队列](media/transport/PacedSendQueue.cpp)
+- 探测候选扩展到仍在低层转发的订阅；预算计算扣除被替换的低层，避免重复记账。恢复与升层分开校验执行状态，旧探测 Padding 随媒体代次及状态失效，同优先级时优先恢复暂停的视频。[探测调度](media/endpoint/DownlinkTrackManager.cpp)
+- QoS 增加 `qos_layer_demand`，记录分配器使用的各层码率快照；探测事件记录用途和起止层。新增测试覆盖候选过滤、预算、冷却/拥塞决定和执行中止。[选层与探测测试](protocol/Rtsp/Test/test_downlink_bandwidth.cpp)
+
+本机 Chrome 使用相同的两层 H.264 和下行 120→700 kbps 档位复测通过。修改前，延长的 700 kbps 对照阶段在 18.46 秒选中高清；修改后在 0.37 秒启动升层探测、2.16 秒首次选中高清，浏览器约 3 秒观察到高清。本轮有一次短暂回到低层，约 6 秒后稳定高清；120 kbps 阶段出现一次视频暂停。全程下行 SSRC 不变，50 个音频采样窗口均有收包进展。这是本机单轮观察，不代表公网稳定性或持续 30 fps。
+
+`media_pacer`、`test_datagram_transport`、`test_weak_network_manual`、`test_rtp_input` 四组共 426 个 C++ 用例通过。
 
 ### 2026-12-23 SDP 协商拆分、Simulcast 选层与旧包失效
 

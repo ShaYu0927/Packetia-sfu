@@ -2,6 +2,8 @@
 #include "SendSideController.h"
 #include <gtest/gtest.h>
 
+#include <atomic>
+#include <future>
 #include <map>
 #include <thread>
 #include <utility>
@@ -17,6 +19,7 @@ struct Harness
     uint32_t rate = 800000;
     bool accepting = true;
     std::function<uint32_t()> rate_source;
+    std::function<void(const Queue::Packet&)> on_consume;
     std::map<std::pair<uint64_t, uint64_t>, std::function<void()>> tasks;
     struct Sent { uint64_t at; Queue::Packet packet; };
     std::vector<Sent> sent;
@@ -25,14 +28,19 @@ struct Harness
             if (!accepting) return false;
             tasks.emplace(std::make_pair(now + delay, ++next_task), std::move(task)); return true;
         },
-        [this](auto packet) { sent.push_back({now, std::move(packet)}); },
+        [this](auto packet) {
+            if (on_consume) on_consume(packet);
+            sent.push_back({now, std::move(packet)});
+        },
         [this] { return rate_source ? rate_source() : rate; }, [this] { return now; }};
 
     Result Send(Priority priority = Priority::Media, size_t size = 1200, uint8_t id = 1,
-                std::function<bool()> valid = {}, std::function<void()> complete = {})
+                std::function<bool()> valid = {}, std::function<void()> complete = {},
+                std::optional<RtpQueueTag> media_tag = {})
     {
         std::vector<uint8_t> packet(size, id);
-        return queue.Send(priority, packet.data(), packet.size(), std::move(valid), std::move(complete));
+        return queue.Send(priority, packet.data(), packet.size(), std::move(valid), std::move(complete),
+            {}, {}, std::move(media_tag));
     }
     void Advance(uint64_t end)
     {
@@ -57,6 +65,177 @@ TEST(MediaPacer, BurstIsCoalescedAndReleasedAtConfiguredRate)
     ASSERT_EQ(h.sent.size(), 11U);
     EXPECT_EQ(h.queue.GetStats().queued_packets, 89U);
     for (size_t i = 1; i < h.sent.size(); ++i) EXPECT_GE(h.sent[i].at - h.sent[i - 1].at, 12U);
+}
+
+TEST(MediaPacer, DiscardMediaFreesFullVideoLaneEvenWhenPacingIsZero)
+{
+    Harness h;
+    h.rate = 0;
+    auto video = std::make_shared<MediaQueueState>();
+    auto other = std::make_shared<MediaQueueState>();
+    const RtpQueueTag old{video, 0};
+    int completed = 0;
+    for (unsigned i = 0; i < 383; ++i)
+        ASSERT_EQ(h.Send(Priority::Media, 100, 1, {}, [&] { ++completed; }, old), Result::Accepted);
+    ASSERT_EQ(h.Send(Priority::Media, 100, 2, {}, {}, RtpQueueTag{other, 0}), Result::Accepted);
+    EXPECT_EQ(h.Send(Priority::Media, 100, 1, {}, {}, old), Result::Full);
+    ASSERT_EQ(h.Send(Priority::Audio, 100, 3), Result::Accepted);
+    ASSERT_EQ(h.Send(Priority::Control, 20, 4), Result::Accepted);
+    const std::vector<uint8_t> probe(60, 5);
+    ASSERT_EQ(h.queue.Send(Priority::Probe, probe.data(), probe.size(), {}, {},
+        RtpProbePacing{1, 1.0}), Result::Accepted);
+
+    video->generation.store(1);
+    EXPECT_EQ(h.Send(Priority::Media, 100, 1, {}, {}, old), Result::Stale);
+    EXPECT_EQ(h.queue.DiscardMedia(video, 1), 383U);
+    const auto stats = h.queue.GetStats();
+    EXPECT_EQ(stats.queued_packets, 4U);
+    EXPECT_EQ(stats.queued_bytes, 280U);
+    EXPECT_EQ(stats.queued_rtp_bytes, 260U);
+    EXPECT_FALSE(stats.estimated_drain_ms);
+    EXPECT_EQ(h.tasks.size(), 1U); // Reuse the existing wakeup.
+    ASSERT_EQ(h.Send(Priority::Media, 1200, 6, {}, {}, RtpQueueTag{video, 1}), Result::Accepted);
+    EXPECT_EQ(completed, 0);
+
+    h.Advance(20);
+    ASSERT_EQ(h.sent.size(), 1U);
+    EXPECT_EQ(h.sent[0].packet.priority, Priority::Control);
+    h.rate = 800000;
+    h.Advance(100);
+    ASSERT_EQ(h.sent.size(), 5U);
+    for (const auto& sent : h.sent) EXPECT_NE(sent.packet.bytes[0], 1);
+    EXPECT_EQ(h.queue.GetStats().queued_bytes, 0U);
+    EXPECT_EQ(h.queue.GetStats().queued_packets, 0U);
+    EXPECT_EQ(completed, 0);
+}
+
+TEST(MediaPacer, DiscardMediaPreservesOtherOwnersAndCannotEraseANewerSwitch)
+{
+    Harness h;
+    auto video = std::make_shared<MediaQueueState>();
+    auto other = std::make_shared<MediaQueueState>();
+    const RtpQueueTag old{video, 0};
+    ASSERT_EQ(h.Send(Priority::Media, 100, 1, {}, {}, old), Result::Accepted);
+    ASSERT_EQ(h.Send(Priority::Media, 100, 3, {}, {}, RtpQueueTag{other, 0}), Result::Accepted);
+    ASSERT_EQ(h.Send(Priority::Media, 100, 2, {}, {}, old), Result::Accepted);
+    ASSERT_EQ(h.Send(Priority::Media, 100, 4), Result::Accepted);
+    ASSERT_EQ(h.Send(Priority::Media, 100, 5, {}, {}, old), Result::Accepted);
+    ASSERT_EQ(h.Send(Priority::Media, 100, 6, {}, {}, RtpQueueTag{other, 0}), Result::Accepted);
+    video->generation.store(1);
+    ASSERT_EQ(h.Send(Priority::Media, 100, 7, {}, {}, RtpQueueTag{video, 1}), Result::Accepted);
+    EXPECT_EQ(h.queue.DiscardMedia({}, 1), 0U);
+    EXPECT_EQ(h.queue.DiscardMedia(video, 1), 3U);
+    EXPECT_EQ(h.queue.GetStats().queued_packets, 4U);
+
+    video->generation.store(2);
+    ASSERT_EQ(h.Send(Priority::Media, 100, 8, {}, {}, RtpQueueTag{video, 2}), Result::Accepted);
+    EXPECT_EQ(h.queue.DiscardMedia(video, 2), 1U);
+    EXPECT_EQ(h.queue.DiscardMedia(video, 1), 0U); // A delayed cleanup must preserve generation 2.
+    h.Advance(20);
+    ASSERT_EQ(h.sent.size(), 4U);
+    const std::vector<uint8_t> expected{3, 4, 6, 8};
+    for (size_t i = 0; i < expected.size(); ++i) EXPECT_EQ(h.sent[i].packet.bytes[0], expected[i]);
+    EXPECT_EQ(h.queue.GetStats().queued_packets, 0U);
+}
+
+TEST(MediaPacer, StaleOrInvalidTagsCannotConsumeCapacityOrComplete)
+{
+    Harness h;
+    auto video = std::make_shared<MediaQueueState>();
+    video->generation.store(1);
+    int completed = 0;
+    EXPECT_EQ(h.Send(Priority::Media, 100, 1, {}, [&] { ++completed; }, RtpQueueTag{video, 0}), Result::Stale);
+    EXPECT_EQ(h.Send(Priority::Media, 100, 1, {}, [&] { ++completed; }, RtpQueueTag{}), Result::Stale);
+    EXPECT_EQ(h.Send(Priority::Media, 100, 1, {}, [&] { ++completed; }, RtpQueueTag{video, 2}), Result::Stale);
+    EXPECT_EQ(h.queue.GetStats().queued_packets, 0U);
+    EXPECT_EQ(h.queue.GetStats().rejected_packets, 3U);
+    EXPECT_TRUE(h.tasks.empty());
+    ASSERT_EQ(h.Send(Priority::Media, 100, 2, {}, [&] { ++completed; }, RtpQueueTag{video, 1}), Result::Accepted);
+    video->generation.store(2);
+    h.Advance(0); // Cancellation also works for a tagged packet without a validity callback.
+    EXPECT_TRUE(h.sent.empty());
+    EXPECT_EQ(h.queue.GetStats().queued_bytes, 0U);
+    EXPECT_EQ(completed, 0);
+    h.queue.Close();
+    EXPECT_EQ(h.queue.DiscardMedia(video, 2), 0U);
+}
+
+TEST(MediaPacer, DiscardDuringConsumeDoesNotReleaseTheActivePacketTwice)
+{
+    Harness h;
+    auto video = std::make_shared<MediaQueueState>();
+    auto other = std::make_shared<MediaQueueState>();
+    h.on_consume = [&](const Queue::Packet& packet) {
+        if (packet.bytes[0] != 1) return;
+        EXPECT_EQ(h.queue.GetStats().queued_packets, 3U);
+        video->generation.store(1);
+        EXPECT_EQ(h.queue.DiscardMedia(video, 1), 1U);
+        const auto during = h.queue.GetStats();
+        EXPECT_EQ(during.queued_packets, 2U); // Active packet + the other subscription.
+        EXPECT_EQ(during.queued_bytes, 200U);
+        EXPECT_EQ(during.queued_rtp_bytes, 100U);
+    };
+    ASSERT_EQ(h.Send(Priority::Media, 100, 1, {}, {}, RtpQueueTag{video, 0}), Result::Accepted);
+    ASSERT_EQ(h.Send(Priority::Media, 100, 2, {}, {}, RtpQueueTag{video, 0}), Result::Accepted);
+    ASSERT_EQ(h.Send(Priority::Media, 100, 3, {}, {}, RtpQueueTag{other, 0}), Result::Accepted);
+    h.Advance(0);
+    ASSERT_EQ(h.sent.size(), 1U);
+    EXPECT_EQ(h.queue.GetStats().queued_packets, 1U);
+    EXPECT_EQ(h.queue.GetStats().queued_bytes, 100U);
+    h.Advance(10);
+    ASSERT_EQ(h.sent.size(), 2U);
+    EXPECT_EQ(h.sent.back().packet.bytes[0], 3);
+    EXPECT_EQ(h.queue.GetStats().queued_bytes, 0U);
+}
+
+TEST(MediaPacer, DiscardMediaPreservesExistingPacingDebt)
+{
+    Harness h;
+    auto video = std::make_shared<MediaQueueState>();
+    ASSERT_EQ(h.Send(Priority::Media, 1200, 1, {}, {}, RtpQueueTag{video, 0}), Result::Accepted);
+    h.Advance(0);
+    ASSERT_EQ(h.Send(Priority::Media, 100, 2, {}, {}, RtpQueueTag{video, 0}), Result::Accepted);
+    ASSERT_EQ(h.Send(Priority::Media, 100, 3), Result::Accepted);
+    video->generation.store(1);
+    EXPECT_EQ(h.queue.DiscardMedia(video, 1), 1U);
+    h.Advance(11);
+    EXPECT_EQ(h.sent.size(), 1U);
+    h.Advance(12);
+    ASSERT_EQ(h.sent.size(), 2U);
+    EXPECT_EQ(h.sent.back().packet.bytes[0], 3);
+}
+
+TEST(MediaPacer, ConcurrentOldGenerationAdmissionCannotSurviveCleanup)
+{
+    Harness h;
+    h.rate = 0;
+    auto video = std::make_shared<MediaQueueState>();
+    const RtpQueueTag old{video, 0};
+    ASSERT_EQ(h.Send(Priority::Media, 100, 1, {}, {}, old), Result::Accepted);
+    std::promise<void> start;
+    auto gate = start.get_future().share();
+    std::atomic<unsigned> unexpected{0};
+    std::vector<std::thread> producers;
+    for (unsigned i = 0; i < 4; ++i)
+        producers.emplace_back([&] {
+            gate.wait();
+            for (unsigned j = 0; j < 128; ++j)
+            {
+                const auto result = h.Send(Priority::Media, 100, 1, {}, {}, old);
+                if (result != Result::Accepted && result != Result::Stale && result != Result::Full) ++unexpected;
+            }
+        });
+    start.set_value();
+    video->generation.store(1);
+    h.queue.DiscardMedia(video, 1);
+    for (auto& producer : producers) producer.join();
+    EXPECT_EQ(unexpected.load(), 0U);
+    EXPECT_EQ(h.queue.DiscardMedia(video, 1), 0U);
+    EXPECT_EQ(h.queue.GetStats().queued_packets, 0U);
+    EXPECT_EQ(h.queue.GetStats().queued_bytes, 0U);
+    EXPECT_EQ(h.tasks.size(), 1U);
+    h.Advance(0);
+    EXPECT_TRUE(h.sent.empty());
 }
 
 TEST(MediaPacer, ProbeControllerRateReachesPacedPacketsAndAutomaticallyExpires)

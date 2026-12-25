@@ -7,6 +7,7 @@ import {chromium} from 'playwright';
 import {readDemoSettings} from './demo-config.mjs';
 import {readQosLog, selectRoom, summarizeQos} from './qos-log.mjs';
 import {impairments, openDownlinkProxy} from './weak-network-udp.mjs';
+import {agePercentiles, installVideoAgeMeter, summarizeVideoAge} from './video-age.mjs';
 
 const {httpPort, mediaPort, publicIp} = readDemoSettings();
 assert.equal(publicIp, '127.0.0.1', 'Start a local demo with a loopback media candidate');
@@ -17,6 +18,8 @@ const room = `weak-network-${now.getTime()}-${process.pid}`;
 const maxQueueMs = 150;
 const profile = process.env.PACKETIA_WEAK_NETWORK_PROFILE ?? 'video';
 const simulcast = process.env.PACKETIA_SIMULCAST === '1';
+const measureVideoAge = process.env.PACKETIA_VIDEO_AGE === '1';
+const videoAgeEpochMs = now.getTime();
 const profiles = ['video', 'audio', ...Object.keys(impairments)];
 assert.ok(profiles.includes(profile), 'PACKETIA_WEAK_NETWORK_PROFILE must be one of ' + profiles.join(', '));
 const impairment = impairments[profile];
@@ -40,6 +43,8 @@ const stages = impairment ? [
   {name: 'unlimited-recovery', bps: 0, seconds: 12},
 ];
 const result = {room, profile, simulcast, audio_jitter_buffer_target_ms: audioTargetMs,
+  video_age: {enabled: measureVideoAge, epoch_ms: videoAgeEpochMs,
+    scope: 'Same-host synthetic canvas draw to browser presentation; not camera-to-screen latency'},
   generated_at: now.toISOString(), max_queue_ms: maxQueueMs, phases: []};
 const browserServers = [];
 const pageErrors = [];
@@ -112,6 +117,7 @@ function useMotionSource() {
           context.fillRect(x, y, 16, 16);
         }
       }
+      window.packetiaVideoAge?.draw(context);
     };
     draw();
     const track = canvas.captureStream(30).getVideoTracks()[0];
@@ -129,6 +135,8 @@ async function openPage(role, proxyPort) {
   browserServers.push(server);
   const browser = await chromium.connect(server.wsEndpoint());
   const context = await browser.newContext({permissions: ['camera', 'microphone']});
+  if (measureVideoAge && !proxyPort)
+    await context.addInitScript(installVideoAgeMeter, {epochMs: videoAgeEpochMs, mode: 'source'});
   if (proxyPort) await context.addInitScript(routeViewerThroughProxy, {mediaPort, proxyPort});
   else await context.addInitScript(useMotionSource);
   const page = await context.newPage();
@@ -153,7 +161,12 @@ async function sample(publisher, viewer, proxy) {
       const video = [...report.values()].find(stat => stat.type === 'inbound-rtp' && stat.kind === 'video');
       const audio = [...report.values()].find(stat => stat.type === 'inbound-rtp' && stat.kind === 'audio');
       return {state, remote_port: remote?.port, remote_protocol: remote?.protocol,
+        frame_age: window.packetiaVideoAge?.snapshot() ?? null,
         video: video ? {ssrc: video.ssrc, width: video.frameWidth, height: video.frameHeight,
+          id: video.id, delay_seconds: video.jitterBufferDelay ?? null,
+          target_seconds: video.jitterBufferTargetDelay ?? null,
+          minimum_seconds: video.jitterBufferMinimumDelay ?? null,
+          emitted: video.jitterBufferEmittedCount ?? null,
           nack: video.nackCount, pli: video.pliCount,
           jitter_ms: video.jitter * 1000, retransmitted: video.retransmittedPacketsReceived ?? null,
           rtx_negotiated: /^a=rtpmap:\d+ rtx\/90000/im.test(window.weakNetworkReceiver.remoteDescription.sdp)} : null,
@@ -227,7 +240,11 @@ function summarizePhase({samples, started_at_ms, ended_at_ms}, records) {
       b[key] >= a[key] ? b[key] - a[key] : null;
   };
   const jitter = samples.map(s => s.receive.video?.jitter_ms).filter(Number.isFinite);
+  const emitted = videoDelta('emitted');
+  const bufferMs = key => emitted > 0 && videoDelta(key) !== null ? videoDelta(key) * 1000 / emitted : null;
   return {
+    video_playout: {jitter_buffer_ms: bufferMs('delay_seconds'),
+      jitter_buffer_target_ms: bufferMs('target_seconds'), jitter_buffer_minimum_ms: bufferMs('minimum_seconds')},
     video_nacks: videoDelta('nack'), video_plis: videoDelta('pli'),
     video_retransmitted_received: videoDelta('retransmitted'),
     video_rtx_negotiated: last.receive.video?.rtx_negotiated ?? null,
@@ -262,10 +279,11 @@ function summarizePhase({samples, started_at_ms, ended_at_ms}, records) {
 
 await mkdir(artifactDir, {recursive: true});
 let proxy;
+let viewer;
 try {
   proxy = await openDownlinkProxy(mediaPort, maxQueueMs);
   const publisher = await openPage('publisher');
-  const viewer = await openPage('viewer', proxy.port);
+  viewer = await openPage('viewer', proxy.port);
   await publisher.locator('#framerate').selectOption('30');
   await publisher.locator('#max-bitrate').fill('500');
   if (simulcast) await publisher.evaluate(() => {
@@ -284,6 +302,10 @@ try {
   await viewer.waitForFunction(() => !document.getElementById('watch').disabled);
   await viewer.evaluate(() => window.demo.watch());
   await viewer.waitForFunction(() => Number(document.getElementById('frames').textContent) >= 30);
+  if (measureVideoAge) {
+    await viewer.evaluate(installVideoAgeMeter, {epochMs: videoAgeEpochMs, mode: 'viewer'});
+    await viewer.waitForFunction(() => window.packetiaVideoAge.snapshot().valid_frames >= 3);
+  }
   if (audioTargetMs !== null) await viewer.evaluate(targetMs => {
     const receiver = window.weakNetworkReceiver.getReceivers().find(item => item.track.kind === 'audio');
     if (!receiver || !('jitterBufferTarget' in receiver)) throw new Error('Audio jitterBufferTarget is unavailable');
@@ -316,7 +338,17 @@ try {
     record.data.transport_id === receiverId);
   await writeFile(resolve(artifactDir, 'server-qos.jsonl'), records.map(record => JSON.stringify(record)).join('\n') + '\n');
   await writeFile(resolve(artifactDir, 'server-summary.json'), JSON.stringify(summarizeQos(records), null, 2));
-  for (const phase of result.phases) phase.summary = summarizePhase(phase, downlink);
+  const baselineAge = agePercentiles(result.phases[0].samples.map(s => s.receive.frame_age?.displayed_age_ms));
+  const catchupThresholdMs = baselineAge.p95_ms === null ? null : baselineAge.p95_ms + 100;
+  for (const phase of result.phases) {
+    phase.summary = summarizePhase(phase, downlink);
+    if (measureVideoAge) phase.summary.video_age = summarizeVideoAge(phase, {thresholdMs: catchupThresholdMs});
+  }
+  if (measureVideoAge) {
+    result.video_age.catchup_definition = 'Source frame drawn after phase start, age <= baseline sampled p95 + 100 ms, new presentations in consecutive ~1 s windows spanning >= 3 s';
+    assert.ok(result.phases.every(phase => phase.summary.video_age.displayed_age.count >= 3),
+      'Insufficient valid video timecodes; catch-up cannot be assessed');
+  }
   assert.deepEqual(pageErrors, []);
   assert.ok(downlink.some(record => record.event === 'qos_sample' && record.data.feedback_source === 'twcc' &&
     record.data.matched_feedback_packets_total > 0 && record.data.bwe_estimate_valid), 'No valid downlink TWCC estimate');
@@ -382,6 +414,10 @@ try {
 } finally {
   proxy?.close();
   try {
+    if (measureVideoAge && viewer) {
+      const frames = await viewer.evaluate(() => window.packetiaVideoAge?.frames() ?? []);
+      await writeFile(resolve(artifactDir, 'video-age-frames.json'), JSON.stringify(frames, null, 2));
+    }
     await writeFile(resolve(artifactDir, 'result.json'), JSON.stringify(result, null, 2));
     console.log(`Results: ${artifactDir}`);
   } finally {

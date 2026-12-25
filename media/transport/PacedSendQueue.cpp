@@ -80,7 +80,8 @@ PacedSendQueue::~PacedSendQueue() { Close(); }
 
 PacedSendQueue::Result PacedSendQueue::Send(Priority priority, const uint8_t* data, std::size_t size,
                                           std::function<bool()> valid, std::function<void()> on_sent,
-                                          std::optional<RtpProbePacing> probe, std::optional<RtpVideoFrame> frame)
+                                          std::optional<RtpProbePacing> probe, std::optional<RtpVideoFrame> frame,
+                                          std::optional<RtpQueueTag> media_tag)
 {
     const auto state = state_;
     const auto lane = static_cast<std::size_t>(priority);
@@ -88,6 +89,13 @@ PacedSendQueue::Result PacedSendQueue::Send(Priority priority, const uint8_t* da
     {
         std::lock_guard<std::mutex> lock(state->mutex);
         if (state->closed) return Result::Closed;
+        // Serialize admission with DiscardMedia so an old packet cannot arrive after cleanup.
+        if (media_tag && (!media_tag->owner ||
+            media_tag->generation != media_tag->owner->generation.load()))
+        {
+            ++state->rejected;
+            return Result::Stale;
+        }
         if (!data || !size || lane >= state->queues.size() || (lane == kProbeLane) != probe.has_value() ||
             (probe && (probe->cluster_id < 0 || !std::isfinite(probe->interval_ms) || probe->interval_ms <= 0)) ||
             size > kByteLimits[lane] - state->bytes[lane] ||
@@ -96,21 +104,62 @@ PacedSendQueue::Result PacedSendQueue::Send(Priority priority, const uint8_t* da
             ++state->rejected;
             return Result::Full;
         }
-        // Check capacity before copying, so overload cannot accumulate packet tasks.
+        // Check capacity before allocating packet storage.
         try
         {
             const auto trace = priority == Priority::Control ? media_latency::SendTrace{} : media_latency::CurrentSend();
             state->queues[lane].push_back({priority, {data, data + size}, std::move(valid),
                                           std::move(on_sent), state->clock(), trace, trace ? media_latency::NowNs() : 0,
-                                          probe, frame});
+                                          probe, frame, std::move(media_tag)});
         }
-        catch (const std::bad_alloc&) { ++state->rejected; return Result::Full; }
+        catch (const std::bad_alloc&)
+        {
+            ++state->rejected;
+            return Result::Full;
+        }
+
         state->bytes[lane] += size;
         ++state->packets[lane];
-        if (!state->scheduled) { state->scheduled = true; wake = true; }
+        if (!state->scheduled)
+        {
+            state->scheduled = true;
+            wake = true;
+        }
     }
     if (wake && !Wake(state, 0)) return Result::Closed;
     return Result::Accepted;
+}
+
+size_t PacedSendQueue::DiscardMedia(const std::shared_ptr<const MediaQueueState>& owner, uint64_t new_generation)
+{
+    if (!owner) return 0;
+    const auto state = state_;
+    std::vector<Packet> removed;
+    {
+        std::lock_guard<std::mutex> lock(state->mutex);
+        if (state->closed) return 0;
+        const auto lane = static_cast<size_t>(Priority::Media);
+        auto& queue = state->queues[lane];
+        // If storage is unavailable, send-time validity still cancels the old generation.
+        try { removed.reserve(queue.size()); }
+        catch (const std::bad_alloc&) { return 0; }
+        for (auto it = queue.begin(); it != queue.end();)
+        {
+            const auto& tag = it->media_tag;
+            if (!tag || tag->owner != owner || tag->generation >= new_generation)
+            {
+                ++it;
+                continue;
+            }
+            const auto size = it->bytes.size();
+            removed.push_back(std::move(*it));
+            state->bytes[lane] -= size;
+            --state->packets[lane];
+            it = queue.erase(it);
+        }
+    }
+    // Destroy bytes and callback captures after releasing the queue lock. Do not complete them.
+    return removed.size();
 }
 
 bool PacedSendQueue::Wake(const std::shared_ptr<State>& state, uint32_t delay_ms)
@@ -173,7 +222,9 @@ void PacedSendQueue::Pump(const std::shared_ptr<State>& state)
         bool failed = false;
         try
         {
-            if (!packet->valid || packet->valid())
+            const auto& tag = packet->media_tag;
+            const bool current = !tag || (tag->owner && tag->generation == tag->owner->generation.load());
+            if (current && (!packet->valid || packet->valid()))
             {
                 if(lane)
                 {

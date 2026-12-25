@@ -80,7 +80,8 @@ public:
     DownlinkBandwidthAllocator() = default;
     explicit DownlinkBandwidthAllocator(Config config);
     std::vector<DownlinkAllocation> Allocate(const DownlinkBandwidthBudget& budget, const std::vector<DownlinkDemand>& demands, uint64_t now_ms);
-    // Preserve active demand and add one paused video, including allocation headroom.
+    // Preserve active demand and add one video, including allocation headroom.
+    // For an upgrade, exclude the replaced low layer from active_bps.
     // This query does not change forwarding permissions or hysteresis timers.
     // Unknown candidate rates and arithmetic overflow return no threshold.
     std::optional<uint64_t> RequiredBudgetToResume(uint64_t active_bps, uint32_t candidate_bps) const;

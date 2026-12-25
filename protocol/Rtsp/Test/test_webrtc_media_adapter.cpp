@@ -153,6 +153,39 @@ TEST(WebRtcMediaAdapter, ReceivesPlaintextAndQueuesEncryptionOnSessionLoop)
     ASSERT_EQ(sink->packets, 1U);
     EXPECT_EQ(sink->last.transport_id, 20U);
     EXPECT_EQ(sink->last.payload.ToVector(), rtp);
+    // Untagged packets must still obey the caller's validity predicate.
+    EXPECT_EQ(adapter->SendWithValidity(MediaPacketType::Rtp, rtp.data(), rtp.size(), false,
+        [] { return false; }), SendResult::NotWritable);
+    EXPECT_TRUE(tasks.empty());
+
+    // Force a generation change between the adapter check and Pacer admission.
+    auto racing_owner = std::make_shared<MediaQueueState>();
+    EXPECT_EQ(adapter->SendWithValidity(MediaPacketType::Rtp, rtp.data(), rtp.size(), false,
+        [&] { racing_owner->generation.fetch_add(1); return true; }, {}, {}, RtpQueueTag{racing_owner, 0}),
+        SendResult::NotWritable);
+    EXPECT_TRUE(tasks.empty());
+
+    // Exercise the adapter's immediate Pacer cleanup, then its later send-time guard.
+    auto media_owner = std::make_shared<MediaQueueState>();
+    const RtpQueueTag media_tag{media_owner, 0};
+    int stale_completions = 0;
+    ASSERT_EQ(adapter->SendWithValidity(MediaPacketType::Rtp, rtp.data(), rtp.size(), false,
+        {}, [&] { ++stale_completions; }, {}, media_tag), SendResult::Ok);
+    media_owner->generation.fetch_add(1);
+    EXPECT_EQ(adapter->DiscardQueuedMedia(media_owner, 1), 1U);
+    EXPECT_EQ(adapter->GetPacerStats().queued_packets, 0U);
+    EXPECT_EQ(adapter->DiscardQueuedMedia(media_owner, 1), 0U);
+    ASSERT_EQ(adapter->SendWithValidity(MediaPacketType::Rtp, rtp.data(), rtp.size(), false,
+        {}, [&] { ++stale_completions; }, {}, RtpQueueTag{media_owner, 1}), SendResult::Ok);
+    media_owner->generation.fetch_add(1);
+    auto stale_tasks = std::move(tasks);
+    tasks.clear();
+    for (auto& task : stale_tasks) task();
+    EXPECT_EQ(counters->protects, 0U);
+    EXPECT_EQ(stale_completions, 0);
+    EXPECT_EQ(adapter->GetPacerStats().queued_packets, 0U);
+    EXPECT_EQ(adapter->SendWithValidity(MediaPacketType::Rtp, rtp.data(), rtp.size(), false,
+        {}, {}, {}, media_tag), SendResult::NotWritable);
     int successful_completions = 0;
     auto sent = std::async(std::launch::async, [&] {
         return adapter->SendRtpWithCompletion(rtp.data(), rtp.size(), false,

@@ -541,7 +541,7 @@ void SfuEndpoint::ForwardRtpToSubscribers(uint32_t source_ssrc, const uint8_t* d
         {
             const auto route = weak.lock();
             if (!route || !route->CanDeliver()) continue;
-            const auto generation = route->media_generation.load();
+            const auto generation = route->media_queue->generation.load();
             if (layer != track.layers.end() && route->SelectedRid() != layer->rid) continue;
             if (route->layers.empty())
             {

@@ -78,8 +78,7 @@ struct Subscription
     // 层列表在建立订阅后只读，目标端选层，发布端按同一索引过滤。
     std::vector<Layer> layers;
     std::atomic<size_t> selected_layer{0};
-    // Queued packets retain their generation even if this RID is selected again.
-    std::atomic<uint64_t> media_generation{0};
+    std::shared_ptr<MediaQueueState> media_queue = std::make_shared<MediaQueueState>();
     const std::string& SelectedRid() const
     {
         return layers.empty() ? source_rid : layers[selected_layer.load()].rid;

@@ -18,7 +18,7 @@ class PacedSendQueue
 {
 public:
     enum class Priority : std::size_t { Control, Audio, Media, Probe };
-    enum class Result { Accepted, Full, Closed };
+    enum class Result { Accepted, Full, Closed, Stale };
     struct Packet
     {
         Priority priority;
@@ -30,6 +30,7 @@ public:
         uint64_t queued_ns;
         std::optional<RtpProbePacing> probe;
         std::optional<RtpVideoFrame> frame;
+        std::optional<RtpQueueTag> media_tag;
     };
     struct Stats
     {
@@ -49,9 +50,10 @@ public:
         // 不含 pacing 债务、后续入队及 socket 排队时间，不代表端到端时延。
         std::optional<uint64_t> estimated_drain_ms;
     };
+
     using Schedule = std::function<bool(uint32_t delay_ms, std::function<void()>)>;
     using Consume = std::function<void(Packet)>;
-    using Rate = std::function<uint32_t()>; // RTP bytes per second * 8; zero pauses RTP.
+    using Rate = std::function<uint32_t()>; // Zero pauses RTP.
     using Clock = std::function<uint64_t()>;
 
     PacedSendQueue(Schedule schedule, Consume consume, Rate rate, Clock clock = {});
@@ -60,8 +62,11 @@ public:
     PacedSendQueue& operator=(const PacedSendQueue&) = delete;
     Result Send(Priority priority, const uint8_t* data, std::size_t size,
                 std::function<bool()> valid = {}, std::function<void()> on_sent = {},
-                std::optional<RtpProbePacing> probe = {}, std::optional<RtpVideoFrame> frame = {});
-    // Cancel queued packets on path changes; an existing wakeup is reused.
+                std::optional<RtpProbePacing> probe = {}, std::optional<RtpVideoFrame> frame = {},
+                std::optional<RtpQueueTag> media_tag = {});
+    // Remove this subscription's older queued video without resetting pacing or wakeups.
+    size_t DiscardMedia(const std::shared_ptr<const MediaQueueState>& owner, uint64_t new_generation);
+
     void Reset();
     void Close();
     Stats GetStats() const;

@@ -41,12 +41,14 @@ class DeferredCaptureTransport : public CaptureTransport
 public:
     SendResult SendWithValidity(MediaPacketType type, const uint8_t* data, size_t size, bool retransmit,
                                std::function<bool()> valid, std::function<void()> on_sent = {},
-                               std::optional<RtpVideoFrame> = {}) override
+                               std::optional<RtpVideoFrame> = {}, std::optional<RtpQueueTag> media_tag = {}) override
     {
         std::vector<uint8_t> bytes(data, data + size);
         std::lock_guard<std::mutex> lock(mutex);
         pending.push_back([this, type, retransmit, bytes = std::move(bytes),
-                           valid = std::move(valid), on_sent = std::move(on_sent)] {
+                           valid = std::move(valid), on_sent = std::move(on_sent), media_tag] {
+            if (media_tag && (!media_tag->owner ||
+                media_tag->generation != media_tag->owner->generation.load())) return;
             if (valid && !valid()) return;
             CaptureTransport::Send(type, bytes.data(), bytes.size(), retransmit);
             if (on_sent) on_sent();

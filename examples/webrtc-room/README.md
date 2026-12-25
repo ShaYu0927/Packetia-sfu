@@ -266,6 +266,19 @@ C++ 测试验证可重复的算法行为。`check:quality` 和 `check` 验证本
 并且首次检测到解码进展后，连续无新帧时长小于 2.5 秒（容许两个约一秒的空窗口及采样抖动）。
 这些检查允许恢复前有等待时间，首个有新帧的窗口仍需单独对比。
 
+追帧测量可运行 `PACKETIA_SIMULCAST=1 PACKETIA_VIDEO_AGE=1 npm run check:weak-network`。
+测试在合成画面顶部写入带校验的毫秒时间码，接收端用 `requestVideoFrameCallback` 读取画面，
+同时保存 `video-age-frames.json`（逐帧预计呈现时间和画面年龄）以及 `result.json` 中的
+`receive.frame_age`（每秒采样时当前画面的年龄，冻结期间继续增长）。低层和高层使用同一时间码。
+`summary.video_age` 区分首次检测到恢复后生成的画面、画面年龄 p50/p95/max、稳定追帧开始和确认时间。
+稳定追帧定义为画面来自本阶段开始后，年龄不超过基线采样 p95 + 100 ms，
+并在连续约一秒的窗口中持续有新画面、跨度至少 3 秒；它表示回到基线附近，不能视为绝对低延迟达标。
+校验失败或缺失记录为未知，并统计 `rejected_timecodes`，不能当作零延迟。
+`video_playout` 另列阶段内累计统计差分得到的平均抖动缓冲及目标/最低缓冲，不能与画面年龄等同。
+该实验要求两个浏览器同机共用系统时钟，测量合成画面绘制到浏览器预计呈现的时间，
+不包含真实摄像头采集和屏幕扫描输出。时间码会改变编码负载，比较优化方案时应在两侧都开启，
+保持相同浏览器、编解码、码率和弱网档位；实际帧率以报告为准。
+
 `qos_probe_result` 的 `reason` 给出探测中止的分支。`evidence_packets` 和 `evidence_lost_packets`
 记录该判定所用的包数。跨度判定同时记录 `send_span_ms` 和 `receive_span_ms`。
 集中报缺比例达到 20% 时，3 至 4 个 Padding 包报缺会等待 100 ms 的补报窗口。
