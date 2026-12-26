@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import secrets
 import select
+import shutil
 import signal
 import socket
 import struct
@@ -239,7 +240,8 @@ class BrowserMedia:
             self.log.close()
 
 
-def run(control, sfu, media_node=None, media_report=None, agent_worker=None, agent_worker_registry=False):
+def run(control, sfu, media_node=None, media_report=None, agent_worker=None, agent_worker_registry=False,
+        agent_voice=False):
     processes, clients = [], []
     browser = None
     report = {'passed': False, 'source': 'browser-getStats', 'phases': []}
@@ -263,6 +265,9 @@ def run(control, sfu, media_node=None, media_report=None, agent_worker=None, age
                 worker_address = f'127.0.0.1:{port()}'
                 config['voice_agent_worker_address'] = worker_address
                 env['PACKETIA_AGENT_RPC_TOKEN'] = secrets.token_hex(32)
+                # No audio is published during this job. Exercise voice session setup without a model.
+                env['PACKETIA_AGENT_ASR_ADDRESS'] = f'127.0.0.1:{port()}' if agent_voice else ''
+                env['PACKETIA_CUSTOMER_SUPPORT_ADDRESS'] = f'127.0.0.1:{port()}' if agent_voice else ''
                 worker = Process(agent_worker, 'agent-worker', {}, directory, env, worker_address=worker_address)
                 processes.append(worker)
             processes.insert(0, Process(control, 'control', config, directory, env))
@@ -278,7 +283,7 @@ def run(control, sfu, media_node=None, media_report=None, agent_worker=None, age
                     'websocket_port': ws, 'udp_port': udp, 'control_url': internal,
                     'signaling_url': f'ws://127.0.0.1:{ws}/webrtc', 'max_rooms': 4 if agent_worker_registry else 1, 'max_participants': 16,
                     'management_url': f'http://127.0.0.1:{management}', 'internal_listen_ip': '127.0.0.1',
-                    'internal_http_port': management}
+                    'internal_http_port': management, 'recording_directory': str(directory / name / 'recordings')}
                 child = Process(sfu, name, node, directory, dict(env, PACKETIA_NODE_SECRET=credentials[name]))
                 processes.append(child)
                 nodes[name] = (node, child)
@@ -319,6 +324,13 @@ def run(control, sfu, media_node=None, media_report=None, agent_worker=None, age
             member, joined = connect(bob_admission)
             check(joined['type'] == 'joined', 'member join failed')
             post(public, agent_path, {'room_id': rooms[0]}, bob_token, 403)
+            recording_target = {'publisher_id': joined['participant_id']}
+            manage(rooms[0], 'recordings/start', recording_target, 401, token='')
+            manage(rooms[0], 'recordings/start', recording_target, 403, token=bob_token)
+            inactive = manage(rooms[0], 'recordings/start', recording_target, 409)
+            check(inactive.get('code') == 'publication_not_active', 'recording accepted an inactive publication')
+            missing = manage(rooms[0], 'recordings/start', {'publisher_id': 'missing'}, 404)
+            check(missing.get('code') == 'participant_not_found', 'recording did not reject an unknown publisher')
 
             def start_agent(room):
                 created = post(public, agent_path, {'room_id': room}, owner_token, 201)
@@ -340,8 +352,9 @@ def run(control, sfu, media_node=None, media_report=None, agent_worker=None, age
             agent_session = {'session_id': agent['session_id']}
             agent_member = manage(rooms[0], 'participant', {'participant_id': agent['participant_id']})['participant']
             check(agent_member['subject_id'] == agent['agent_id'] and
-                not agent_member['permissions']['can_publish'] and not agent_member['permissions']['can_subscribe'],
-                'SFU participant did not have the agent identity and signaling-only grant')
+                not agent_member['permissions']['can_publish'] and
+                agent_member['permissions']['can_subscribe'] is agent_voice,
+                'SFU participant did not have the expected Agent identity and media grant')
             first_page = manage(rooms[0], 'participants', {'limit': 1})
             continuation = {'limit': 1, 'revision': first_page['revision'], 'cursor': first_page['next_cursor']}
             second_page = manage(rooms[0], 'participants', continuation)
@@ -443,6 +456,11 @@ def run(control, sfu, media_node=None, media_report=None, agent_worker=None, age
                 baseline = browser.request('start', publisher=admit(rooms[2], media_owner['session_token']),
                     viewer=admit(rooms[2], media_viewer['session_token']))
                 report['phases'].append({'name': 'before-outage', 'states': baseline})
+                isolation, isolation_joined = connect(admit(rooms[0]))
+                check(isolation_joined['type'] == 'joined', 'recording isolation room did not join')
+                verify_room_recording(manage, observer, rooms[2], rooms[0], baseline[0]['participant'],
+                    nodes, c['node_id'])
+                isolation.request({'type': 'leave'})
             # Refresh test credentials after browser startup so lease denial cannot
             # be confused with JWT expiry on a slow machine.
             c = admit(rooms[2])
@@ -530,6 +548,37 @@ def run(control, sfu, media_node=None, media_report=None, agent_worker=None, age
                 destination.write_text(json.dumps(report, indent=2) + '\n')
             if cleanup_errors and not failed:
                 raise cleanup_errors[0]
+
+
+def verify_room_recording(manage, observer, room, other_room, publisher, nodes, node_id):
+    output = Path(nodes[node_id][0]['recording_directory'])
+    target = {'publisher_id': publisher}
+    check(not list(output.iterdir()), 'published media was recorded before the HTTP request')
+    rejected = observer.request(dict(type='start_recording', **target))
+    check(rejected.get('type') == 'error', 'WebSocket started a cluster recording')
+    cross_room = manage(other_room, 'recordings/start', target, 404)
+    check(cross_room.get('code') == 'participant_not_found', 'recording crossed room boundaries')
+    started = manage(room, 'recordings/start', target)
+    check(started.get('type') == 'recording_started' and started.get('publisher_id') == publisher,
+        'HTTP recording failed to start')
+    recording_id = started['recording_id']
+    check(manage(room, 'recordings/start', target)['recording_id'] == recording_id,
+        'retry created a duplicate recording')
+    eventually(lambda: observer.request({'type': 'get_recording', 'recording_id': recording_id}).get('status') == 'recording')
+    stopped = observer.request({'type': 'stop_recording', 'recording_id': recording_id})
+    check(stopped.get('status') == 'completed' and stopped.get('files'), f'recording did not finish: {stopped}')
+    ffmpeg = shutil.which('ffmpeg')
+    for file in stopped['files']:
+        path = output / file
+        with path.open('rb') as mp4:
+            check(mp4.read(8)[4:] == b'ftyp', 'recording did not produce an MP4 on the assigned SFU')
+        if ffmpeg:
+            subprocess.run([ffmpeg, '-v', 'error', '-xerror', '-i', str(path), '-map', '0:v:0',
+                '-f', 'null', '-'], check=True, timeout=15)
+    for other_id, (node, _) in nodes.items():
+        if other_id != node_id:
+            check(not list(Path(node['recording_directory']).iterdir()), 'other SFU wrote the recording')
+    print('PASS HTTP recording, room isolation, idempotent retry and MP4 output', flush=True)
 
 
 def verify_agent_dispatch(public, internal, directory, env, processes, agent_worker, owner, rooms):
@@ -633,6 +682,7 @@ if __name__ == '__main__':
     parser.add_argument('--control', required=True)
     parser.add_argument('--sfu', required=True)
     parser.add_argument('--agent-worker', help='Use a separate gRPC Agent Worker process')
+    parser.add_argument('--agent-voice', action='store_true', help='Start a voice job without publishing audio')
     parser.add_argument('--agent-worker-registry', action='store_true', help='Verify dispatch to registered Workers')
     parser.add_argument('--media-node', help='Node.js executable; enable the optional Playwright audio/video check')
     parser.add_argument('--media-report', help='Write browser counters without credentials or SDP (requires --media-node)')
@@ -641,4 +691,7 @@ if __name__ == '__main__':
         parser.error('--media-report requires --media-node')
     if args.agent_worker_registry and not args.agent_worker:
         parser.error('--agent-worker-registry requires --agent-worker')
-    run(args.control, args.sfu, args.media_node, args.media_report, args.agent_worker, args.agent_worker_registry)
+    if args.agent_voice and (not args.agent_worker or args.agent_worker_registry or args.media_node):
+        parser.error('--agent-voice requires a fixed Worker without browser media')
+    run(args.control, args.sfu, args.media_node, args.media_report, args.agent_worker, args.agent_worker_registry,
+        args.agent_voice)

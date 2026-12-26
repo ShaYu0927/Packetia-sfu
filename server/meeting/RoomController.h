@@ -24,6 +24,7 @@ private:
     protocol::http::HttpResponse AdmitRoom(const api::ApiRequest& request) const;
     protocol::http::HttpResponse ManageParticipants(const api::ApiRequest& request, const std::string& type) const;
     protocol::http::HttpResponse EndRoom(const api::ApiRequest& request) const;
+    protocol::http::HttpResponse StartRecording(const api::ApiRequest& request) const;
 
     std::shared_ptr<service::account::AccountService> accounts_;
     std::shared_ptr<service::meeting::MeetingModule> meetings_;

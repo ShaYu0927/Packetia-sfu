@@ -2,6 +2,8 @@
 #include <charconv>
 #include <chrono>
 #include <cstdlib>
+#include <memory>
+#include <mutex>
 #include <string_view>
 
 namespace media::transport
@@ -127,7 +129,8 @@ SendResult WebRtcMediaTransport::SendWithCompletion(MediaPacketType type, const 
                                                      size_t size, std::function<void()> on_sent,
                                                      std::function<bool()> valid,
                                                      std::optional<RtpProbePacing> probe,
-                                                     std::optional<RtpVideoFrame> frame)
+                                                     std::optional<RtpVideoFrame> frame,
+                                                     std::optional<RtpQueueTag> media_tag)
 {
     const auto epoch = path_epoch_.load(std::memory_order_acquire);
     if (IsClosed()) return SendResult::Closed;
@@ -150,17 +153,21 @@ SendResult WebRtcMediaTransport::SendWithCompletion(MediaPacketType type, const 
     }
     if (!pacer) return SendResult::NotWritable;
     // 包在排队期间可能遇到路径切换或订阅状态变化，发送前重新检查。
-    auto can_send = [weak, epoch, valid = std::move(valid)] {
+    auto can_send = [weak, epoch, valid = std::move(valid), media_tag] {
         const auto current = weak.lock();
         if (!current || current->closed_) return false;
         if (current->path_epoch_.load(std::memory_order_acquire) != epoch) return false;
+        if (media_tag && (!media_tag->owner ||
+            media_tag->generation != media_tag->owner->generation.load())) return false;
         return !valid || valid();
     };
-    const auto result = pacer->Send(priority, data, size, std::move(can_send), std::move(on_sent), probe, frame);
+    const auto result = pacer->Send(priority, data, size, std::move(can_send), std::move(on_sent),
+                                   probe, frame, std::move(media_tag));
     switch (result)
     {
         case PacedSendQueue::Result::Accepted: return SendResult::Ok;
         case PacedSendQueue::Result::Full: return SendResult::NotWritable;
+        case PacedSendQueue::Result::Stale: return SendResult::NotWritable;
         default: return SendResult::Closed;
     }
 }
@@ -168,10 +175,14 @@ SendResult WebRtcMediaTransport::SendWithCompletion(MediaPacketType type, const 
 // 入队前检查上层发送条件，并将同一检查和可选帧标记随包传给 Pacer。
 SendResult WebRtcMediaTransport::SendWithValidity(MediaPacketType type, const uint8_t* data, size_t size,
                                                  bool, std::function<bool()> valid,
-                                                 std::function<void()> on_sent, std::optional<RtpVideoFrame> frame)
+                                                 std::function<void()> on_sent, std::optional<RtpVideoFrame> frame,
+                                                 std::optional<RtpQueueTag> media_tag)
 {
+    if (media_tag && (!media_tag->owner ||
+        media_tag->generation != media_tag->owner->generation.load())) return SendResult::NotWritable;
     if (valid && !valid()) return SendResult::NotWritable;
-    return SendWithCompletion(type, data, size, std::move(on_sent), std::move(valid), {}, frame);
+    return SendWithCompletion(type, data, size, std::move(on_sent), std::move(valid), {}, frame,
+                              std::move(media_tag));
 }
 
 // 提交探测 RTP 包，携带探测轮次和发包间隔。
@@ -221,5 +232,17 @@ void WebRtcMediaTransport::Close()
     }
     if (pacer) pacer->Close();
     if (dispatch_) dispatch_([session] { if (auto owner = session.lock()) owner->stop(); });
+}
+
+
+size_t WebRtcMediaTransport::DiscardQueuedMedia(const std::shared_ptr<const MediaQueueState>& owner, uint64_t new_generation)
+{
+    std::shared_ptr<PacedSendQueue> pacer;
+
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        pacer = pacer_;
+    }
+    return pacer ? pacer->DiscardMedia(owner, new_generation) : 0;
 }
 }

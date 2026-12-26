@@ -15,6 +15,7 @@ class IRtmpMessageHandler
 {
 public:
     virtual ~IRtmpMessageHandler() = default;
+    virtual void OnReady(RtmpSession&) {}
     virtual void OnMessage(RtmpSession& session, const RtmpMessage& message) = 0;
     virtual void OnClosed(RtmpSession& session, int reason) { (void)session; (void)reason; }
 };
@@ -28,20 +29,23 @@ public:
     RtmpSession(TcpConnection::Ptr connection, EndpointRole role);
     RtmpSession(std::shared_ptr<IRtmpTransport> transport, EndpointRole role);
 
-    void Start();
+    bool Start();
     bool OnRtmpBytes(const uint8_t* data, size_t size) override;
     void OnRtmpTransportClosed(int reason) override;
 
-    void Send(const RtmpMessage& message);
+    bool Send(const RtmpMessage& message);
+    void Close();
     void SetHandler(const std::shared_ptr<IRtmpMessageHandler>& handler);
 
 private:
-    void SendBytes(const std::vector<uint8_t>& bytes);
+    bool SendBytes(const std::vector<uint8_t>& bytes);
 
     std::shared_ptr<IRtmpTransport> transport_;
     EndpointRole role_;
     RtmpProtocol protocol_;
     std::shared_ptr<IRtmpMessageHandler> handler_;
+    bool started_ = false;
+    bool closed_ = false;
 };
 
 

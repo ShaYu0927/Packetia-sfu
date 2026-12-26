@@ -24,16 +24,19 @@ private:
     struct InboundStream 
     {
         ChunkHeader header;
+        uint32_t timestamp_delta = 0;
         uint32_t bytes_read = 0;
         std::vector<uint8_t> payload;
-        bool has_previous_header = false;
     };
-    bool ParseOne(std::size_t& consumed, std::vector<RtmpMessage>& messages);
+    bool ParseOne(const uint8_t* data, std::size_t size, std::size_t& consumed,
+                  std::vector<RtmpMessage>& messages);
+    bool ApplyControl(const RtmpMessage& message);
 
     uint32_t inbound_chunk_size_ = static_cast<uint32_t>(kDefaultChunkSize);
     uint32_t outbound_chunk_size_ = static_cast<uint32_t>(kDefaultChunkSize);
     std::vector<uint8_t> pending_;
     std::unordered_map<uint32_t, InboundStream> inbound_streams_;
+    std::size_t partial_bytes_ = 0;
 };
 
 }  // namespace protocol::rtmp

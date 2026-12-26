@@ -1,3 +1,8 @@
+/**
+ * @file SdpCodec.h
+ * @brief RTP codec builders, format comparison and offer/answer matching.
+ */
+
 #ifndef PACKETIA_SDP_CODEC_H_
 #define PACKETIA_SDP_CODEC_H_
 
@@ -10,6 +15,7 @@
 namespace sdp
 {
 
+/// @brief H.264 profile, packetization mode and optional SPS/PPS units.
 struct H264CodecConfig
 {
     uint32_t profileLevelId = 0x42e01f;
@@ -23,6 +29,7 @@ struct H264CodecConfig
     std::vector<uint8_t> pps;
 };
 
+/// @brief H.265 profile, tier, level and optional VPS/SPS/PPS units.
 struct H265CodecConfig
 {
     int profileSpace = 0;
@@ -36,6 +43,7 @@ struct H265CodecConfig
     std::vector<uint8_t> pps;
 };
 
+/// @brief Optional Opus sender properties and receiver preferences.
 struct OpusCodecConfig
 {
     std::optional<int> maxAverageBitrate;
@@ -49,6 +57,7 @@ struct OpusCodecConfig
     std::optional<bool> cbr;
 };
 
+/// @brief AAC-LC sampling frequency and channel layout for AAC-hbr.
 struct AacCodecConfig
 {
     // AAC-LC only, using an indexed MPEG-4 sampling frequency. Channel counts
@@ -59,6 +68,7 @@ struct AacCodecConfig
     int channels = 2;
 };
 
+/// @brief AMR-WB frame packing, channel count and optional mode restrictions.
 struct AmrWbCodecConfig
 {
     int channels = 1; // RFC 4867 channel layouts: 1..6.
@@ -70,29 +80,34 @@ struct AmrWbCodecConfig
     std::optional<int> interleaving;
 };
 
-// Codec descriptions and matching, independent of encoder/decoder and RTP I/O.
-// Builders do not imply media support. The caller allocates PTs and may use
-// Sdp::SetCodecs to apply descriptions to a media section in either profile.
-// Invalid builder parameters throw std::invalid_argument; PTs are 0..127.
+/// @brief Build and match RTP format descriptions independently of media I/O.
+/// Callers allocate PTs and can use Sdp::SetCodecs to install descriptions.
+/// A format description alone does not imply encoder or decoder support.
+/// Builders throw std::invalid_argument for invalid settings or PTs outside 0..127.
 class SdpCodec
 {
 public:
-    // Offer/answer codec matching, independent of media I/O. The offered PT is
-    // preserved; RTCP feedback is negotiated by SdpNegotiator. Failure leaves
-    // negotiated unchanged. Repair codecs require a separate RTP implementation.
+    /// @brief Negotiate compatible codec parameters while preserving the offered PT.
+    /// Failure leaves negotiated unchanged. RtpCodecUnit handles RTCP feedback.
+    /// Repair codecs require a separate RTP implementation.
     static bool Negotiate(const RtpCodecParameters& remote, const RtpCodecParameters& local,
                           RtpCodecParameters& negotiated);
-    // Checks an answer against an offered codec, including format identity and
-    // H264 level/asymmetry. Opus receive preferences may legitimately differ.
+    /// @brief Check format identity and H.264 level constraints against the offer.
+    /// Opus receive preferences may differ between peers.
     static bool IsAnswer(const RtpCodecParameters& offer, const RtpCodecParameters& answer);
-    // Compare RTP format identity independent of PT, fmtp ordering and feedback.
+    /// @brief Compare format identity independently of PT, fmtp order and feedback.
     static bool SameFormat(const RtpCodecParameters& a, const RtpCodecParameters& b);
-    // Remove the local receive preference when a published Opus format is reused for sending.
+    /// @brief Remove the Opus receive FEC preference before reusing a format for sending.
     static bool ClearOpusInbandFec(RtpCodecParameters& codec);
+    /// @brief Build H.264 parameters and derive the profile and level when an SPS is present.
     static RtpCodecParameters H264(int payloadType, const H264CodecConfig& config = {});
+    /// @brief Build H.265 parameters with explicit profile, tier and level.
     static RtpCodecParameters H265(int payloadType, const H265CodecConfig& config = {});
+    /// @brief Build an Opus description using only the supplied optional preferences.
     static RtpCodecParameters Opus(int payloadType, const OpusCodecConfig& config = {});
+    /// @brief Derive an AAC-LC AudioSpecificConfig from the sampling rate and channel count.
     static RtpCodecParameters Aac(int payloadType, const AacCodecConfig& config = {});
+    /// @brief Build AMR-WB parameters after checking mode and packing constraints.
     static RtpCodecParameters AmrWb(int payloadType, const AmrWbCodecConfig& config = {});
 };
 

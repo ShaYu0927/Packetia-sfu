@@ -156,6 +156,36 @@ TEST_F(UdpSendQueueTest, CompletionRunsAfterSocketSendAndStaleDatagramsAreDroppe
     EXPECT_EQ(completed.load(), 1);
 }
 
+TEST_F(UdpSendQueueTest, GenerationChangeDropsOldVideoButPreservesAudioOtherStreamsAndNewVideo)
+{
+    CreateQueue();
+    ASSERT_TRUE(PauseNetwork());
+    std::atomic<uint64_t> generation{0};
+    std::atomic<unsigned> old_completed{0}, active_completed{0};
+    const auto send = [&](uint8_t id, std::function<bool()> valid, std::function<void()> complete) {
+        return adapter->SendDatagramWithCompletion(remote, &id, 1, std::move(valid), std::move(complete));
+    };
+    const auto old_valid = [&generation, captured = generation.load()] { return generation.load() == captured; };
+    ASSERT_EQ(send(1, old_valid, [&] { ++old_completed; }), DatagramSendResult::Ok);
+    ASSERT_EQ(send(2, {}, [&] { ++active_completed; }), DatagramSendResult::Ok); // Audio.
+    ASSERT_EQ(send(1, old_valid, [&] { ++old_completed; }), DatagramSendResult::Ok); // Old retry.
+    ASSERT_EQ(send(3, {}, [&] { ++active_completed; }), DatagramSendResult::Ok); // Other subscription.
+    generation.fetch_add(1);
+    const auto current_valid = [&generation, captured = generation.load()] { return generation.load() == captured; };
+    ASSERT_EQ(send(4, current_valid, [&] { ++active_completed; }), DatagramSendResult::Ok);
+    ResumeNetwork();
+    EXPECT_EQ(Receive(), (std::vector<uint8_t>{2}));
+    EXPECT_EQ(Receive(), (std::vector<uint8_t>{3}));
+    EXPECT_EQ(Receive(), (std::vector<uint8_t>{4}));
+    EXPECT_TRUE(Receive(20).empty());
+    EXPECT_EQ(old_completed.load(), 0U);
+    EXPECT_EQ(active_completed.load(), 3U);
+    const auto stats = queue->GetStats();
+    EXPECT_EQ(stats.drops[static_cast<size_t>(monitoring::SendDropReason::Invalidated)], 2U);
+    EXPECT_EQ(stats.pending_packets, 0U);
+    EXPECT_EQ(stats.pending_bytes, 0U);
+}
+
 TEST_F(UdpSendQueueTest, QueuesShareByteBudgetAndDestroyingQueueReleasesPendingBytes)
 {
     const std::vector<uint8_t> payload{7, 8, 9};

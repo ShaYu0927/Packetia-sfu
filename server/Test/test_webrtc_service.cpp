@@ -3,6 +3,8 @@
 #include "JwtAuthenticator.h"
 #include "KeyProvider.h"
 #include "RoomAccessPolicy.h"
+#include "RoomRecordingManager.h"
+#include "ConfigStore.h"
 #include "Room.h"
 #include "Participant.h"
 #include <deque>
@@ -973,7 +975,28 @@ void RunMembers()
     config.webrtc.api_keys = {{kApiKey, kApiSecret}};
     config.webrtc.max_sessions = 8;
     config.webrtc.reconnect_timeout_ms = 5000;
-    auto service = std::make_shared<server::WebRtcService>(&loop, config, nullptr);
+    config.stream_defaults.recording = false;
+    class RecordingControlStub final : public service::IRecordingService
+    {
+    public:
+        bool Init() override { return true; }
+        bool Start() override { return true; }
+        void Stop() override {}
+        void Shutdown() override {}
+        service::ServiceType Type() const override { return service::ServiceType::Record; }
+        service::ServiceState State() const override { return service::ServiceState::Running; }
+        service::ServiceHealth Health() const override { return {true, Type(), State()}; }
+        bool StartRecording(const config::StreamKey&) override { return true; }
+        bool StopRecording(const config::StreamKey&) override { return true; }
+        void RefreshStreamPolicies() override {}
+    };
+    auto recorder = std::make_shared<RecordingControlStub>();
+    auto roomRecording = std::make_shared<service::RoomRecordingManager>(
+        std::make_shared<config::ConfigStore>(config), nullptr);
+    roomRecording->AttachRecorder(recorder);
+    const auto recordingId = roomRecording->StartRoomRecording("members", {"publication", "camera"});
+    Require(recordingId.has_value(), "room recording task did not start");
+    auto service = std::make_shared<server::WebRtcService>(&loop, config, nullptr, nullptr, roomRecording);
     Require(service->Start(), "member service did not start");
     Client admin(config.websocket_port), user(config.websocket_port), observer(config.websocket_port), outsider(config.websocket_port);
     for (const auto* type : {"participants", "participant", "update_participant", "kick"})
@@ -993,10 +1016,25 @@ void RunMembers()
         {"token", RoomToken("reader", "members")}, {"name", "untrusted"}}).value("code", "") == "forbidden",
         "admission profile bypassed self-update grant");
     const auto readerJoined = Join(observer, "reader", "members", false, false);
-    const auto outsiderJoined = Join(outsider, "outsider", "elsewhere");
+    const auto outsiderJoined = outsider.Request({{"type", "join"}, {"room_id", "elsewhere"},
+        {"token", RoomToken("outsider", "elsewhere", true, true, 0, kApiKey, kApiSecret, true)}});
     const auto changed = admin.ReceiveMemberChange();
     Require(changed.at("room_id") == "members" && changed.contains("revision") && !changed.contains("participants"),
         "member changes did not use bounded invalidation notifications");
+
+    const Json recordingRequest{{"type", "get_recording"}, {"recording_id", *recordingId}};
+    const auto starting = admin.Request(recordingRequest);
+    Require(starting.value("type", "") == "recording_status" && starting.at("recording_id") == *recordingId &&
+        starting.value("status", "") == "starting" && starting.at("files").empty(),
+        "room administrator could not query a starting recording");
+    Require(user.Request(recordingRequest).value("code", "") == "forbidden", "recording query bypassed authorization");
+    Require(outsider.Request(recordingRequest).value("type", "") == "error", "recording query crossed room boundaries");
+    Require(admin.Request({{"type", "get_recording"}, {"recording_id", 0}}).value("type", "") == "error",
+        "recording query accepted an invalid ID");
+    const auto stopped = admin.Request({{"type", "stop_recording"}, {"recording_id", *recordingId}});
+    Require(stopped.value("type", "") == "recording_stopped" && stopped.value("status", "") == "empty",
+        "stop response lost the empty result");
+    Require(admin.Request(recordingRequest).value("status", "") == "empty", "stopped recording could not be queried");
 
     const auto query = [&](const Json& id) { return admin.Request({{"type", "participant"}, {"participant_id", id}}); };
     const auto roster = admin.Request({{"type", "participants"}});

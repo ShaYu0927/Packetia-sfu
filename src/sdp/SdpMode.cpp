@@ -1,3 +1,8 @@
+/**
+ * @file SdpMode.cpp
+ * @brief Lookup of unmodeled media attributes by key.
+ */
+
 #include "SdpMode.h"
 
 namespace sdp 

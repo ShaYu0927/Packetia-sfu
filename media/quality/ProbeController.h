@@ -7,14 +7,14 @@
 
 namespace media
 {
-/** @brief 描述一次下行视频恢复探测的请求，包含路径标识和带宽需求。 */
+/** @brief 描述一次下行视频恢复或升层探测的请求，包含路径标识和带宽需求。 */
 struct ProbeRequest
 {
     uint64_t now_ms = 0;                         ///< 发起请求时的本地单调时钟，单位为 ms。
     uint64_t path_epoch = 0;                     ///< 当前网络路径的代次，用于识别旧路径上的请求。
     uint64_t active_bitrate_bps = 0;             ///< 当前正在转发的媒体总码率，单位为 bit/s。
-    uint32_t candidate_bitrate_bps = 0;          ///< 待恢复视频轨道的码率需求，单位为 bit/s。
-    std::optional<uint64_t> required_budget_bps; ///< 恢复视频并维持在发媒体所需的最低连接码率，单位为 bit/s。
+    uint32_t candidate_bitrate_bps = 0;          ///< 候选视频或编码层的完整码率需求，单位为 bit/s。
+    std::optional<uint64_t> required_budget_bps; ///< 保留其余媒体并恢复或替换编码层所需的最低连接码率。
 };
 
 /** @brief 汇总探测请求、连接码率约束和带宽估计，供探测控制器制定计划。 */

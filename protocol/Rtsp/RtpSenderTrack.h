@@ -248,7 +248,7 @@ public:
      * @brief 清理旧重传任务和缓存，并开启新的 RTP 转发分段。
      * @details 恢复后的首个媒体包接续最后提交给传输层的下行序号，包含探测 Padding 占用的序号。
      */
-    void BeginDiscontinuity();
+    void BeginDiscontinuity(bool source_changed = false);
 
     /**
      * @brief 构造并提交携带 TWCC 序号的纯 RTP Padding 包。
@@ -383,6 +383,7 @@ private:
      */
     RtpSenderTrackConfig _config;
     Clock _clock;
+    uint64_t _last_media_ms = 0;
     uint16_t _next_rtx_sequence;
     RtpRetransmissionCache _retransmission_cache;
     RtpForwardingState _forwarding;

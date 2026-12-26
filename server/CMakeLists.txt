@@ -95,6 +95,9 @@ if(PACKETIA_WITH_LIBWEBSOCKETS)
         add_executable(PacketiaAgentWorker cluster/AgentWorkerMain.cpp)
         target_link_libraries(PacketiaAgentWorker PRIVATE packetia_agent_rpc packetia_agent_worker
             packetia_agent_room_websocket packetia_control_http OpenSSL::Crypto LOGGER)
+        if(TARGET packetia_agent_voice)
+            target_link_libraries(PacketiaAgentWorker PRIVATE packetia_agent_voice)
+        endif()
         if(BUILD_TESTING)
             add_executable(test_agent_worker_lifecycle cluster/test/test_agent_worker_lifecycle.cpp)
             target_link_libraries(test_agent_worker_lifecycle PRIVATE packetia_agent_rpc OpenSSL::Crypto LOGGER)
@@ -114,6 +117,7 @@ if(PACKETIA_WITH_LIBWEBSOCKETS)
         target_link_libraries(PacketiaSfu PRIVATE
             "$<$<PLATFORM_ID:Linux>:-Wl,--start-group>"
             server packetia_signaling ROOM_LIB media network utils WebRtc LOGGER packetia_auth packetia_cluster packetia_meeting packetia_control_http packetia_monitoring_api CURL::libcurl
+            packetia_recording_service
             "$<$<PLATFORM_ID:Linux>:-Wl,--end-group>")
         if(BUILD_TESTING)
             find_package(Python3 COMPONENTS Interpreter)
@@ -125,15 +129,17 @@ if(PACKETIA_WITH_LIBWEBSOCKETS)
                     --control $<TARGET_FILE:PacketiaControl> --sfu $<TARGET_FILE:PacketiaSfu>)
                 set_tests_properties(MeetingControlIntegrationTest PROPERTIES TIMEOUT 90)
                 if(TARGET PacketiaAgentWorker)
-                    add_test(NAME AgentWorkerRpcIntegrationTest COMMAND ${Python3_EXECUTABLE}
+                    set(agent_test_command ${Python3_EXECUTABLE}
                         ${PROJECT_SOURCE_DIR}/scripts/test_meeting_control.py
                         --control $<TARGET_FILE:PacketiaControl> --sfu $<TARGET_FILE:PacketiaSfu>
                         --agent-worker $<TARGET_FILE:PacketiaAgentWorker>)
+                    add_test(NAME AgentWorkerRpcIntegrationTest COMMAND ${agent_test_command})
                     set_tests_properties(AgentWorkerRpcIntegrationTest PROPERTIES TIMEOUT 90)
-                    add_test(NAME AgentWorkerRegistryIntegrationTest COMMAND ${Python3_EXECUTABLE}
-                        ${PROJECT_SOURCE_DIR}/scripts/test_meeting_control.py
-                        --control $<TARGET_FILE:PacketiaControl> --sfu $<TARGET_FILE:PacketiaSfu>
-                        --agent-worker $<TARGET_FILE:PacketiaAgentWorker> --agent-worker-registry)
+                    if(TARGET packetia_agent_voice)
+                        add_test(NAME AgentVoiceSessionIntegrationTest COMMAND ${agent_test_command} --agent-voice)
+                        set_tests_properties(AgentVoiceSessionIntegrationTest PROPERTIES TIMEOUT 90)
+                    endif()
+                    add_test(NAME AgentWorkerRegistryIntegrationTest COMMAND ${agent_test_command} --agent-worker-registry)
                     set_tests_properties(AgentWorkerRegistryIntegrationTest PROPERTIES TIMEOUT 45)
                 endif()
             endif()

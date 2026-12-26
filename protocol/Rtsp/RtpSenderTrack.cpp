@@ -165,7 +165,8 @@ bool RtpSenderTrack::InputRtpPacket(const uint8_t* data, size_t len, bool trace_
     
     _forwarding.OnMediaSent(out_seq, out_timestamp, source_timestamp);
 
-    _retransmission_cache.Store(out_seq, packet.data(), packet.size(), _clock());
+    _last_media_ms = _clock();
+    _retransmission_cache.Store(out_seq, packet.data(), packet.size(), _last_media_ms);
     ++_packet_count;
 
     if (packet.size() > header_size)
@@ -176,12 +177,19 @@ bool RtpSenderTrack::InputRtpPacket(const uint8_t* data, size_t len, bool trace_
     return true;
 }
 
-void RtpSenderTrack::BeginDiscontinuity()
+void RtpSenderTrack::BeginDiscontinuity(bool source_changed)
 {
     _retransmit_task.reset();
     _pending_nacks.clear();
     _retransmission_cache.Clear();
-    _forwarding.BeginDiscontinuity();
+    uint32_t step = 0;
+    if (source_changed)
+    {
+        const auto now = _clock();
+        const auto elapsed = now > _last_media_ms ? std::min<uint64_t>(now - _last_media_ms, 10000) : 0;
+        step = std::max<uint32_t>(1, elapsed * _config.sample_rate / 1000);
+    }
+    _forwarding.BeginDiscontinuity(step);
 }
 
 bool RtpSenderTrack::SendPadding(size_t padding_bytes, int probe_cluster_id, double probe_interval_ms)

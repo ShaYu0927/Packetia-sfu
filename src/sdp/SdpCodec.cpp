@@ -1,3 +1,8 @@
+/**
+ * @file SdpCodec.cpp
+ * @brief Validate and negotiate codec-specific RTP format parameters.
+ */
+
 #include "SdpCodec.h"
 #include "StringUtil.h"
 
@@ -15,11 +20,13 @@ namespace sdp
 namespace
 {
 
+/// @brief Report invalid codec builder input as an invalid_argument exception.
 void Require(bool condition, const char* message)
 {
     if (!condition) throw std::invalid_argument(message);
 }
 
+/// @brief Create the RTP mapping after checking the payload type range.
 RtpCodecParameters Codec(int payloadType, const char* name, int clockRate, int channels)
 {
     Require(payloadType >= 0 && payloadType <= 127, "RTP payload type must be between 0 and 127");
@@ -31,6 +38,7 @@ RtpCodecParameters Codec(int payloadType, const char* name, int clockRate, int c
     return codec;
 }
 
+/// @brief Append a name and value to the semicolon-delimited fmtp list.
 void Parameter(std::string& fmtp, const char* name, const std::string& value)
 {
     if (!fmtp.empty()) fmtp += ';';
@@ -39,11 +47,13 @@ void Parameter(std::string& fmtp, const char* name, const std::string& value)
     fmtp += value;
 }
 
+/// @brief Append a numeric format parameter in decimal notation.
 void Parameter(std::string& fmtp, const char* name, int value)
 {
     Parameter(fmtp, name, std::to_string(value));
 }
 
+/// @brief Validate and append an optional integer within its permitted range.
 void OptionalNumber(std::string& fmtp, const char* name, const std::optional<int>& value,
                     int minimum, int maximum)
 {
@@ -52,11 +62,13 @@ void OptionalNumber(std::string& fmtp, const char* name, const std::optional<int
     Parameter(fmtp, name, *value);
 }
 
+/// @brief Encode an explicitly supplied boolean as 0 or 1.
 void OptionalFlag(std::string& fmtp, const char* name, const std::optional<bool>& value)
 {
     if (value) Parameter(fmtp, name, *value ? 1 : 0);
 }
 
+/// @brief Render a value as fixed-width lowercase hexadecimal.
 std::string Hex(uint32_t value, size_t width)
 {
     static constexpr char digits[] = "0123456789abcdef";
@@ -69,6 +81,7 @@ std::string Hex(uint32_t value, size_t width)
     return result;
 }
 
+/// @brief Encode a parameter set for use in an SDP format attribute.
 std::string Base64(const std::vector<uint8_t>& bytes)
 {
     static constexpr char alphabet[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -87,12 +100,14 @@ std::string Base64(const std::vector<uint8_t>& bytes)
     return result;
 }
 
+/// @brief Detect a start code that must be stripped before passing a raw NAL unit.
 bool HasAnnexBPrefix(const std::vector<uint8_t>& nal)
 {
     return nal.size() >= 3 && nal[0] == 0 && nal[1] == 0 &&
         (nal[2] == 1 || (nal.size() >= 4 && nal[2] == 0 && nal[3] == 1));
 }
 
+/// @brief Check the H.264 NAL header against the expected parameter set type.
 void H264Nal(const std::vector<uint8_t>& nal, uint8_t type, size_t minimum)
 {
     Require(nal.size() >= minimum && !HasAnnexBPrefix(nal) &&
@@ -100,6 +115,7 @@ void H264Nal(const std::vector<uint8_t>& nal, uint8_t type, size_t minimum)
         "Expected a raw H264 parameter-set NAL without an Annex-B prefix");
 }
 
+/// @brief Check supported H.264 profile bits and level identifiers.
 bool ValidH264ProfileLevel(uint32_t profileLevelId)
 {
     if (profileLevelId > 0xffffff || (profileLevelId >> 16) == 0 ||
@@ -120,6 +136,7 @@ bool ValidH264ProfileLevel(uint32_t profileLevelId)
     }
 }
 
+/// @brief Validate and encode an optional HEVC parameter set.
 void H265ParameterSet(std::string& fmtp, const char* name,
                       const std::vector<uint8_t>& nal, uint8_t type)
 {
@@ -130,8 +147,10 @@ void H265ParameterSet(std::string& fmtp, const char* name,
     Parameter(fmtp, name, Base64(nal));
 }
 
+/// @brief Index fmtp values by normalized parameter name.
 using Parameters = std::map<std::string, std::string>;
 
+/// @brief Parse unique name-value pairs and reject malformed fmtp input.
 bool ParseParameters(const std::string& fmtp, Parameters& result)
 {
     // Reject embedded SDP line breaks before trimming whitespace.
@@ -157,6 +176,7 @@ bool ParseParameters(const std::string& fmtp, Parameters& result)
     return true;
 }
 
+/// @brief Emit format parameters in key order.
 std::string Serialize(const Parameters& parameters)
 {
     std::string result;
@@ -170,6 +190,7 @@ std::string Serialize(const Parameters& parameters)
     return result;
 }
 
+/// @brief Parse an unsigned decimal within inclusive bounds without overflowing.
 bool ParseNumber(const std::string& value, uint32_t minimum, uint32_t maximum,
                  uint32_t& result)
 {
@@ -188,6 +209,7 @@ bool ParseNumber(const std::string& value, uint32_t minimum, uint32_t maximum,
     return true;
 }
 
+/// @brief Read a 0 or 1 parameter with a default of false.
 bool BooleanParameter(const Parameters& parameters, const char* key, bool& result)
 {
     const auto it = parameters.find(key);
@@ -197,8 +219,10 @@ bool BooleanParameter(const Parameters& parameters, const char* key, bool& resul
     return true;
 }
 
+/// @brief H.264 subprofiles recognized by the format matcher.
 enum class H264Profile { ConstrainedBaseline, Baseline, Main, Extended, High, ConstrainedHigh };
 
+/// @brief Describe the profile and constraint bits used to match a subprofile.
 struct ProfilePattern
 {
     uint8_t idc;
@@ -209,6 +233,7 @@ struct ProfilePattern
 
 // RFC 6184 Table 5 equivalence patterns, plus Constrained High used by
 // WebRTC. Other H.264 sub-profiles require explicit support before accepting.
+/// @brief Map H.264 profile and constraint combinations to supported subprofiles.
 constexpr ProfilePattern kProfiles[] = {
     {0x42, 0x4f, 0x40, H264Profile::ConstrainedBaseline},
     {0x4d, 0x8f, 0x80, H264Profile::ConstrainedBaseline},
@@ -221,6 +246,7 @@ constexpr ProfilePattern kProfiles[] = {
     {0x64, 0xff, 0x0c, H264Profile::ConstrainedHigh},
 };
 
+/// @brief Keep the matched subprofile and level alongside the original profile bytes.
 struct H264ProfileLevel
 {
     H264Profile profile;
@@ -230,6 +256,7 @@ struct H264ProfileLevel
     int level;
 };
 
+/// @brief Interpret profile-level-id and account for the special Level 1b encoding.
 bool ParseH264ProfileLevel(const Parameters& parameters, H264ProfileLevel& result)
 {
     const auto parameter = parameters.find("profile-level-id");
@@ -277,6 +304,7 @@ bool ParseH264ProfileLevel(const Parameters& parameters, H264ProfileLevel& resul
     return true;
 }
 
+/// @brief Encode a negotiated level using the appropriate profile constraint bits.
 std::string H264ProfileLevelString(const H264ProfileLevel& offered, int level)
 {
     auto iop = offered.iop;
@@ -298,6 +326,7 @@ std::string H264ProfileLevelString(const H264ProfileLevel& offered, int level)
     return result;
 }
 
+/// @brief Match packetization and profile, allowing asymmetric levels only by mutual agreement.
 bool NegotiateH264(const Parameters& remote, const Parameters& local, Parameters& answer)
 {
     for (const auto* parameters : {&remote, &local})
@@ -328,6 +357,7 @@ bool NegotiateH264(const Parameters& remote, const Parameters& local, Parameters
     return true;
 }
 
+/// @brief Validate known Opus settings and omit unrecognized parameters.
 bool OpusParameters(const Parameters& parameters, Parameters& supported)
 {
     for (const auto& parameter : parameters)
@@ -356,6 +386,7 @@ bool OpusParameters(const Parameters& parameters, Parameters& supported)
     return true;
 }
 
+/// @brief Identify repair formats that require dedicated RTP processing.
 bool IsRepairCodec(const std::string& name)
 {
     return name == "rtx" || name == "red" || name == "ulpfec" || name == "flexfec" ||

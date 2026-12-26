@@ -1,7 +1,10 @@
 #include "LocalAgentWorker.h"
 #include "AgentWorkerService.h"
 #include "WebSocketAgentRoomClient.h"
-#include "agent/AgentRpcConfig.h"
+#ifdef PACKETIA_AGENT_ASR
+#include "agent/VoiceAgentSession.h"
+#endif
+#include "AgentRpcConfig.h"
 #include "agent_worker.grpc.pb.h"
 #include "ControlHttpClient.h"
 #include "logger.h"
@@ -86,7 +89,7 @@ int main(int argc, char** argv)
             ai::rpc_config::RequireLoopbackAddress(asr_target);
             if (!customer_support) throw std::runtime_error("Agent ASR requires PACKETIA_CUSTOMER_SUPPORT_ADDRESS");
             const int port = std::atoi(asr_target + std::string_view("127.0.0.1:").size());
-            room_client = ai::MakeAgentRoomClient(port,
+            room_client = ai::MakeVoiceAgentRoomClient(port,
                 [&transcript_service](const std::string& id, uint64_t turn, std::string text) {
                     if (auto service = transcript_service.lock()) service->OnTranscript(id, turn, std::move(text));
                 });

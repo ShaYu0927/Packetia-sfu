@@ -340,10 +340,14 @@ TEST_F(AgentApiTest, CreateQueryAndStopUseAuthenticatedIdentity)
     EXPECT_FALSE(body.contains("owner_id"));
     const auto session = body.at("session_id");
     EXPECT_EQ(Post("/api/v1/agent-sessions/get", {{"session_id", session}}, token).status, 200);
+    const auto by_room = Post("/api/v1/agent-sessions/get", {{"room_id", room}}, token);
+    ASSERT_EQ(by_room.status, 200);
+    EXPECT_EQ(Json::parse(by_room.body), body);
     const auto stopped = Post("/api/v1/agent-sessions/stop", {{"session_id", session}}, token);
     ASSERT_EQ(stopped.status, 200);
     EXPECT_EQ(Json::parse(stopped.body).at("state"), "stopped");
     EXPECT_EQ(Post("/api/v1/agent-sessions/get", {{"session_id", session}}, token).status, 404);
+    EXPECT_EQ(Post("/api/v1/agent-sessions/get", {{"room_id", room}}, token).status, 404);
 }
 
 TEST_F(AgentApiTest, RejectsInvalidBodiesForgedIdentityAndRevokedCredentials)
@@ -356,6 +360,9 @@ TEST_F(AgentApiTest, RejectsInvalidBodiesForgedIdentityAndRevokedCredentials)
     EXPECT_EQ(Post("/api/v1/agent-sessions", Json::object(), token).status, 400);
     EXPECT_EQ(Post("/api/v1/agent-sessions/get", {{"session_id", ""}}, token).status, 400);
     EXPECT_EQ(Post("/api/v1/agent-sessions/get", {{"session_id", std::string(129, 'a')}}, token).status, 400);
+    EXPECT_EQ(Post("/api/v1/agent-sessions/get", Json::object(), token).status, 400);
+    EXPECT_EQ(Post("/api/v1/agent-sessions/get", {{"room_id", 1}}, token).status, 400);
+    EXPECT_EQ(Post("/api/v1/agent-sessions/get", {{"room_id", room}, {"session_id", "unknown"}}, token).status, 400);
     ASSERT_TRUE(accounts->Logout(token).Succeeded());
     EXPECT_EQ(Post("/api/v1/agent-sessions", {{"room_id", room}}, token).status, 401);
 }
@@ -369,6 +376,7 @@ TEST_F(AgentApiTest, OtherAccountCannotReadOrStopSessionAndStoppedServiceReturns
     EXPECT_EQ(Post("/api/v1/agent-sessions", {{"room_id", room}}, bob.value->session_token).status, 403);
     const Json request{{"session_id", session.session_id}};
     EXPECT_EQ(Post("/api/v1/agent-sessions/get", request, bob.value->session_token).status, 404);
+    EXPECT_EQ(Post("/api/v1/agent-sessions/get", {{"room_id", room}}, bob.value->session_token).status, 404);
     EXPECT_EQ(Post("/api/v1/agent-sessions/stop", request, bob.value->session_token).status, 404);
     EXPECT_EQ(Post("/api/v1/agent-sessions/get", request, token).status, 200);
     services.StopAll();

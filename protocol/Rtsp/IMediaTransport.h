@@ -1,9 +1,11 @@
 #ifndef _I_MEDIA_TRANSPORT_H_
 #define _I_MEDIA_TRANSPORT_H_
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <optional>
 #include <utility>
 #include "IMediaPacketSink.h"
@@ -33,6 +35,17 @@ enum class MediaTransportState
     Closing,
     Closed,
     Failed
+};
+
+struct MediaQueueState
+{
+    std::atomic<uint64_t> generation{0};
+};
+
+struct RtpQueueTag
+{
+    std::shared_ptr<const MediaQueueState> owner;
+    uint64_t generation = 0;
 };
 
 struct RtpProbePacing
@@ -66,44 +79,35 @@ public:
     virtual MediaTransportProtocol Protocol() const noexcept = 0;
     virtual MediaTransportState State() const noexcept = 0;
 
-    virtual SendResult Send(MediaPacketType type,
-                            const uint8_t* data,
-                            size_t size,
-                            bool retransmit = false) = 0;
+    virtual SendResult Send(MediaPacketType type, const uint8_t* data, size_t size, bool retransmit = false) = 0;
 
-    // The default preserves Send's success semantics, which may mean enqueue.
-    // Implementations with a later completion boundary should override this.
-    // The callback can run synchronously or on the transport's owner thread.
-    virtual SendResult SendRtpWithCompletion(const uint8_t* data, size_t size,
-                                             bool retransmit, std::function<void()> on_sent)
+    virtual SendResult SendRtpWithCompletion(const uint8_t* data, size_t size, bool retransmit, std::function<void()> on_sent)
     {
         const auto result = Send(MediaPacketType::Rtp, data, size, retransmit);
         if (result == SendResult::Ok && on_sent) on_sent();
         return result;
     }
 
-    // The default checks admission only; paced transports carry the predicate
-    // through final dispatch. It must be thread-safe and not borrow packet data.
     virtual SendResult SendWithValidity(MediaPacketType type, const uint8_t* data, size_t size,
                                        bool retransmit, std::function<bool()> valid,
-                                       std::function<void()> on_sent = {}, std::optional<RtpVideoFrame> = {})
+                                       std::function<void()> on_sent = {}, std::optional<RtpVideoFrame> = {},
+                                       std::optional<RtpQueueTag> media_tag = {})
     {
+        if (media_tag && (!media_tag->owner ||
+            media_tag->generation != media_tag->owner->generation.load())) return SendResult::NotWritable;
         if (valid && !valid()) return SendResult::NotWritable;
         return type == MediaPacketType::Rtp ?
             SendRtpWithCompletion(data, size, retransmit, std::move(on_sent)) : Send(type, data, size, retransmit);
     }
 
-    virtual SendResult SendProbeRtp(const uint8_t* data, size_t size, RtpProbePacing,
-                                    std::function<bool()> valid, std::function<void()> on_sent)
+    virtual SendResult SendProbeRtp(const uint8_t* data, size_t size, RtpProbePacing, std::function<bool()> valid, std::function<void()> on_sent)
     {
         return SendWithValidity(MediaPacketType::Rtp, data, size, false, std::move(valid), std::move(on_sent));
     }
 
     virtual void Close() = 0;
 
-    // Optional transport-wide sending state. Implementations without feedback
-    // support can retain the default; UDP/interleaved transports share one
-    // controller across every sender track using that transport.
+
     virtual std::shared_ptr<media::SendSideController> GetSendSideController()
     { return nullptr; }
 
@@ -129,6 +133,11 @@ public:
     SendResult SendRtcp(const uint8_t* data, size_t size)
     {
         return Send(MediaPacketType::Rtcp, data, size, false);
+    }
+
+    virtual size_t DiscardQueuedMedia(const std::shared_ptr<const MediaQueueState>&, uint64_t)
+    {
+        return 0;
     }
 };
 

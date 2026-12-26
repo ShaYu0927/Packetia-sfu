@@ -68,6 +68,7 @@ public:
     AgentSession CreateSession(const std::string& room, const std::string& owner);
     /// @brief 查询所有者的会话快照，会话不存在或不属于该账号时均返回 404。
     AgentSession GetSession(const std::string& session, const std::string& owner) const;
+    AgentSession GetSessionByRoom(const std::string& room, const std::string& owner) const;
     /// @brief 请求停止会话，等待 Worker 确认时返回 Stopping，无需等待时返回 Stopped。
     AgentSession StopSession(const std::string& session, const std::string& owner);
 
@@ -84,6 +85,7 @@ protected:
 private:
     /// @brief 检查服务运行状态，未运行时抛出 503 错误。
     void RequireReady() const;
+    const AgentSession* FindRoomSession(const std::string& room) const;
     /// @brief 在 Agent 线程校验会话归属并返回会话表中的可修改引用。
     AgentSession& RequireSession(const std::string& session, const std::string& owner);
     /// @brief 校验房主身份和容量，每个房间只允许一个会话，重试成功提交后替换旧失败记录。

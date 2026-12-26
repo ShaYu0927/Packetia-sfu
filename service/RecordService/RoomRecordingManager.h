@@ -4,6 +4,7 @@
 #include "IRecordingService.h"
 #include "RecordingTypes.h"
 
+#include <deque>
 #include <map>
 #include <mutex>
 
@@ -17,7 +18,23 @@ struct RoomRecordingResult
     std::vector<std::string> files;
 };
 
-// Room requests are serialized separately from recording worker callbacks.
+enum class RoomRecordingState
+{
+    Starting,
+    Recording,
+    WaitingForMedia,
+    Stopping,
+    Completed,
+    Empty,
+    Failed
+};
+
+struct RoomRecordingStatus
+{
+    RoomRecordingState state = RoomRecordingState::Starting;
+    std::vector<std::string> files;
+};
+
 class RoomRecordingManager final : public IRecordingEventSink
 {
 public:
@@ -27,26 +44,30 @@ public:
 
     std::optional<uint64_t> StartRoomRecording(const std::string& room_id, const config::StreamKey& stream);
     std::optional<RoomRecordingResult> StopRoomRecording(const std::string& room_id, uint64_t recording_id);
+    std::optional<RoomRecordingStatus> GetRoomRecording(const std::string& room_id, uint64_t recording_id) const;
     void StopRoom(const std::string& room_id);
     void OnRecordingEvent(const RecordingEvent& event) override;
 
 private:
-    struct ActiveRecording
+    struct RecordingTask
     {
         uint64_t id;
         std::string room_id;
-        std::vector<std::string> files;
+        RoomRecordingStatus status;
+        bool stopping = false;
     };
 
-    using Recordings = std::map<config::StreamKey, ActiveRecording>;
-    std::optional<RoomRecordingResult> Finalize(const config::StreamKey& stream);
+    RoomRecordingResult Finalize(const config::StreamKey& stream, IRecordingService& recorder);
 
     const std::shared_ptr<config::ConfigStore> settings_;
     const std::shared_ptr<IRecordingEventSink> events_;
     std::weak_ptr<IRecordingService> recorder_;
+    // Control paths acquire command_mutex_ before recordings_mutex_.
+    // Finalize enters the recorder with both locks released.
     std::mutex command_mutex_;
-    std::mutex recordings_mutex_;
+    mutable std::mutex recordings_mutex_;
     uint64_t next_recording_id_ = 1;
-    Recordings recordings_;
+    std::map<config::StreamKey, RecordingTask> recordings_;
+    std::deque<RecordingTask> recent_recordings_;
 };
 }

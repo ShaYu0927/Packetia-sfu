@@ -290,6 +290,76 @@ TEST(ProbeController, SmallLossReportCanBeCorrectedByLaterReceipts)
     EXPECT_EQ(result->evidence.lost, 0U);
 }
 
+TEST(ProbeController, ProbeBurstCanBeCorrectedBeforeLossConfirmation)
+{
+    for (const bool corrected : {false, true})
+    {
+        SCOPED_TRACE(corrected);
+        ProbeController controller;
+        const auto plan = Start(controller);
+        auto first = Receipts();
+        first.feedback_time_ms = 1063;
+        first.packet_feedbacks.resize(6);
+        auto correction = first;
+        correction.feedback_time_ms = 1162;
+        correction.packet_feedbacks.resize(3);
+        for (size_t i = 0; i < 3; ++i) first.packet_feedbacks[i].received = false;
+
+        controller.OnFeedback(first, {}, {});
+        controller.OnTime(1162);
+        ASSERT_FALSE(controller.TakeResult());
+        if (corrected) controller.OnFeedback(correction, {}, {});
+        controller.OnTime(1163);
+
+        if (corrected)
+        {
+            ASSERT_FALSE(controller.TakeResult());
+            Finish(controller, plan);
+            auto remaining = Receipts();
+            auto& packets = remaining.packet_feedbacks;
+            packets.erase(packets.begin(), packets.begin() + 6);
+            controller.OnFeedback(remaining, {}, {});
+            const auto result = controller.TakeResult();
+            ASSERT_TRUE(result);
+            EXPECT_EQ(result->outcome, ProbeOutcome::Succeeded);
+            EXPECT_EQ(result->evidence.lost, 0U);
+        }
+        else
+        {
+            const auto result = controller.TakeResult();
+            ASSERT_TRUE(result);
+            EXPECT_EQ(result->outcome, ProbeOutcome::Congested);
+            EXPECT_EQ(result->evidence.reason, ProbeResultReason::FeedbackLoss);
+            EXPECT_EQ(result->evidence.lost, 3U);
+            EXPECT_EQ(result->at_time_ms, 1163U);
+        }
+    }
+}
+
+TEST(ProbeController, ConcentratedMediaLossOrFiveMissingProbesStillStopImmediately)
+{
+    for (const bool padding : {false, true})
+    {
+        SCOPED_TRACE(padding);
+        ProbeController controller;
+        Start(controller);
+        auto feedback = Receipts();
+        feedback.feedback_time_ms = 1063;
+        feedback.packet_feedbacks.resize(6);
+        const size_t missing = padding ? 5 : 3;
+        for (size_t i = 0; i < missing; ++i)
+        {
+            feedback.packet_feedbacks[i].sent_packet.is_probe = padding;
+            feedback.packet_feedbacks[i].received = false;
+        }
+        controller.OnFeedback(feedback, {}, {});
+        const auto result = controller.TakeResult();
+        ASSERT_TRUE(result);
+        EXPECT_EQ(result->outcome, ProbeOutcome::Congested);
+        EXPECT_EQ(result->evidence.lost, missing);
+    }
+}
+
 TEST(ProbeController, LossBeforeProbeWindowDoesNotStopExecution)
 {
     ProbeController controller;

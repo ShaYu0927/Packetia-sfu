@@ -22,7 +22,7 @@ struct SignalRequest
 {
     enum class Type { Unknown, Leave, Join, Resume, Tracks, Participants, Participant, UpdateParticipant,
                       RemoveParticipant, Publish, Subscribe, Unpublish, Unsubscribe, Offer, Answer, Rollback, RestartIce,
-                      SetAudioSubscription, SetTrackMuted, StartRecording, StopRecording };
+                      SetAudioSubscription, SetTrackMuted, StartRecording, StopRecording, GetRecording };
 
 private:
     inline static constexpr std::pair<const char*, Type> types[] = {
@@ -35,6 +35,7 @@ private:
             {"unpublish", Type::Unpublish}, {"unsubscribe", Type::Unsubscribe},
             {"set_audio_subscription", Type::SetAudioSubscription}, {"set_track_muted", Type::SetTrackMuted},
             {"start_recording", Type::StartRecording}, {"stop_recording", Type::StopRecording},
+            {"get_recording", Type::GetRecording},
             {"offer", Type::Offer}, {"answer", Type::Answer}, {"rollback", Type::Rollback},
             {"restart_ice", Type::RestartIce}
     };

@@ -52,7 +52,9 @@ public:
      * @param codec 该轨道使用的编解码格式。
      * @return 参数保存成功时返回 true，配置无效或与现有轨道冲突时返回 false。
      */
-    bool Configure(const std::string& id, const rtsp::RtpSenderTrackConfig& config, std::shared_ptr<IMediaTransport> transport, CodecId codec);
+    bool Configure(const std::string& id, const rtsp::RtpSenderTrackConfig& config,
+        std::shared_ptr<IMediaTransport> transport, CodecId codec, std::string rid = {});
+    std::string RequestedRid(const std::string& id) const;
 
     /**
      * @brief 建立下行订阅，将其加入传输分组，并向 RTCP 分发器注册发送器。
@@ -89,7 +91,8 @@ public:
      * @param route 对应的下行订阅路由。
      * @param packet 源轨道收到的 RTP 包视图。
      */
-    void Deliver(const std::shared_ptr<Subscription>& route, common::BufferView packet);
+    void Deliver(const std::shared_ptr<Subscription>& route, common::BufferView packet, const std::string& rid = {},
+        std::optional<uint64_t> generation = {});
 
     /**
      * @brief 设置请求调度下行维护的回调。
@@ -132,6 +135,7 @@ private:
     rtsp::RtcpDispatcher* dispatcher_ = nullptr;
     std::unordered_map<std::string, SubscriptionParameters> parameters_;
     std::unordered_map<std::string, std::shared_ptr<Subscription>> subscriptions_;
+    enum class ProbePurpose { Resume, Upgrade };
     struct TransportGroup
     {
         std::shared_ptr<SendSideController> controller;
@@ -146,6 +150,10 @@ private:
         std::optional<uint64_t> last_probe_ms;
         std::optional<uint64_t> probe_started_ms;
         std::string probe_track;
+        ProbePurpose probe_purpose = ProbePurpose::Resume;
+        size_t probe_from_layer = 0;
+        size_t probe_to_layer = 0;
+        uint64_t probe_media_generation = 0;
         std::optional<ProbePlan> probe_plan;
         uint64_t probe_generation = 0;
         uint64_t probe_bytes = 0;
@@ -188,7 +196,7 @@ private:
     void Probe(TransportGroup& group, const DownlinkBandwidthBudget& budget, const std::vector<DownlinkDemand>& demands, uint64_t now_ms);
 
     /**
-     * @brief 选择暂停的视频轨道，向发送侧控制器申请并启动一轮探测。
+     * @brief 选择待恢复或待升层的视频轨道，向发送侧控制器申请并启动探测。
      * @param group 要启动探测的传输分组。
      * @param budget 该连接当前的带宽预算，用于校验路径和执行上限。
      * @param demands 该连接上各订阅的需求，用于计算活跃媒体占用和恢复门槛。
@@ -197,6 +205,9 @@ private:
      */
     bool TryStartProbe(TransportGroup& group, const DownlinkBandwidthBudget& budget,
         const std::vector<DownlinkDemand>& demands, uint64_t now_ms);
+
+    /** @brief 校验本轮探测仍对应同一媒体代次、状态和有效编码层。 */
+    bool ProbeTargetValid(const TransportGroup& group, uint64_t now_ms) const;
 
     /**
      * @brief 按已过时间计算本轮 Padding 投递额度，并带上包间隔提交给发送器。

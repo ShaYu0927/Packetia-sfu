@@ -1,3 +1,8 @@
+/**
+ * @file SdpUtil.cpp
+ * @brief Decode generic SDP fields and attach source locations to parse failures.
+ */
+
 #include "SdpUtil.h"
 
 #include <algorithm>
@@ -11,6 +16,7 @@ namespace sdp
 {
 namespace
 {
+/// @brief Split a field into whitespace-delimited tokens.
 std::vector<std::string> SplitBySpace(const std::string& text)
 {
     std::vector<std::string> result;
@@ -19,6 +25,7 @@ std::vector<std::string> SplitBySpace(const std::string& text)
     return result;
 }
 
+/// @brief Read an unsigned number within the field limit.
 bool Number(const std::string& text, uint64_t maximum, uint64_t& result)
 {
     if (text.empty() || text.front() < '0' || text.front() > '9') return false;
@@ -26,6 +33,7 @@ bool Number(const std::string& text, uint64_t maximum, uint64_t& result)
     return parsed.ec == std::errc{} && parsed.ptr == text.data() + text.size() && result <= maximum;
 }
 
+/// @brief Include the field, source line number and original text in a parse error.
 std::string MakeLineError(const char* field, const SdpLine& line, const std::string& detail)
 {
     return "parse " + std::string(field) + " failed at line " + std::to_string(line.line_no)

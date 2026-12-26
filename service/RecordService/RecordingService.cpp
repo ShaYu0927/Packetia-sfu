@@ -48,19 +48,13 @@ bool RecordingService::Start()
             written_, dropped_, completed_, errors_, event_sink_);
         dispatcher = std::make_shared<RecordingDispatcher>(options_, context, accepted_, dropped_, errors_, config_);
         dispatcher->Start();
-        {
-            std::lock_guard<std::mutex> lock(mutex_);
-            dispatcher_ = dispatcher;
-        }
+        std::atomic_store(&dispatcher_, dispatcher);
         subscription_ = router_->Subscribe(shared_from_this());
         if (!subscription_) throw std::runtime_error("recording subscription failed");
     } 
     catch (...) 
     {
-        {
-            std::lock_guard<std::mutex> lock(mutex_);
-            dispatcher_.reset();
-        }
+        std::atomic_store(&dispatcher_, std::shared_ptr<RecordingDispatcher>{});
         if (dispatcher) dispatcher->Stop();
         state_ = ServiceState::Failed;
         return false;
@@ -72,23 +66,14 @@ bool RecordingService::Start()
 void RecordingService::Stop()
 {
     std::lock_guard<std::mutex> lifecycle(lifecycle_mutex_);
-    std::shared_ptr<RecordingDispatcher> dispatcher;
-    {
-        std::lock_guard<std::mutex> lock(mutex_);
-        dispatcher = dispatcher_;
-    }
+    const auto dispatcher = std::atomic_load(&dispatcher_);
     if (!dispatcher) return;
     state_ = ServiceState::Stopping;
     LOG_INFO("[RECORD] stopping, action=unsubscribe-and-drain");
     router_->Unsubscribe(subscription_);
     subscription_ = 0;
-    // Stop closes admission atomically with Post, drains accepted jobs and
-    // lets each shard finalize the recorders it owns.
     dispatcher->Stop();
-    {
-        std::lock_guard<std::mutex> lock(mutex_);
-        dispatcher_.reset();
-    }
+    std::atomic_store(&dispatcher_, std::shared_ptr<RecordingDispatcher>{});
     state_ = ServiceState::Stopped;
 }
 
@@ -98,11 +83,7 @@ ServiceHealth RecordingService::Health() const
 }
 RecordingStats RecordingService::Stats() const
 {
-    std::shared_ptr<RecordingDispatcher> dispatcher;
-    {
-        std::lock_guard<std::mutex> lock(mutex_);
-        dispatcher = dispatcher_;
-    }
+    const auto dispatcher = std::atomic_load(&dispatcher_);
     const auto queued = dispatcher ? dispatcher->Stats() : RecordingDispatcher::QueueStats{};
     return {accepted_, written_, dropped_, completed_, errors_, queued.frames, queued.bytes};
 }
@@ -117,22 +98,14 @@ bool RecordingService::SubmitFrame(const media::EncodedFrameEvent& event)
         ++dropped_;
         return false;
     }
-    std::shared_ptr<RecordingDispatcher> dispatcher;
-    {
-        std::lock_guard<std::mutex> lock(mutex_);
-        dispatcher = dispatcher_;
-    }
+    const auto dispatcher = std::atomic_load(&dispatcher_);
     return dispatcher && dispatcher->Post(event);
 }
 
 void RecordingService::RefreshStreamPolicies()
 {
     std::lock_guard<std::mutex> lifecycle(lifecycle_mutex_);
-    std::shared_ptr<RecordingDispatcher> dispatcher;
-    {
-        std::lock_guard<std::mutex> lock(mutex_);
-        dispatcher = dispatcher_;
-    }
+    const auto dispatcher = std::atomic_load(&dispatcher_);
     if (dispatcher) dispatcher->RefreshStreamPolicies();
 }
 
@@ -141,22 +114,28 @@ bool RecordingService::StartRecording(const config::StreamKey& stream)
     std::lock_guard<std::mutex> lifecycle(lifecycle_mutex_);
     if (!config_ || stream.session_id.empty() || stream.stream_id.empty() ||
         State() != ServiceState::Running || !config_->Snapshot()->recording_enabled) return false;
-    config_->SetStreamRecording(stream, true);
-    return true;
+
+    const auto dispatcher = std::atomic_load(&dispatcher_);
+    return dispatcher && dispatcher->StartStream(stream, [&] { config_->SetStreamRecording(stream, true); });
 }
 
 bool RecordingService::StopRecording(const config::StreamKey& stream)
 {
-    std::lock_guard<std::mutex> lifecycle(lifecycle_mutex_);
     if (!config_ || stream.session_id.empty() || stream.stream_id.empty()) return false;
     std::shared_ptr<RecordingDispatcher> dispatcher;
+    std::shared_ptr<RecordingDispatcher::StreamEntry> draining;
     {
-        std::lock_guard<std::mutex> lock(mutex_);
-        dispatcher = dispatcher_;
+        std::lock_guard<std::mutex> lifecycle(lifecycle_mutex_);
+        dispatcher = std::atomic_load(&dispatcher_);
+        auto disable = [&] { config_->SetStreamRecording(stream, false); };
+        if (!dispatcher)
+        {
+            disable();
+            return true;
+        }
+        draining = dispatcher->BeginDrain(stream, disable);
     }
-    auto disable = [&] { config_->SetStreamRecording(stream, false); };
-    if (!dispatcher) { disable(); return true; }
-    return dispatcher->DrainStream(stream, disable);
+    return !draining || dispatcher->WaitForDrain(draining);
 }
 
 }

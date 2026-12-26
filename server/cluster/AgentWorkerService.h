@@ -3,7 +3,7 @@
 #include "AgentWorker.h"
 #include "logger.h"
 #include "AgentTranscriptSession.h"
-#include "agent/AgentRpcConfig.h"
+#include "AgentRpcConfig.h"
 #include <grpcpp/grpcpp.h>
 #include <openssl/crypto.h>
 #include <condition_variable>

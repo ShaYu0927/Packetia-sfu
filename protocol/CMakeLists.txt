@@ -149,6 +149,7 @@ add_library(Rtmp STATIC
     Rtmp/rtmp_protocol.cpp
     Rtmp/rtmp_transport.cpp
     Rtmp/rtmp_session.cpp
+    Rtmp/rtmp_publisher.cpp
     Rtmp/rtmp_server.cpp
 )
 target_include_directories(Rtmp PUBLIC

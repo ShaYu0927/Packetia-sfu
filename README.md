@@ -4,13 +4,14 @@
 并提供录制、转码、混流及 AI 处理组件的接入边界。
 
 项目正在逐步拆清媒体核心、业务控制和处理组件的职责。当前支持单进程运行，以及独立控制服务与多个 SFU 节点；
-语音 Agent 支持独立 Worker。录制、转码和混流组件默认在单进程入口运行。
+语音 Agent 支持独立 Worker。录制支持单进程和集群 SFU，转码和混流组件在单进程入口运行。
 
 - [当前能力与限制](#当前能力与限制)
 - [架构与模块](#架构与模块)
 - [集群现状与演进方向](#集群现状与演进方向)
 - [构建与依赖](#构建与依赖)
 - [运行方式](#运行方式)
+- [接口文档](docs/api.md)
 - [SIP 设备注册](#sip-设备注册)
 - [发送侧控制与恢复](#发送侧控制与恢复)
 - [日志](#日志)
@@ -26,11 +27,11 @@
 | 模块 | 已有能力 | 当前边界 |
 | --- | --- | --- |
 | WebRTC / SFU | WebSocket 信令、H264/Opus 协商、ICE-Lite、DTLS/SRTP、独立发布与订阅双会话，支持在原发布会话中重协商轨道 | 每个订阅会话最多 8 条轨道，订阅轨道集合通过新的订阅会话更新 |
-| RTP / RTCP | 接收排序、H264 组帧、NACK、PLI/FIR、TWCC/RR、发送侧带宽控制与 WebRTC 有界 Pacer | Opus 内置 FEC 支持上行 SDP 协商。simulcast/SVC 选层和其他视频格式的完整 RTP 接入仍待完善 |
+| RTP / RTCP | 接收排序、H264 组帧、NACK、PLI/FIR、TWCC/RR、发送侧带宽控制、H264 Simulcast 自动选层及升层探测、切层时定向清理 Pacer 与 WebRTC 有界 Pacer | Opus 内置 FEC 支持上行 SDP 协商。SVC、丢弃已编号包后的序号空洞和其他视频格式的完整 RTP 接入仍待完善 |
 | 断线恢复 | 信令恢复、参与者保留、同会话 ICE restart | 同进程内恢复，不包含服务重启或跨节点媒体迁移 |
 | TURN / STUN | UDP 中继、长期凭证认证、权限与通道、IPv4/IPv6 | 不支持 TURN TCP/TLS；TLS 传输组件尚未接入 WSS/TURN 监听 |
 | SIP | TCP 入站 `REGISTER`、Digest 鉴权、设备绑定的查询、续期和注销，以及 `INVITE` 的拒绝、取消和失败响应确认 | 注册表为进程内存，每个设备一个 `Contact`。来电入口覆盖失败响应流程，默认回 `501` |
-| 录制 | H264/AAC fMP4 切片直接落盘、逐流启停、单进程房间录制与文件路径返回 | 浏览器 Opus 音轨暂不参与录制，会议合成需要接入混流后端 |
+| 录制 | H264/AAC fMP4 切片直接落盘、逐流启停、房间按需录制与文件路径返回 | 浏览器 Opus 音轨暂不参与录制，会议合成需要接入混流后端 |
 | 视频转码 | FFmpeg 软件编解码，支持 H264/H265/VP8/VP9/AV1，一次解码生成多档输出 | 依赖本机 FFmpeg 实现；尚无远程任务 API、派生流 RTP 输出与浏览器播放闭环 |
 | 混流 | 输入配置、任务生命周期、有界队列及输出接口 | 实际拼画面、混音和编解码后端需要实现 `IMixBackend` |
 | 语音 Agent | Control 管理会话和房主权限，独立 Worker 经 gRPC 接收任务，支持 WebSocket 入退房、Opus 订阅、外接 ASR 和文本客服 | 音频识别要求房间内恰有一条符合条件的 Opus 音轨，语音回复需接入 TTS 和音轨发布 |
@@ -355,11 +356,26 @@ PACKETIA_LOG_MODE=console PACKETIA_LOG_FORMAT=json PACKETIA_LOG_LEVEL=debug \
     └─ PacedSendQueue：按发送速率释放 RTP → UDP 发送队列 → socket
 ```
 
-分配器借鉴 LiveKit 的阶段划分，当前仍对单层视频做整流准入，音频优先预留，
-视频按优先级分配。提交时先扣除尚在暂停等待期内的发送占用，再恢复其他轨道。
+分配器借鉴 LiveKit 的阶段划分，音频优先预留，视频按优先级分配。
+单层视频按整流准入处理；Simulcast 视频按 SDP 中从低到高的 RID 顺序和各层近期实测码率，
+选择预算内可转发的层。提交时先扣除尚在暂停等待期内的发送占用，再恢复其他轨道或提交升层。
 默认使用目标带宽的 85%，暂停等待 300 ms，恢复等待 1000 ms，并要求 20% 恢复余量。
 过期或无效的预算保留已有视频允许状态；恢复余量不会计入实际请求带宽。
 源码对照、带宽变化量和具体算例见[下行分配阅读指南](docs/downlink-allocation-livekit.md)。
+
+未指定 RID 的 Simulcast 订阅自动选层，显式指定 RID 的订阅固定该编码源。
+切层时保持下行 SSRC，重建 RTP 序号和时间戳映射，清理重传及恢复缓存，并等待新层完整关键帧。
+每条订阅用共享的 `media_queue->generation` 标记切层代次，跨 Worker 任务携带投递时的代次，
+发送有效性回调继续传递到 Pacer 和 UDP 队列。旧代次包在处理或发送前丢弃，
+即使切回同一 RID 也不会重新放行；音频和其他订阅不受该视频切层影响。
+切层时按订阅身份和代次立即移除 Pacer 中旧视频包并释放容量；已经进入 UDP 队列的旧包在发送前检查并丢弃。
+已经入队并分配序号的包被丢弃后，仍可能留下下行 RTP 序号空洞。
+[选层与代次校验](media/endpoint/DownlinkTrackManager.cpp) · [跨 Worker 投递](media/endpoint/SfuEndpoint.cpp)
+
+仍在低层转发的自动选层订阅也可申请升层探测。候选必须有近期测得码率的更高层，且当前预算不足、连接上限允许；
+预算已经足够时由分配器完成稳定等待。升层预算使用高层替换低层占用，探测期间低层和音频继续转发。
+固定 RID、最高层、未知或失活编码层不触发升层探测；切层、媒体代次变化、等待关键帧或关闭策略时中止旧探测。
+恢复与升层共用现有拥塞判断、冷却、探测时长和总码率限制，日志用 `purpose=resume/upgrade`、`from_layer`、`to_layer` 区分。
 
 趋势检测已引入固定版本的 WebRTC `TrendlineEstimator`，保留原始源码、许可证与适配版本，
 并通过测试对照默认配置的逐步输出。包分组、接收速率估计和码率控制仍使用本项目实现。
@@ -407,7 +423,7 @@ Pacer 之后的 `UdpSendQueue` 同样有容量限制，默认最多 4096 包、4
 `SfuEndpoint::OnTrackPli()` 已使用发布端反馈快照中的 RTT 计算限流间隔，
 并通过同一发布轨道共享的 `KeyFrameRequestLimiter` 合并多个订阅者的请求。
 `DownlinkTrackManager::Tick()` 的重试调度仍固定为一秒，限流间隔变短不会自动提高它的触发频率。
-Simulcast/SVC 选层、RTT 驱动的完整重试调度和多协议适配仍待后续实现。
+SVC 选层、RTT 驱动的完整重试调度和多协议适配仍待后续实现。
 
 ## 日志
 
@@ -458,6 +474,35 @@ H.264 下行发送在 RTP 包上保留帧边界，`SendSideController` 用发送
 开启 `PACKETIA_QOS_LOG=1` 后，`qos_video_recovery_frame` 记录 H.264 恢复关键帧首包发出后 1 秒内开始发送、且收齐 TWCC 回执的帧。`keyframe` 标出本次恢复的关键帧，`size_bytes` 和 `packets` 记录帧大小与包数。`send_span_us` 和 `receive_span_us` 分别是帧内首尾包的发送和到达跨度。按同一进程内的 `transport_id`、`path_epoch`、`sender_ssrc` 和单调时间，可对齐帧样本与 `qos_track_state`、`qos_control_state`。[逐帧日志实现](media/quality/QosTrace.cpp) · [弱网复跑步骤](examples/webrtc-room/README.md#下行弱网实验)
 
 ## 近期改动与验证
+
+### 2026-12-24 切层队列清理与升层探测
+
+- 为视频排队包附加订阅身份和媒体代次，切层时定向释放 Pacer 旧包容量，入队锁内拒绝迟到的旧代次包；保留最终 UDP 发送前校验。补充满队列、零速率、并发入队和发送中清理测试。[发送队列](media/transport/PacedSendQueue.cpp)
+- 探测候选扩展到仍在低层转发的订阅；预算计算扣除被替换的低层，避免重复记账。恢复与升层分开校验执行状态，旧探测 Padding 随媒体代次及状态失效，同优先级时优先恢复暂停的视频。[探测调度](media/endpoint/DownlinkTrackManager.cpp)
+- QoS 增加 `qos_layer_demand`，记录分配器使用的各层码率快照；探测事件记录用途和起止层。新增测试覆盖候选过滤、预算、冷却/拥塞决定和执行中止。[选层与探测测试](protocol/Rtsp/Test/test_downlink_bandwidth.cpp)
+
+本机 Chrome 使用相同的两层 H.264 和下行 120→700 kbps 档位复测通过。修改前，延长的 700 kbps 对照阶段在 18.46 秒选中高清；修改后在 0.37 秒启动升层探测、2.16 秒首次选中高清，浏览器约 3 秒观察到高清。本轮有一次短暂回到低层，约 6 秒后稳定高清；120 kbps 阶段出现一次视频暂停。全程下行 SSRC 不变，50 个音频采样窗口均有收包进展。这是本机单轮观察，不代表公网稳定性或持续 30 fps。
+
+`media_pacer`、`test_datagram_transport`、`test_weak_network_manual`、`test_rtp_input` 四组共 426 个 C++ 用例通过。
+
+### 2026-12-23 SDP 协商拆分、Simulcast 选层与旧包失效
+
+- 将 SDP 会话校验、单媒体协商与协商状态管理拆分到独立实现。每条 m-line 通过 `MediaProcess` 依次处理编码和 RTP 扩展，保留 Offer 的 PT、扩展 ID 及合法方向；Answer 校验失败时保留原状态供重试。补充 SDP 模型、编解码器及协商接口注释。[媒体处理链](src/sdp/MediaProcessUnit.h) · [会话协商](src/sdp/SdpSessionNegotiation.cpp) · [媒体协商](src/sdp/SdpMediaNegotiation.cpp)
+- 支持发布端 RID/Simulcast 协商及按 SSRC 绑定编码层。兼容的重新协商保留各层身份和码率估计，发布轨道更新先准备与校验，再集中提交。TWCC 反馈能力要求同时协商出对应扩展。[协商校验](src/sdp/SdpMediaNegotiation.cpp) · [发布轨道更新](media/endpoint/SfuEndpointTracks.cpp)
+- 下行分配器根据共享预算、轨道优先级和各层近期实测码率自动选层，沿用音频优先、升降层等待和恢复余量。切层保留下行 SSRC，从新层完整关键帧恢复，并重新衔接源 RTP 序号与时间戳。[带宽分配](media/quality/DownlinkBandwidthAllocator.cpp) · [发送映射](protocol/Rtsp/Rtp/RtpForwardingState.h)
+- 订阅增加 `media_generation`，覆盖 Worker 投递和发送队列校验。旧媒体包及重传包在切层后永久失效，避免新层恢复或切回原 RID 后旧包再次发出。当前仍在出队时丢弃，定向释放旧包容量和消除已分配 RTP 序号空洞尚未实现。[失效检查](media/endpoint/DownlinkTrackManager.cpp) · [回归测试](protocol/Rtsp/Test/test_downlink_bandwidth.cpp)
+- 浏览器弱网脚本增加 `PACKETIA_SIMULCAST=1`，发布 q/f 两层 H.264，并检查限速降分辨率、恢复升分辨率和下行 SSRC 稳定；QoS 分配与状态事件增加 `selected_rid`。本次未运行真实 Chrome Simulcast 弱网实验。[运行步骤](examples/webrtc-room/README.md#下行弱网实验)
+
+本机相关 8 项 CTest 全部通过，弱网脚本使用 Node.js 24 完成语法检查。复测入口：
+
+```bash
+cmake --build build --target test_sdp_parser test_sdp_codec test_sdp_negotiator \
+  test_sdp_media_process test_rtp_input test_weak_network_manual \
+  test_media_pacer test_datagram_transport -j 6
+ctest --test-dir build --output-on-failure \
+  -R '^(test_sdp_parser|test_sdp_codec|test_sdp_negotiator|test_sdp_media_process|test_rtp_input|test_weak_network_manual|media_pacer|test_datagram_transport)$'
+node --check examples/webrtc-room/check-weak-network.mjs
+```
 
 ### 2026-12-17 下行恢复续探与逐帧诊断
 
@@ -512,7 +557,7 @@ H.264 下行发送在 RTP 包上保留帧边界，`SendSideController` 用发送
 ### 2026-12-07 动态发布轨道、Agent 派发与集群日志
 
 - WebRTC 客户端可发送 `type: "offer"`、现有发布 `session_id` 与新 SDP，在原发布会话里新增、停用或恢复轨道。SDP 提交后按 MID 同步 Endpoint、媒体注册表与房间发布表，保留仍有效的轨道索引和订阅。房间用 `tracks_changed` 推送新列表。订阅轨道集合通过新订阅会话更新。[发布重协商](server/signaling/RoomSignalHandler.cpp) · [媒体注册表](media/core/MediaStreamRegistry.cpp)
-- Control 支持多个回环 gRPC Agent Worker。Worker 定期注册容量和续租，Control 按槽位占用比例派发。创建房间可传 `auto_start_agent`。Worker 退出后房主可以为原房间重试，Control 受理替代派发后清理旧会话，派发失败时保留旧错误。Worker 构建也覆盖纯信令模式。[Worker 配置](#多-worker-派发与建房自动启动) · [会话重试](service/AIService/VoiceAgentService.cpp)
+- Control 支持多个回环 gRPC Agent Worker。Worker 定期注册容量和续租，Control 按槽位占用比例派发。创建房间可传 `auto_start_agent`。Worker 退出后房主可以为原房间重试，Control 受理替代派发后清理旧会话，派发失败时保留旧错误。Worker 构建也覆盖纯信令模式。[Worker 配置](#多-worker-派发与建房自动启动) · [会话重试](service/AIService/control/VoiceAgentService.cpp)
 - Control 与 SFU 增加结构化的房间、成员、重连、轨道及媒体会话日志。使用 `room_id` 和 `assignment_id` 可以关联入房分配与 SFU 成员记录。公网部署支持将进程日志映射到宿主机，按启动时间命名文件。[日志配置](#日志)
 - 下行 `Tick()` 按传输索引遍历各自的订阅，取消订阅时清理对应分组。RTP 扇出把共享包放进 `WorkJob::payload`，让媒体 Worker 的字节预算计入实际载荷，并沿用上游延迟采样时间。TWCC 中同一份报告的普通媒体包共用缺包确认窗口，迟到回执归入首次报告缺包的窗口。完整的丢包报告对带宽估算的接入仍待补齐。[下行管理](media/endpoint/DownlinkTrackManager.cpp) · [RTP 扇出](media/endpoint/SfuEndpoint.cpp) · [TWCC 窗口](media/quality/SendSideController.cpp)
 - SIP 已拆出异步来电事件和应答命令，支持 TCP 入站 `INVITE` 的重复请求、取消、失败响应 ACK 和超时。默认应用拒绝来电并返回 `501`。接听成功和 SIP ↔ WebRTC 媒体桥接属于后续开发。[SIP 应用接口](protocol/sip/SipApplication.h) · [入站事务](protocol/sip/SipSession.cpp)
@@ -621,7 +666,7 @@ Agent 接口沿用账号登录的 Bearer token，全部使用 POST 与 JSON 请�
 | 路径 | 请求体 | 成功结果 |
 | --- | --- | --- |
 | `/api/v1/agent-sessions` | `{"room_id":"..."}` | 201，返回 `session_id`、`room_id`、`agent_id`、`state: starting` |
-| `/api/v1/agent-sessions/get` | `{"session_id":"..."}` | 200，`running` 时返回 SFU 的 `participant_id`，`failed` 时返回错误码 |
+| `/api/v1/agent-sessions/get` | `{"session_id":"..."}` 或 `{"room_id":"..."}`，二选一 | 200，返回当前会话 ID 和状态，`running` 时附上 SFU 的 `participant_id`，`failed` 时附上错误码 |
 | `/api/v1/agent-sessions/stop` | `{"session_id":"..."}` | 200，返回 `stopping` 并异步退会；已失败的会话直接删除 |
 
 仅开放房间的房主可创建，只有创建者可查询或停止。每房间最多一个会话，默认总上限 128；
@@ -639,6 +684,19 @@ Worker 的 WebSocket 客户端使用 `packetia` 子协议连接该 SFU 并发送
 这两个入口异步执行，Worker 通过事件报告入会、停止和失败。Worker 的 `Stop` 返回前需结束所有回调。
 `packetia_agent_worker` 接收一个 `AgentRoomClient` 实现。外部 CMake 工程可通过 `add_subdirectory`
 引入 `service/AIService/agent`，链接 `packetia_agent_worker` 后使用 `MakeLocalAgentWorker` 注入自己的房间客户端。
+
+#### Worker 任务入口
+
+Control 负责派发和记录任务状态。Worker 收到 SFU 的 `joined` 并校验房间、身份后，才会调用
+[`AgentEntryPoint`](service/AIService/worker/WebSocketAgentRoomClient.h)。入口接收 `AgentJobContext` 和当前 WebSocket
+事件循环的 `lws_context*`。任务上下文只包含会话、房间、Agent 及参会者 ID。入房令牌由信令层处理。
+
+每个任务单独创建一个 [`AgentJobSession`](service/AIService/agent/AgentJobSession.h)。它通过
+`Receive` 接收房间事件，通过 `NextRequest` 提交信令，通过 `Pump` 推进处理。回调在房间事件循环上执行，
+耗时操作应异步提交。退房、断线和任务失败都会释放会话。未提供入口的 `MakeAgentRoomClient()` 只处理入退房。
+
+独立 Worker 可通过 `MakeVoiceAgentRoomClient` 注册[语音会话](service/AIService/agent/VoiceAgentSession.cpp)。
+每个会话独立管理音轨、ASR 流和转写轮次。语音依赖由 `packetia_agent_voice` 引入，Control 无需链接这部分实现。
 
 #### 独立 Agent Worker
 
@@ -699,7 +757,7 @@ Worker 启动后每 2 秒向 Control 续租，6 秒无心跳时退出可派发�
 
 #### 提交客服文本
 
-独立客服进程实现 `agent_worker.proto` 中的 `CustomerSupport.HandleCustomerMessage`。
+独立客服进程实现 [agent_worker.proto](service/AIService/proto/agent_worker.proto) 中的 `CustomerSupport.HandleCustomerMessage`。
 启动 Worker 时用 `PACKETIA_CUSTOMER_SUPPORT_ADDRESS` 指定客服进程的回环地址，例如 `127.0.0.1:50052`。
 Agent 入会后，调用 Worker 的 `SubmitTranscript`，携带 `x-packetia-agent-token`、`session_id`、正整数
 `turn_id` 和这一轮完整的 `text`。Worker 异步把请求发给客服进程，并将回复的 `text` 返回给调用方。
@@ -915,10 +973,15 @@ server::ServerApp app(config, {}, service::CreateLocalMediaProcessingServices);
 
 ```json
 {"type":"start_recording","publisher_id":"发布者 ID"}
+{"type":"get_recording","recording_id":1}
 {"type":"stop_recording","recording_id":1}
 ```
 
 启动响应 `recording_started` 返回 `recording_id`。停止时用实际返回的 ID，`recording_stopped` 的 `files` 列出 `recording.directory` 下已完成的文件相对路径。`status` 为 `completed`、`empty` 或 `failed`。房间清空时会停止房间录制。浏览器发布的 H.264 视频可以直接录制，当前录制器的音频输入支持 AAC，WebRTC 的 Opus 音轨会被跳过。[房间录制信令](server/signaling/RoomSignalHandler.cpp) · [房间录制任务](service/RecordService/RoomRecordingManager.cpp)
+
+`get_recording` 返回 `recording_status`，其中包含 `recording_id`、`status` 和已完成的 `files`。名额预留后是 `starting`，开始写入后是 `recording`。流空闲时进入 `waiting_for_media`，恢复写入后继续使用同一个 ID。停录触发 `stopping`，停录响应会等待封装完成。服务进程在内存中保留最近结束的 128 个任务，房间管理员可以继续查询本房间的最终状态。
+
+集群房主通过 Control 的 `POST /api/v1/rooms/recordings/start` 按需开录，SFU 默认关闭自动录制。开录返回的 `recording_id` 用于 WebSocket 查询和停录。MP4 写入房间所属 SFU 的 `recording_directory`，默认是进程工作目录下的 `recordings/`。 [HTTP 开录接口](docs/api.md#http-recording-start)
 
 会议合成服务默认关闭。启动时可用 `PACKETIA_CONFERENCE_MIX=1` 启用服务，再调用 `ServerApp::StartConference(config, backend)` 显式创建会议任务。`MixConfig.inputs` 指定各参会人的端点、轨道及发布流标识。任务从输入路由筛选轨道，在独立线程通过有界队列向 `IMixBackend` 交付帧，应用可通过 `MixedFrameRouter()` 获取合成输出路由。[应用入口](server/ServerApp.cpp) · [任务实现](service/ConferenceMixService/ConferenceMixer.cpp)
 
@@ -932,6 +995,17 @@ server::ServerApp app(config, {}, service::CreateLocalMediaProcessingServices);
 cmake --build build/dev --parallel
 PACKETIA_LOG_MODE=console ctest --test-dir build/dev --output-on-failure
 ```
+
+开启 `BUILD_TESTING` 后，用以下命令构建并运行从 [SRS v7.0-r0](https://github.com/ossrs/srs/tree/v7.0-r0/trunk/src/utest) 移植的 C++ GTest 用例（[MIT 许可](tests/srs/LICENSE)）。
+
+```sh
+cmake --build build/dev --target check_srs --parallel
+```
+
+[RTCP](tests/srs/test_rtcp.cpp)、[RTP](tests/srs/test_rtp.cpp) 和 [SDP](tests/srs/test_sdp.cpp) 测试直接使用源码中的报文和属性，覆盖复合包校验、接收回调、NACK、RTP 扩展和 SDP 往返。上游简化 TWCC 样本仅通过包头校验，完整解析应拒绝不完整的状态块。
+
+[WebRTC 会话测试](network/Test/test_srs_webrtc.cpp) 向 Packetia 的 `WebRtcSession` 显式传入能力，检查源编码约束、协商失败回滚、上下行独立 PT 和 SSRC，以及 BUNDLE 音视频分流。
+未指定源编码时只测试 Offer 顺序。传输、DTLS 和 SRTP 使用测试替身，覆盖范围不含房间预订阅、编解码、真实加密或端到端转发。
 
 本次模块拆分的相关回归入口：
 

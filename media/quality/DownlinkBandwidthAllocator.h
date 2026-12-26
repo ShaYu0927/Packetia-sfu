@@ -45,6 +45,13 @@ struct DownlinkDemand
     bool eligible = true;         // Whether this subscription is eligible for allocation.
     uint8_t priority = 128;       // Allocation priority; higher values take precedence.
     uint32_t required_bps = 0;    // Required bitrate in bits per second; 0 means unknown.
+    std::vector<uint32_t> layer_bps; // Low to high in SDP order. Zero skips an unmeasured layer.
+    size_t current_layer = 0;
+
+    uint32_t Rate(size_t layer) const
+    {
+        return layer == current_layer ? required_bps : layer_bps.at(layer);
+    }
 };
 
 struct DownlinkAllocation
@@ -55,6 +62,7 @@ struct DownlinkAllocation
     uint32_t bandwidth_requested_bps = 0;
     int64_t bandwidth_delta_bps = 0; // Change from this track's previous committed demand.
     bool resumed_after_probe = false;
+    size_t layer = 0;
 };
 
 
@@ -72,7 +80,8 @@ public:
     DownlinkBandwidthAllocator() = default;
     explicit DownlinkBandwidthAllocator(Config config);
     std::vector<DownlinkAllocation> Allocate(const DownlinkBandwidthBudget& budget, const std::vector<DownlinkDemand>& demands, uint64_t now_ms);
-    // Preserve active demand and add one paused video, including allocation headroom.
+    // Preserve active demand and add one video, including allocation headroom.
+    // For an upgrade, exclude the replaced low layer from active_bps.
     // This query does not change forwarding permissions or hysteresis timers.
     // Unknown candidate rates and arithmetic overflow return no threshold.
     std::optional<uint64_t> RequiredBudgetToResume(uint64_t active_bps, uint32_t candidate_bps) const;
@@ -84,11 +93,11 @@ private:
     {
         bool allowed = true;
         bool pending = false;
+        std::optional<size_t> pending_layer;
         uint64_t since_ms = 0;
         uint32_t bandwidth_requested_bps = 0;
     };
 
-    // Single-layer counterpart of LiveKit's provisional allocation state.
     // Planning does not change Slot::allowed; only Commit changes forwarding permission.
     struct AllocationPlan
     {
@@ -98,6 +107,8 @@ private:
         uint64_t reserved_bps = 0;
         bool resume_ready = false;
         bool resumed_after_probe = false;
+        size_t target_layer = 0;
+        size_t committed_layer = 0;
     };
 
     bool IsBudgetValid(const DownlinkBandwidthBudget& budget, uint64_t now_ms) const;
@@ -119,7 +130,13 @@ public:
     SourceBitrateEstimator();
     void Observe(size_t bytes, uint64_t now_ms);
     uint32_t Bitrate() const { return bitrate_.load(std::memory_order_relaxed); }
+    uint32_t RecentBitrate(uint64_t now_ms) const
+    {
+        const auto sampled = sampled_ms_.load();
+        return now_ms >= sampled && now_ms - sampled <= 1500 ? Bitrate() : 0;
+    }
 private:
+    std::atomic<uint64_t> sampled_ms_{0};
     std::atomic<uint32_t> bitrate_{0};
     EwmaFilter smoothing_{0.75};
     bool started_ = false;

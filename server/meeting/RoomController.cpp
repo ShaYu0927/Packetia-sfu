@@ -17,6 +17,9 @@ void RoomController::RegisterRoutes(api::ApiRouter::Builder& builder) const
     builder.PostJson("/api/v1/room-admissions", Guard([controller](const ApiRequest& request) {
         return controller.AdmitRoom(request);
     }));
+    builder.PostJson("/api/v1/rooms/recordings/start", Guard([controller](const ApiRequest& request) {
+        return controller.StartRecording(request);
+    }));
     const auto management = [&](const char* path, const char* type) {
         builder.PostJson(path, Guard([controller, type = std::string(type)](const ApiRequest& request) {
             return controller.ManageParticipants(request, type);
@@ -117,4 +120,21 @@ protocol::http::HttpResponse RoomController::EndRoom(const ApiRequest& request) 
         {{"room_id", room}, {"status", response.status}});
     return JsonResponse(response.status, response.body);
 }
+
+
+protocol::http::HttpResponse RoomController::StartRecording(const ApiRequest& request) const
+{
+    const auto caller = ResolveCaller(request);
+    Fields(request.json, {"room_id", "publisher_id"});
+
+    const auto room_id = String(request.json, "room_id");
+    const auto publisher_id = String(request.json, "publisher_id");
+    const auto result = meetings_->ManageRoom(room_id, caller.user_id, {
+        {"type", "start_recording"},
+        {"publisher_id", publisher_id}
+    });
+
+    return JsonResponse(result.status, result.body);
+}
+
 }

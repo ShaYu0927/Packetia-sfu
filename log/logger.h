@@ -43,7 +43,7 @@ inline std::string GetFileName(const std::string& filepath)
 
 
 template<typename T>
-std::string ToString(const T& val) 
+std::string ToString(const T& val)
 {
     std::ostringstream oss;
     oss << val;

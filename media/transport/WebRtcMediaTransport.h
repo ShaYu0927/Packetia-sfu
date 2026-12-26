@@ -81,11 +81,13 @@ public:
      * @param valid `std::function<bool()>` 可跨线程调用的发送条件，返回 `true` 表示允许发送。
      * @param on_sent `std::function<void()>` 底层成功发出 RTP 包后触发的可选回调。
      * @param frame `std::optional<RtpVideoFrame>` 下行视频帧的 SSRC、RTP 时间戳和帧尾标记。
+     * @param media_tag 可选的订阅归属和切层代次，随包传递到发送队列。
      * @return `SendResult`，入队前条件不满足时返回 `NotWritable`，其余情况返回入队结果。
      */
     SendResult SendWithValidity(MediaPacketType type, const uint8_t* data, size_t size, bool retransmit,
                                std::function<bool()> valid, std::function<void()> on_sent = {},
-                               std::optional<RtpVideoFrame> frame = {}) override;
+                               std::optional<RtpVideoFrame> frame = {},
+                               std::optional<RtpQueueTag> media_tag = {}) override;
 
     /**
      * @brief 将 RTP 探测包提交到 Pacer 的探测队列。
@@ -134,6 +136,8 @@ public:
      */
     PacedSendQueue::Stats GetPacerStats() const;
 
+    size_t DiscardQueuedMedia(const std::shared_ptr<const MediaQueueState>& owner, uint64_t new_generation) override;
+
 private:
     /**
      * @brief 校验包和连接状态，选择 Pacer 队列，并记录入队时的路径版本。
@@ -151,7 +155,8 @@ private:
      */
     SendResult SendWithCompletion(MediaPacketType type, const uint8_t* data, size_t size,
                                   std::function<void()> on_sent, std::function<bool()> valid = {},
-                                  std::optional<RtpProbePacing> probe = {}, std::optional<RtpVideoFrame> frame = {});
+                                  std::optional<RtpProbePacing> probe = {}, std::optional<RtpVideoFrame> frame = {},
+                                  std::optional<RtpQueueTag> media_tag = {});
     const uint64_t id_;
     const Dispatch dispatch_;
     const PacedSendQueue::Schedule schedule_;

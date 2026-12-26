@@ -49,8 +49,10 @@ public:
         if (type == MediaPacketType::Rtp && !route->CanSendMedia() &&
             !(route->probe_cluster_id.load() >= 0 && !retransmit && IsPadding(data, size)))
             return SendResult::NotWritable;
+        const bool padding = type == MediaPacketType::Rtp && !retransmit && IsPadding(data, size);
         return transport_->SendWithValidity(type, data, size, retransmit,
-            Validity(type, !retransmit && IsPadding(data, size)));
+            Validity(type, padding), {}, {},
+            type == MediaPacketType::Rtp ? MediaTag(*route, padding) : std::nullopt);
     }
     SendResult SendRtpWithCompletion(const uint8_t* data, size_t size, bool retransmit, std::function<void()> on_sent) override
     {
@@ -68,8 +70,15 @@ public:
             if (header.InputFromBuffer(data, size))
                 frame = RtpVideoFrame{header.getSSRC(), header.getTimestamp(), header.getMarker()};
         }
-        return transport_->SendWithValidity(MediaPacketType::Rtp, data, size, retransmit,
-            Validity(MediaPacketType::Rtp, padding), std::move(on_sent), frame);
+        return transport_->SendWithValidity(
+            MediaPacketType::Rtp,
+            data,
+            size,
+            retransmit,
+            Validity(MediaPacketType::Rtp, padding),
+            std::move(on_sent),
+            frame,
+            MediaTag(*route, padding));
     }
     SendResult SendProbeRtp(const uint8_t* data, size_t size, RtpProbePacing probe,
                             std::function<bool()> valid, std::function<void()> on_sent) override
@@ -82,9 +91,20 @@ public:
             Validity(MediaPacketType::Rtp, true, probe.cluster_id, std::move(valid)), std::move(on_sent));
     }
     void SetPacketSink(std::weak_ptr<IMediaPacketSink>) override {}
-    void Close() override { if (const auto route = route_.lock()) route->Close(); }
+    void Close() override
+    {
+        if (const auto route = route_.lock())
+            route->Close();
+    }
     std::shared_ptr<media::SendSideController> GetSendSideController() override
-    { return transport_->GetSendSideController(); }
+    {
+        return transport_->GetSendSideController();
+    }
+
+    size_t DiscardQueuedMedia(const std::shared_ptr<const MediaQueueState>& owner, uint64_t new_generation) override
+    {
+        return transport_->DiscardQueuedMedia(owner, new_generation);
+    }
 private:
     std::function<bool()> Validity(MediaPacketType type, bool padding, int probe_cluster_id = -1,
                                    std::function<bool()> valid = {}) const
@@ -92,17 +112,33 @@ private:
         const auto route = route_.lock();
         const int cluster = probe_cluster_id >= 0 ? probe_cluster_id :
             padding && route ? route->probe_cluster_id.load() : -1;
+        const auto generation = route ? route->media_queue->generation.load() : 0;
+        const auto probe_state = route ? route->bandwidth_state.load() : DownlinkBandwidthState::Paused;
         const std::weak_ptr<SendSideController> controller = transport_->GetSendSideController();
-        return [weak = route_, controller, type, cluster, valid = std::move(valid)] {
+        return [weak = route_, controller, type, cluster, generation, probe_state, valid = std::move(valid)] {
             const auto route = weak.lock();
             if (!route || !route->CanDeliver() || (valid && !valid())) return false;
             if (cluster >= 0)
             {
                 const auto current = controller.lock();
-                return route->probe_cluster_id.load() == cluster && current &&
+                return route->probe_cluster_id.load() == cluster &&
+                    route->media_queue->generation.load() == generation &&
+                    route->bandwidth_state.load() == probe_state && current &&
                     current->IsProbeActive(cluster, NowMs());
             }
-            return type != MediaPacketType::Rtp || route->CanSendMedia();
+            return type != MediaPacketType::Rtp ||
+                (route->media_queue->generation.load() == generation && route->CanSendMedia());
+        };
+    }
+
+    std::optional<RtpQueueTag> MediaTag(const Subscription& route, bool padding) const
+    {
+        if (route.audio || padding)
+            return std::nullopt;
+
+        return RtpQueueTag{
+            route.media_queue,
+            route.media_queue->generation.load()
         };
     }
     const std::shared_ptr<IMediaTransport> transport_;
@@ -119,7 +155,14 @@ void DownlinkTrackManager::SetDispatcher(rtsp::RtcpDispatcher* dispatcher)
     dispatcher_ = dispatcher;
 }
 
-bool DownlinkTrackManager::Configure(const std::string& id, const rtsp::RtpSenderTrackConfig& config, std::shared_ptr<IMediaTransport> transport, CodecId codec)
+std::string DownlinkTrackManager::RequestedRid(const std::string& id) const
+{
+    const auto it = parameters_.find(id);
+    return it == parameters_.end() ? std::string{} : it->second.rid;
+}
+
+bool DownlinkTrackManager::Configure(const std::string& id, const rtsp::RtpSenderTrackConfig& config,
+    std::shared_ptr<IMediaTransport> transport, CodecId codec, std::string rid)
 {
     Prune();
     if (id.empty() || !transport || codec == CodecId::Unknown || !config.local_ssrc ||
@@ -143,7 +186,7 @@ bool DownlinkTrackManager::Configure(const std::string& id, const rtsp::RtpSende
             return false;
          }
     }
-    parameters_[id] = {config, std::move(transport), codec};
+    parameters_[id] = {std::move(rid), config, std::move(transport), codec};
     parameters_[id].config.rewrite_payload_type = true;
     parameters_[id].config.rewrite_header_extensions = true;
     return true;
@@ -164,7 +207,7 @@ bool DownlinkTrackManager::Subscribe(const std::string& id, const ::TrackInfo& s
     const auto controller = transport->GetSendSideController();
     auto group = transports_.find(transport_id);
     if (group != transports_.end() && group->second.controller != controller) return false;
-    if (source_info.ssrc) route->source_ssrc = source_info.ssrc;
+    if (route->SelectedRid().empty() && source_info.ssrc) route->source_ssrc = source_info.ssrc;
     try
     {
         if (ref.Valid())
@@ -273,9 +316,12 @@ size_t DownlinkTrackManager::Count() const
         [](const auto& entry) { return !entry.second->Closed(); });
 }
 
-void DownlinkTrackManager::Deliver(const std::shared_ptr<Subscription>& route, common::BufferView packet)
+void DownlinkTrackManager::Deliver(const std::shared_ptr<Subscription>& route, common::BufferView packet,
+    const std::string& rid, std::optional<uint64_t> generation)
 {
     const auto now_ms = NowMs();
+    if (route && generation && route->media_queue->generation.load() != *generation) return;
+    if (route && !route->layers.empty() && route->SelectedRid() != rid) return;
     if (route && route->CanDeliver() && !packet.Empty() &&
         route->bandwidth_state.load() == DownlinkBandwidthState::Paused)
     {
@@ -287,6 +333,9 @@ void DownlinkTrackManager::Deliver(const std::shared_ptr<Subscription>& route, c
     }
     Tick(now_ms);
     if (!route || !route->CanDeliver() || packet.Empty()) return;
+    if (generation && route->media_queue->generation.load() != *generation) return;
+    // Tick can change the selected RID after the publisher queued this packet.
+    if (!route->layers.empty() && route->SelectedRid() != rid) return;
     const auto state = route->bandwidth_state.load();
     if (state != DownlinkBandwidthState::Forwarding)
     {
@@ -305,7 +354,6 @@ void DownlinkTrackManager::SendRecoveredVideo(Subscription& route, const rtsp::V
 {
     route.sender->BeginDiscontinuity();
     route.bandwidth_state.store(DownlinkBandwidthState::Forwarding);
-    // Buffered packets have independent ingress times.
     media_latency::PacketScope recovery_scope({});
     bool trace_recovery_start = QosTraceEnabled();
     for (const auto& packet : packets)
@@ -328,7 +376,18 @@ void DownlinkTrackManager::ApplyVideoAllocation(Subscription& route, const Downl
 {
     const auto state = route.bandwidth_state.load();
     const bool allowed = !route.bandwidth_policy.enabled || allocation.allowed;
-    if (!allowed && state != DownlinkBandwidthState::Paused)
+    if (allowed && !route.layers.empty() && allocation.layer != route.selected_layer.load())
+    {
+        const auto generation = route.media_queue->generation.fetch_add(1) + 1;
+        route.bandwidth_state.store(DownlinkBandwidthState::WaitingKeyFrame);
+        route.send_transport->DiscardQueuedMedia(route.media_queue, generation);
+        route.selected_layer.store(allocation.layer);
+        route.sender->BeginDiscontinuity(true);
+        route.recovery.Reset();
+        route.next_keyframe_request_ms = 0;
+        TraceState(route, state, "layer_changed", now_ms);
+    }
+    else if (!allowed && state != DownlinkBandwidthState::Paused)
     {
         route.bandwidth_state.store(DownlinkBandwidthState::Paused);
         route.sender->BeginDiscontinuity();
@@ -338,6 +397,11 @@ void DownlinkTrackManager::ApplyVideoAllocation(Subscription& route, const Downl
     else if (allowed && state == DownlinkBandwidthState::Paused)
     {
         route.bandwidth_state.store(DownlinkBandwidthState::WaitingKeyFrame);
+
+        const auto generation = route.media_queue->generation.fetch_add(1) + 1;
+        route.send_transport->DiscardQueuedMedia(route.media_queue, generation);
+        route.sender->BeginDiscontinuity();
+
         route.recovery.Restart();
         route.next_keyframe_request_ms = 0;
         const char* reason = allocation.resumed_after_probe ? "allocation_allowed_after_probe" : "allocation_allowed";
@@ -374,12 +438,13 @@ void DownlinkTrackManager::TraceState(const Subscription& route, DownlinkBandwid
         {"path_epoch", controller ? std::optional<uint64_t>(controller->PathEpoch()) : std::nullopt},
         {"source_track_id", route.source_track_id}, {"sender_ssrc", route.sender->GetSsrc()},
         {"from", name(before)}, {"to", name(after)}, {"reason", reason},
-        {"required_bps", RequiredBitrate(route)}});
+        {"selected_rid", route.SelectedRid()}, {"required_bps", RequiredBitrate(route)}});
 }
 
 uint32_t DownlinkTrackManager::RequiredBitrate(const Subscription& route) const
 {
-    const auto measured = route.source_bitrate ? route.source_bitrate->Bitrate() : 0;
+    const auto& estimator = route.layers.empty() ? route.source_bitrate : route.layers[route.selected_layer.load()].bitrate;
+    const auto measured = estimator ? estimator->Bitrate() : 0;
     return measured ? measured : route.bandwidth_policy.bitrate_hint_bps ?
         route.bandwidth_policy.bitrate_hint_bps : route.audio ? 32000 : 500000;
 }
@@ -411,7 +476,7 @@ std::optional<DownlinkBandwidthStatus> DownlinkTrackManager::GetStatus(const std
     const auto it = subscriptions_.find(id);
     if (it == subscriptions_.end() || it->second->Closed()) return std::nullopt;
     return DownlinkBandwidthStatus{it->second->bandwidth_state.load(),
-        it->second->bandwidth_policy, RequiredBitrate(*it->second)};
+        it->second->bandwidth_policy, RequiredBitrate(*it->second), it->second->SelectedRid()};
 }
 
 void DownlinkTrackManager::Tick(uint64_t now_ms, bool force)
@@ -441,7 +506,7 @@ void DownlinkTrackManager::Tick(uint64_t now_ms, bool force)
         else
             refresh_budgets = true;
     }
-    // Timeout callbacks can change subscriptions or reset a controller's path.
+
     if (refresh_budgets)
     {
         budgets.clear();
@@ -475,6 +540,10 @@ void DownlinkTrackManager::Tick(uint64_t now_ms, bool force)
             // Policy-exempt tracks keep flowing, but still reserve their cost.
             demands.push_back({id, route->audio || !route->bandwidth_policy.enabled,
                 route->CanDeliver(), route->bandwidth_policy.priority, RequiredBitrate(*route)});
+            auto& demand = demands.back();
+            demand.current_layer = route->selected_layer.load();
+            for (const auto& layer : route->layers)
+                demand.layer_bps.push_back(layer.bitrate->RecentBitrate(now_ms));
         }
         if (group.path_epoch != budget.path_epoch || group.probe_generation != budget.probe_generation)
         {
@@ -488,17 +557,41 @@ void DownlinkTrackManager::Tick(uint64_t now_ms, bool force)
         for (const auto& allocation : allocations)
         {
             const auto& route = subscriptions_.at(allocation.id);
+            if (!route->audio) ApplyVideoAllocation(*route, allocation, budget.network_available, now_ms);
             if (trace_sample)
+            {
                 WriteQosEvent("qos_allocation", {{"transport_id", entry.transport_id}, {"monotonic_ms", now_ms},
                     {"path_epoch", budget.path_epoch}, {"subscription_id", allocation.id},
                     {"source_track_id", route->source_track_id}, {"sender_ssrc", route->sender->GetSsrc()},
                     {"kind", route->audio ? "audio" : "video"}, {"eligible", route->CanDeliver()},
                     {"priority", route->bandwidth_policy.priority}, {"policy_enabled", route->bandwidth_policy.enabled},
-                    {"required_bps", RequiredBitrate(*route)}, {"allowed", allocation.allowed},
+                    {"selected_rid", route->SelectedRid()}, {"required_bps", RequiredBitrate(*route)}, {"allowed", allocation.allowed},
                     {"committed_bps", allocation.bandwidth_requested_bps}, {"delta_bps", allocation.bandwidth_delta_bps},
                     {"budget_estimate_valid", budget.estimate_valid}, {"budget_measured_at_ms", budget.measured_at_ms},
                     {"budget_target_bps", budget.target_bps}});
-            if (!route->audio) ApplyVideoAllocation(*route, allocation, budget.network_available, now_ms);
+                // Record the same rate snapshot used by the allocator, including unselected layers.
+                const auto demand = std::find_if(demands.begin(), demands.end(),
+                    [&](const auto& item) { return item.id == allocation.id; });
+                if (demand != demands.end())
+                    for (size_t layer = 0; layer < demand->layer_bps.size(); ++layer)
+                        WriteQosEvent("qos_layer_demand", {{"transport_id", entry.transport_id},
+                            {"monotonic_ms", now_ms}, {"path_epoch", budget.path_epoch},
+                            {"subscription_id", allocation.id}, {"sender_ssrc", route->sender->GetSsrc()},
+                            {"layer", layer}, {"rid", route->layers[layer].rid},
+                            {"selected_layer", allocation.layer}, {"rate_bps", demand->Rate(layer)},
+                            {"live", demand->layer_bps[layer] != 0}, {"budget_target_bps", budget.target_bps}});
+            }
+        }
+        // Probe for the cheapest live encoding of a paused track.
+        for (auto& demand : demands)
+        {
+            if (demand.layer_bps.empty()) continue;
+            const auto& route = subscriptions_.at(demand.id);
+            demand.current_layer = route->selected_layer.load();
+            demand.required_bps = RequiredBitrate(*route);
+            if (route->bandwidth_state.load() == DownlinkBandwidthState::Paused)
+                for (auto rate : demand.layer_bps)
+                    if (rate) demand.required_bps = std::min(demand.required_bps, rate);
         }
         Probe(group, budget, demands, now_ms);
         if (QosTraceEnabled())
@@ -525,7 +618,7 @@ void DownlinkTrackManager::Probe(TransportGroup& group, const DownlinkBandwidthB
     if (group.probe_started_ms)
     {
         const auto started_ms = *group.probe_started_ms;
-        if (now_ms < started_ms)
+        if (!ProbeTargetValid(group, now_ms) || now_ms < started_ms)
             FinishProbe(group, now_ms, ProbeEventType::Aborted);
         else if (now_ms - started_ms >= group.probe_plan->duration_ms)
             FinishProbe(group, now_ms, ProbeEventType::Finished);
@@ -537,10 +630,18 @@ void DownlinkTrackManager::Probe(TransportGroup& group, const DownlinkBandwidthB
     SendProbePadding(group, now_ms);
 }
 
-bool DownlinkTrackManager::TryStartProbe(TransportGroup& group, const DownlinkBandwidthBudget& budget,
-    const std::vector<DownlinkDemand>& demands, uint64_t now_ms)
+bool DownlinkTrackManager::TryStartProbe(TransportGroup& group, const DownlinkBandwidthBudget& budget, const std::vector<DownlinkDemand>& demands, uint64_t now_ms)
 {
-    const DownlinkDemand* candidate = nullptr;
+    struct Candidate
+    {
+        const DownlinkDemand* demand;
+        ProbePurpose purpose;
+        size_t from_layer;
+        size_t to_layer;
+        uint32_t target_bps;
+        uint64_t required_budget_bps = 0;
+    };
+    std::optional<Candidate> candidate;
     uint64_t active_bps = 0;
     for (const auto& demand : demands)
     {
@@ -548,28 +649,61 @@ bool DownlinkTrackManager::TryStartProbe(TransportGroup& group, const DownlinkBa
         if (demand.eligible && route->bandwidth_state.load() != DownlinkBandwidthState::Paused)
             active_bps += demand.required_bps;
     }
-    uint64_t required_budget_bps = 0;
     for (const auto& demand : demands)
     {
         const auto& route = subscriptions_.at(demand.id);
-        if (!demand.eligible || route->bandwidth_state.load() != DownlinkBandwidthState::Paused ||
+        if (!demand.eligible || route->audio ||
             !route->bandwidth_policy.enabled || !parameters_.at(demand.id).config.transport_cc_extension_id) continue;
-        const auto required = group.allocator.RequiredBudgetToResume(active_bps, demand.required_bps);
-        if (!required || *required > budget.max_bps) continue;
-        if (!candidate || demand.priority > candidate->priority || (demand.priority == candidate->priority && demand.id < candidate->id))
+        const auto state = route->bandwidth_state.load();
+        Candidate option{&demand, ProbePurpose::Resume, demand.current_layer, demand.current_layer, demand.required_bps};
+        std::optional<uint64_t> required;
+        if (state == DownlinkBandwidthState::Paused)
         {
-            candidate = &demand;
-            required_budget_bps = *required;
+            required = group.allocator.RequiredBudgetToResume(active_bps, demand.required_bps);
+            for (size_t layer = 0; layer < demand.layer_bps.size(); ++layer)
+                if (demand.layer_bps[layer] == demand.required_bps) { option.to_layer = layer; break; }
         }
+        else if (state == DownlinkBandwidthState::Forwarding && budget.estimate_valid && budget.target_bps &&
+                 demand.current_layer < demand.layer_bps.size() && demand.layer_bps[demand.current_layer])
+        {
+            option.purpose = ProbePurpose::Upgrade;
+            // Replace this subscription's low layer; the two encodings do not flow together.
+            const auto other_bps = active_bps - demand.required_bps;
+            for (size_t layer = demand.current_layer + 1; layer < demand.layer_bps.size(); ++layer)
+            {
+                if (!demand.layer_bps[layer]) continue;
+                const auto threshold = group.allocator.RequiredBudgetToResume(other_bps, demand.layer_bps[layer]);
+                if (!threshold || *threshold > budget.max_bps) continue;
+                // Let the allocator's stable wait finish when the next live layer already fits.
+                if (budget.target_bps >= *threshold) break;
+                option.to_layer = layer;
+                option.target_bps = demand.layer_bps[layer];
+                required = threshold;
+                break;
+            }
+        }
+        if (!required || *required > budget.max_bps) continue;
+        option.required_budget_bps = *required;
+        // Equal-priority paused video gets a chance before spending on higher resolution.
+        if (!candidate || demand.priority > candidate->demand->priority ||
+            (demand.priority == candidate->demand->priority &&
+             (option.purpose < candidate->purpose ||
+              (option.purpose == candidate->purpose && demand.id < candidate->demand->id))))
+            candidate = option;
     }
     if (!candidate) return false;
-    const auto decision = group.controller->GetProbeDecision({now_ms, budget.path_epoch, active_bps, candidate->required_bps, required_budget_bps});
+    const auto& id = candidate->demand->id;
+    const auto& route = subscriptions_.at(id);
+    const auto required_budget_bps = candidate->required_budget_bps;
+    const auto purpose = candidate->purpose == ProbePurpose::Upgrade ? "upgrade" : "resume";
+    const auto decision = group.controller->GetProbeDecision({now_ms, budget.path_epoch, active_bps, candidate->target_bps, required_budget_bps});
     if (QosTraceEnabled() && (!group.last_probe_reason || *group.last_probe_reason != decision.reason))
     {
-        WriteQosEvent("qos_probe_decision", {{"transport_id", subscriptions_.at(candidate->id)->transport_id},
-            {"subscription_id", candidate->id}, {"monotonic_ms", now_ms}, {"path_epoch", budget.path_epoch},
+        WriteQosEvent("qos_probe_decision", {{"transport_id", route->transport_id},
+            {"subscription_id", id}, {"monotonic_ms", now_ms}, {"path_epoch", budget.path_epoch},
+            {"purpose", purpose}, {"from_layer", candidate->from_layer}, {"to_layer", candidate->to_layer},
             {"reason", ToString(decision.reason)}, {"active_bps", active_bps},
-            {"candidate_bps", candidate->required_bps}, {"required_budget_bps", required_budget_bps},
+            {"candidate_bps", candidate->target_bps}, {"required_budget_bps", required_budget_bps},
             {"target_bps", budget.target_bps}, {"max_bps", budget.max_bps}});
         group.last_probe_reason = decision.reason;
     }
@@ -585,7 +719,8 @@ bool DownlinkTrackManager::TryStartProbe(TransportGroup& group, const DownlinkBa
         if (group.last_probe_ms && (now_ms < *group.last_probe_ms || now_ms - *group.last_probe_ms < 3000)) return false;
         const uint64_t ceiling = std::min<uint64_t>(budget.max_bps, budget.target_bps ?
             std::max<uint64_t>(uint64_t(budget.target_bps) * 3 / 2, uint64_t(budget.target_bps) + 64000) : budget.start_bps);
-        const auto total = std::min<uint64_t>(ceiling, (active_bps + candidate->required_bps) * 150 / 100);
+        const auto replaced_bps = candidate->purpose == ProbePurpose::Upgrade ? candidate->demand->required_bps : 0;
+        const auto total = std::min<uint64_t>(ceiling, (active_bps - replaced_bps + candidate->target_bps) * 150 / 100);
         if (total <= active_bps) return false;
         plan = {static_cast<uint32_t>(total - active_bps), 500, 128 * 1024};
     }
@@ -600,26 +735,46 @@ bool DownlinkTrackManager::TryStartProbe(TransportGroup& group, const DownlinkBa
     group.probe_plan = group.controller->StartProbe(plan, now_ms, budget.path_epoch);
     if (!group.probe_plan) return false;
     group.probe_started_ms = group.last_probe_ms = now_ms;
-    group.probe_track = candidate->id;
+    group.probe_track = id;
+    group.probe_purpose = candidate->purpose;
+    group.probe_from_layer = candidate->from_layer;
+    group.probe_to_layer = candidate->to_layer;
+    group.probe_media_generation = route->media_queue->generation.load();
     group.probe_bytes = 0;
     if (QosTraceEnabled())
-        WriteQosEvent("qos_probe_started", {{"transport_id", subscriptions_.at(candidate->id)->transport_id},
-            {"subscription_id", candidate->id}, {"monotonic_ms", now_ms}, {"path_epoch", budget.path_epoch},
+        WriteQosEvent("qos_probe_started", {{"transport_id", route->transport_id},
+            {"subscription_id", id}, {"monotonic_ms", now_ms}, {"path_epoch", budget.path_epoch},
+            {"purpose", purpose}, {"from_layer", group.probe_from_layer}, {"to_layer", group.probe_to_layer},
+            {"media_generation", group.probe_media_generation},
             {"cluster_id", group.probe_plan->cluster_id}, {"generation", group.probe_plan->generation},
             {"required_budget_bps", required_budget_bps}, {"active_bps", active_bps}, {"target_bps", budget.target_bps},
             {"padding_bps", group.probe_plan->bitrate_bps}, {"total_pacing_bps", group.probe_plan->pacing_bitrate_bps},
             {"duration_ms", group.probe_plan->duration_ms}, {"max_bytes", group.probe_plan->max_bytes},
             {"recovery_check", group.probe_plan->recovery_check}, {"recovery_followup", group.probe_plan->recovery_followup}});
-    subscriptions_.at(group.probe_track)->probe_cluster_id.store(group.probe_plan->cluster_id);
+    route->probe_cluster_id.store(group.probe_plan->cluster_id);
     return true;
+}
+
+bool DownlinkTrackManager::ProbeTargetValid(const TransportGroup& group, uint64_t now_ms) const
+{
+    const auto it = subscriptions_.find(group.probe_track);
+    if (it == subscriptions_.end()) return false;
+    const auto& route = it->second;
+    if (!route->CanDeliver() || !route->bandwidth_policy.enabled ||
+        route->media_queue->generation.load() != group.probe_media_generation) return false;
+    if (group.probe_purpose == ProbePurpose::Resume)
+        return route->bandwidth_state.load() == DownlinkBandwidthState::Paused;
+    return route->bandwidth_state.load() == DownlinkBandwidthState::Forwarding &&
+        route->selected_layer.load() == group.probe_from_layer &&
+        group.probe_to_layer > group.probe_from_layer && group.probe_to_layer < route->layers.size() &&
+        route->layers[group.probe_from_layer].bitrate->RecentBitrate(now_ms) != 0 &&
+        route->layers[group.probe_to_layer].bitrate->RecentBitrate(now_ms) != 0;
 }
 
 void DownlinkTrackManager::SendProbePadding(TransportGroup& group, uint64_t now_ms)
 {
     const auto it = subscriptions_.find(group.probe_track);
-    if (it == subscriptions_.end() || !it->second->CanDeliver() ||
-        it->second->bandwidth_state.load() != DownlinkBandwidthState::Paused ||
-        !it->second->bandwidth_policy.enabled)
+    if (!ProbeTargetValid(group, now_ms))
     { 
         FinishProbe(group, now_ms, ProbeEventType::Aborted); 
         return; 
@@ -644,6 +799,9 @@ void DownlinkTrackManager::FinishProbe(TransportGroup& group, uint64_t now_ms, P
     if (group.probe_plan && QosTraceEnabled())
         WriteQosEvent("qos_probe_execution", {{"transport_id", group.transport_id},
             {"subscription_id", group.probe_track}, {"monotonic_ms", now_ms}, {"path_epoch", group.path_epoch},
+            {"purpose", group.probe_purpose == ProbePurpose::Upgrade ? "upgrade" : "resume"},
+            {"from_layer", group.probe_from_layer}, {"to_layer", group.probe_to_layer},
+            {"media_generation", group.probe_media_generation},
             {"cluster_id", group.probe_plan->cluster_id}, {"generation", group.probe_plan->generation},
             {"execution", type == ProbeEventType::Finished ? "finished" : "aborted"},
             {"accounted_bytes", group.probe_bytes}});

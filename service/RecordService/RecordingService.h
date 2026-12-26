@@ -43,7 +43,7 @@ private:
     std::shared_ptr<IRecordingEventSink> event_sink_;
     std::shared_ptr<config::ConfigStore> config_;
     std::mutex lifecycle_mutex_;
-    mutable std::mutex mutex_;
+    // Published with the shared_ptr atomic operations for media callbacks.
     std::shared_ptr<RecordingDispatcher> dispatcher_;
     media::EncodedFrameRouter::SubscriptionId subscription_ = 0;
     std::atomic<ServiceState> state_{ServiceState::Created};

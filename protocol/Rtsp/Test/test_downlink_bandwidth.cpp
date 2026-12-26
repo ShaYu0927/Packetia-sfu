@@ -4,9 +4,12 @@
 #include "MediaStreamRegistry.h"
 #include "MediaStreamAffinity.h"
 #include "WorkerRegistry.h"
+#include "PacedSendQueue.h"
 #include <chrono>
 #include <future>
+#include <map>
 #include <thread>
+#include <unordered_set>
 
 namespace
 {
@@ -91,13 +94,13 @@ struct Downlinks
     endpoint::DownlinkTrackManager manager;
     Downlinks() { manager.SetDispatcher(&dispatcher); }
     std::shared_ptr<endpoint::Subscription> Add(const std::string& id,
-        const std::shared_ptr<BandwidthTransport>& transport, uint32_t ssrc, bool audio = false)
+        const std::shared_ptr<BandwidthTransport>& transport, uint32_t ssrc, bool audio = false, bool twcc = true)
     {
         auto route = std::make_shared<endpoint::Subscription>();
         route->source = source; route->destination = destination;
         route->source_track_id = id;
         rtsp::RtpSenderTrackConfig config;
-        config.local_ssrc = ssrc; config.transport_cc_extension_id = 3;
+        config.local_ssrc = ssrc; config.transport_cc_extension_id = twcc ? 3 : 0;
         config.sample_rate = audio ? 48000 : 90000;
         const auto codec = audio ? CodecId::OPUS : CodecId::H264;
         EXPECT_TRUE(manager.Configure(id, config, transport, codec));
@@ -109,6 +112,49 @@ struct Downlinks
     void Input(const std::shared_ptr<endpoint::Subscription>& route, const std::vector<uint8_t>& packet)
     { manager.Deliver(route, common::BufferView(packet.data(), packet.size())); }
 };
+
+TEST(DownlinkBandwidth, SimulcastSwitchDropsQueuedPacketsAndRebasesOnLowKeyframe)
+{
+    Downlinks links;
+    auto transport = std::make_shared<BandwidthTransport>(1);
+    auto route = links.Add("video", transport, 123);
+    const auto now = Now();
+    const auto layer = [&](size_t bytes) {
+        auto estimator = std::make_shared<SourceBitrateEstimator>();
+        estimator->Observe(bytes, now - 500);
+        estimator->Observe(bytes, now);
+        return estimator;
+    };
+    route->layers = {{"q", layer(6250)}, {"f", layer(50000)}};
+    route->selected_layer.store(1);
+    const auto input = [&](const std::string& rid, uint16_t seq, uint32_t ts, uint8_t nal) {
+        auto packet = Packet(seq, ts, nal);
+        packet[11] = rid == "q" ? 22 : 77;
+        links.manager.Deliver(route, common::BufferView(packet.data(), packet.size()), rid);
+    };
+    input("f", 65535, 900000, 0x65);
+    ASSERT_EQ(transport->MediaCount(), 1U);
+    Feedback(transport->controller, 10000, now - 2200);
+    Feedback(transport->controller, 10010, now);
+    links.manager.Tick(now, true);
+    links.manager.Tick(now + 301, true);
+    ASSERT_EQ(route->SelectedRid(), "q");
+    ASSERT_EQ(route->bandwidth_state.load(), endpoint::DownlinkBandwidthState::WaitingKeyFrame);
+    input("f", 0, 903000, 0x65);
+    input("q", 300, 1000, 0x61);
+    EXPECT_EQ(transport->MediaCount(), 1U);
+    input("q", 301, 4000, 0x65);
+    ASSERT_EQ(transport->MediaCount(), 2U);
+    const auto& keyframe = transport->packets.back();
+    EXPECT_EQ(U16(keyframe.data() + 2), 0);
+    EXPECT_EQ(media_affinity::ReadUint32BE(keyframe.data() + 8), 123U);
+    const auto ts = media_affinity::ReadUint32BE(keyframe.data() + 4);
+    EXPECT_GT(ts, 900000U);
+    input("q", 302, 7000, 0x61);
+    ASSERT_EQ(transport->MediaCount(), 3U);
+    EXPECT_EQ(media_affinity::ReadUint32BE(transport->packets.back().data() + 4), ts + 3000);
+    EXPECT_EQ(links.manager.GetStatus("video")->selected_rid, "q");
+}
 
 struct ProbeCalls
 {
@@ -169,6 +215,7 @@ public:
         std::function<bool()> valid;
         std::function<void()> complete;
         std::optional<RtpVideoFrame> frame;
+        std::optional<RtpQueueTag> media_tag;
     };
     bool defer = false;
     MediaTransportProtocol protocol = MediaTransportProtocol::Udp;
@@ -176,14 +223,487 @@ public:
     MediaTransportProtocol Protocol() const noexcept override { return protocol; }
     SendResult SendWithValidity(MediaPacketType type, const uint8_t* data, size_t size,
         bool retry, std::function<bool()> valid, std::function<void()> complete = {},
-        std::optional<RtpVideoFrame> frame = {}) override
+        std::optional<RtpVideoFrame> frame = {}, std::optional<RtpQueueTag> media_tag = {}) override
     {
         if (!defer) return IMediaTransport::SendWithValidity(type, data, size, retry,
-            std::move(valid), std::move(complete), frame);
-        pending.push_back({{data, data + size}, std::move(valid), std::move(complete), frame});
+            std::move(valid), std::move(complete), frame, std::move(media_tag));
+        pending.push_back({{data, data + size}, std::move(valid), std::move(complete), frame, std::move(media_tag)});
         return SendResult::Ok;
     }
 };
+
+struct UpgradeScenario
+{
+    Downlinks links;
+    std::shared_ptr<ProbeCalls> calls = std::make_shared<ProbeCalls>();
+    std::shared_ptr<DeferredBandwidthTransport> transport;
+    std::shared_ptr<endpoint::Subscription> video, audio;
+    uint64_t now = Now();
+
+    static std::shared_ptr<SourceBitrateEstimator> Layer(size_t bytes, uint64_t at)
+    {
+        auto rate = std::make_shared<SourceBitrateEstimator>();
+        rate->Observe(bytes, at - 500);
+        rate->Observe(bytes, at);
+        return rate;
+    }
+
+    explicit UpgradeScenario(bool twcc = true, uint32_t max_bps = 4000000)
+    {
+        transport = std::make_shared<DeferredBandwidthTransport>(1, 5000, ProbeConfig(calls), max_bps);
+        transport->defer = true;
+        video = links.Add("video", transport, 11, false, twcc);
+        audio = links.Add("audio", transport, 12, true);
+        video->layers = {{"q", Layer(6250, now)}, {"f", Layer(50000, now)}};
+        Input(100);
+        links.Input(audio, Packet(200, 9000));
+    }
+
+    void Input(uint16_t seq)
+    {
+        const auto packet = Packet(seq, seq * 3000);
+        links.manager.Deliver(video, {packet.data(), packet.size()}, video->SelectedRid());
+    }
+
+    void WarmUp()
+    {
+        Feedback(transport->controller, 10000, now - 2200);
+        Feedback(transport->controller, 10010, now);
+        links.manager.Tick(now, true);
+    }
+
+    size_t PaddingCount() const
+    {
+        return std::count_if(transport->pending.begin(), transport->pending.end(),
+            [](const auto& packet) { return packet.bytes[0] & 0x20; });
+    }
+};
+
+TEST(DownlinkBandwidth, ForwardingLowLayerProbesUpgradeWithoutDoubleCountingItsCurrentRate)
+{
+    UpgradeScenario s;
+    s.calls->decision = {true, ProbePlan{200000, 500, 12000}};
+    s.WarmUp();
+    ASSERT_FALSE(s.calls->contexts.empty());
+    const auto& request = s.calls->contexts.back().request;
+    EXPECT_EQ(request.active_bitrate_bps, 232000U);
+    EXPECT_EQ(request.candidate_bitrate_bps, 1600000U);
+    EXPECT_EQ(request.required_budget_bps, 2296471U); // (32k audio + 1.6M * 1.2) / .85, rounded up.
+    ASSERT_EQ(s.calls->events.size(), 1U);
+    EXPECT_EQ(s.calls->events[0].type, ProbeEventType::Started);
+    EXPECT_GT(s.PaddingCount(), 0U);
+    EXPECT_EQ(s.video->SelectedRid(), "q");
+    EXPECT_EQ(s.video->bandwidth_state.load(), endpoint::DownlinkBandwidthState::Forwarding);
+    const auto before = s.transport->pending.size();
+    s.Input(101);
+    s.links.Input(s.audio, Packet(201, 12000));
+    EXPECT_EQ(s.transport->pending.size(), before + 2);
+    EXPECT_FALSE(s.transport->pending.back().media_tag);
+}
+
+TEST(DownlinkBandwidth, UpgradeProbeSkipsFixedHighestUnknownStaleAndAlreadyAffordableLayers)
+{
+    for (const auto* scenario : {"fixed", "highest", "unknown", "stale_high", "stale_low", "disabled",
+                                 "waiting_keyframe", "no_twcc", "over_maximum", "already_affordable"})
+    {
+        SCOPED_TRACE(scenario);
+        const std::string mode = scenario;
+        UpgradeScenario s(mode != "no_twcc", mode == "over_maximum" ? 1000000 : 4000000);
+        if (mode == "fixed")
+        {
+            s.video->source_bitrate = s.video->layers[0].bitrate;
+            s.video->source_rid = "q";
+            s.video->layers.clear();
+        }
+        if (mode == "highest") s.video->selected_layer.store(1);
+        if (mode == "unknown") s.video->layers[1].bitrate = std::make_shared<SourceBitrateEstimator>();
+        if (mode == "stale_high") s.video->layers[1].bitrate = UpgradeScenario::Layer(50000, s.now - 2000);
+        if (mode == "stale_low") s.video->layers[0].bitrate = UpgradeScenario::Layer(6250, s.now - 2000);
+        if (mode == "disabled")
+        {
+            DownlinkSubscriptionPolicy policy;
+            policy.enabled = false;
+            ASSERT_TRUE(s.links.manager.SetPolicy("video", policy));
+        }
+        if (mode == "waiting_keyframe") s.video->bandwidth_state.store(endpoint::DownlinkBandwidthState::WaitingKeyFrame);
+        if (mode == "already_affordable") s.video->layers[1].bitrate = UpgradeScenario::Layer(10000, s.now);
+        s.calls->decision = {true, ProbePlan{200000, 500, 12000}};
+        s.WarmUp();
+        EXPECT_TRUE(s.calls->contexts.empty());
+        EXPECT_EQ(s.PaddingCount(), 0U);
+    }
+}
+
+TEST(DownlinkBandwidth, PausedVideoWinsOverAnEqualPriorityUpgradeCandidate)
+{
+    UpgradeScenario s;
+    s.links.Add("zz-paused", s.transport, 13);
+    DownlinkSubscriptionPolicy policy;
+    policy.bitrate_hint_bps = 2000000;
+    ASSERT_TRUE(s.links.manager.SetPolicy("zz-paused", policy));
+    s.WarmUp();
+    s.calls->contexts.clear();
+    s.links.manager.Tick(s.now + 301, true);
+    ASSERT_FALSE(s.calls->contexts.empty());
+    const auto& request = s.calls->contexts.back().request;
+    EXPECT_EQ(request.active_bitrate_bps, 232000U);
+    EXPECT_EQ(request.candidate_bitrate_bps, 2000000U);
+    EXPECT_EQ(request.required_budget_bps, 3096471U);
+}
+
+TEST(DownlinkBandwidth, UpgradeProbesHonorCongestionAndCooldownDecisions)
+{
+    for (const auto reason : {ProbeDecisionReason::Congested, ProbeDecisionReason::CoolingDown})
+    {
+        UpgradeScenario s;
+        s.calls->decision = {true, std::nullopt, reason};
+        s.WarmUp();
+        ASSERT_FALSE(s.calls->contexts.empty());
+        EXPECT_TRUE(s.calls->events.empty());
+        EXPECT_EQ(s.PaddingCount(), 0U);
+        EXPECT_EQ(s.video->bandwidth_state.load(), endpoint::DownlinkBandwidthState::Forwarding);
+    }
+}
+
+TEST(DownlinkBandwidth, UpgradeProbeAndItsQueuedPaddingExpireWhenTheTargetChanges)
+{
+    for (const auto* scenario : {"layer", "generation", "stale_high", "stale_low", "disabled", "waiting_keyframe", "unsubscribe"})
+    {
+        SCOPED_TRACE(scenario);
+        const std::string mode = scenario;
+        UpgradeScenario s;
+        s.calls->decision = {true, ProbePlan{200000, 500, 12000}};
+        s.WarmUp();
+        ASSERT_EQ(s.calls->events.size(), 1U);
+        const auto queued = std::find_if(s.transport->pending.begin(), s.transport->pending.end(),
+            [](const auto& packet) { return packet.bytes[0] & 0x20; });
+        ASSERT_NE(queued, s.transport->pending.end());
+        auto valid = queued->valid;
+        ASSERT_TRUE(valid());
+        const auto count = s.PaddingCount();
+        s.calls->decision = {true, std::nullopt};
+        if (mode == "layer")
+        {
+            s.video->selected_layer.store(1);
+            s.video->media_queue->generation.fetch_add(1);
+        }
+        if (mode == "generation") s.video->media_queue->generation.fetch_add(1);
+        if (mode == "stale_high") s.video->layers[1].bitrate = std::make_shared<SourceBitrateEstimator>();
+        if (mode == "stale_low") s.video->layers[0].bitrate = std::make_shared<SourceBitrateEstimator>();
+        if (mode == "disabled")
+        {
+            DownlinkSubscriptionPolicy policy;
+            policy.enabled = false;
+            ASSERT_TRUE(s.links.manager.SetPolicy("video", policy));
+        }
+        if (mode == "waiting_keyframe") s.video->bandwidth_state.store(endpoint::DownlinkBandwidthState::WaitingKeyFrame);
+        if (mode == "unsubscribe") ASSERT_TRUE(s.links.manager.Unsubscribe("video"));
+        s.links.manager.Tick(s.now + 20, true);
+        ASSERT_EQ(s.calls->events.size(), 2U);
+        EXPECT_EQ(s.calls->events.back().type, ProbeEventType::Aborted);
+        EXPECT_EQ(s.PaddingCount(), count);
+        EXPECT_FALSE(valid());
+    }
+}
+
+class PacedBandwidthTransport final : public BandwidthTransport
+{
+public:
+    using Queue = media::transport::PacedSendQueue;
+    explicit PacedBandwidthTransport(uint64_t id) : BandwidthTransport(id),
+        pacer([this](uint32_t delay, auto task) {
+            tasks.emplace(std::make_pair(now_ms + delay, ++next_task), std::move(task));
+            return true;
+        }, [this](Queue::Packet packet) {
+            if (packet.valid && !packet.valid()) return;
+            BandwidthTransport::Send(packet.priority == Queue::Priority::Control ?
+                MediaPacketType::Rtcp : MediaPacketType::Rtp, packet.bytes.data(), packet.bytes.size(), false);
+            if (packet.on_sent) { packet.on_sent(); ++completions; }
+        }, [this] { return rate_bps; }, [this] { return now_ms; }) {}
+
+    SendResult SendWithValidity(MediaPacketType type, const uint8_t* data, size_t size,
+        bool, std::function<bool()> valid, std::function<void()> complete = {},
+        std::optional<RtpVideoFrame> frame = {}, std::optional<RtpQueueTag> media_tag = {}) override
+    {
+        auto priority = Queue::Priority::Control;
+        if (type == MediaPacketType::Rtp)
+            priority = audio_ssrcs.count(media_affinity::ReadUint32BE(data + 8)) ?
+                Queue::Priority::Audio : Queue::Priority::Media;
+        const auto result = pacer.Send(priority, data, size, std::move(valid), std::move(complete),
+            {}, frame, std::move(media_tag));
+        return result == Queue::Result::Accepted ? SendResult::Ok : SendResult::NotWritable;
+    }
+
+    size_t DiscardQueuedMedia(const std::shared_ptr<const MediaQueueState>& owner, uint64_t generation) override
+    {
+        const auto count = pacer.DiscardMedia(owner, generation);
+        discarded += count;
+        discarded_generations.push_back(generation);
+        return count;
+    }
+
+    void Advance(uint64_t end)
+    {
+        while (!tasks.empty() && tasks.begin()->first.first <= end)
+        {
+            auto task = tasks.extract(tasks.begin());
+            now_ms = std::max(now_ms, task.key().first);
+            task.mapped()();
+        }
+        now_ms = end;
+    }
+
+    uint64_t now_ms = Now(), next_task = 0;
+    uint32_t rate_bps = 0;
+    size_t discarded = 0, completions = 0;
+    std::vector<uint64_t> discarded_generations;
+    std::unordered_set<uint32_t> audio_ssrcs;
+    std::map<std::pair<uint64_t, uint64_t>, std::function<void()>> tasks;
+    Queue pacer;
+};
+
+TEST(DownlinkBandwidth, SameRidRecoveryDoesNotSendVideoQueuedBeforePause)
+{
+    Downlinks links;
+    auto transport = std::make_shared<PacedBandwidthTransport>(1);
+    auto video = links.Add("video", transport, 11);
+    auto audio = links.Add("audio", transport, 12, true);
+    video->source_rid = "q";
+    transport->audio_ssrcs.insert(12);
+
+    DownlinkSubscriptionPolicy policy;
+    policy.bitrate_hint_bps = 2000000;
+    ASSERT_TRUE(links.manager.SetPolicy("video", policy));
+    links.Input(video, Packet(100, 9000, 0x61));
+    links.Input(audio, Packet(200, 9000, 0x11));
+    ASSERT_EQ(transport->pacer.GetStats().queued_packets, 2U);
+
+    const auto now = Now();
+    Feedback(transport->controller, 10000, now - 2200);
+    Feedback(transport->controller, 10010, now);
+    links.manager.Tick(now, true);
+    links.manager.Tick(now + 301, true);
+    ASSERT_EQ(video->bandwidth_state.load(), endpoint::DownlinkBandwidthState::Paused);
+    EXPECT_EQ(transport->pacer.GetStats().queued_packets, 1U); // Audio stays queued.
+
+    // Restore permission on the same RID while the Pacer is still blocked.
+    policy.enabled = false;
+    ASSERT_TRUE(links.manager.SetPolicy("video", policy));
+    ASSERT_EQ(video->bandwidth_state.load(), endpoint::DownlinkBandwidthState::WaitingKeyFrame);
+    links.Input(video, Packet(500, 90000, 0x65));
+    ASSERT_EQ(video->bandwidth_state.load(), endpoint::DownlinkBandwidthState::Forwarding);
+    ASSERT_EQ(video->SelectedRid(), "q");
+    ASSERT_EQ(transport->MediaCount(), 0U);
+
+    transport->rate_bps = 800000;
+    transport->Advance(transport->now_ms + 100);
+    EXPECT_EQ(transport->pacer.GetStats().queued_packets, 0U);
+    std::vector<std::pair<uint32_t, uint8_t>> sent;
+    for (const auto& packet : transport->packets)
+        sent.emplace_back(media_affinity::ReadUint32BE(packet.data() + 8), packet.at(packet.size() - 2));
+    EXPECT_EQ(sent, (std::vector<std::pair<uint32_t, uint8_t>>{{12, 0x11}, {11, 0x65}}));
+}
+
+TEST(DownlinkBandwidth, FullPacerSwitchesDownAndBackWithoutOldPacketsBlockingTheNewKeyframe)
+{
+    Downlinks links;
+    auto transport = std::make_shared<PacedBandwidthTransport>(1);
+    auto route = links.Add("video", transport, 11);
+    auto audio = links.Add("audio", transport, 12, true);
+    auto other = links.Add("other", transport, 13);
+    transport->audio_ssrcs.insert(12);
+    DownlinkSubscriptionPolicy exempt;
+    exempt.enabled = false;
+    ASSERT_TRUE(links.manager.SetPolicy("other", exempt));
+    const auto now = Now();
+    const auto layer = [](size_t bytes, uint64_t at) {
+        auto estimator = std::make_shared<SourceBitrateEstimator>();
+        estimator->Observe(bytes, at - 500);
+        estimator->Observe(bytes, at);
+        return estimator;
+    };
+    route->layers = {{"q", layer(6250, now)}, {"f", layer(50000, now)}};
+    route->selected_layer.store(1);
+    const auto input = [&](const std::string& rid, uint16_t seq, uint32_t ts, uint8_t nal = 0x65) {
+        const auto packet = Packet(seq, ts, nal);
+        links.manager.Deliver(route, {packet.data(), packet.size()}, rid);
+    };
+    input("f", 100, 900000);
+    route->sender->OnRtcpNack({100});
+    links.Input(audio, Packet(200, 9000));
+    links.Input(other, Packet(300, 9000));
+    for (uint16_t seq = 101; seq < 482; ++seq) input("f", seq, 900000 + (seq - 100) * 3000, 0x61);
+    ASSERT_EQ(transport->pacer.GetStats().queued_packets, 385U); // Full video lane + audio.
+    input("f", 482, 2046000, 0x61);
+    EXPECT_EQ(transport->pacer.GetStats().rejected_packets, 1U);
+    EXPECT_EQ(transport->MediaCount(), 0U);
+
+    Feedback(transport->controller, 10000, now - 2200);
+    Feedback(transport->controller, 10010, now);
+    links.manager.Tick(now, true);
+    links.manager.Tick(now + 301, true);
+    ASSERT_EQ(route->SelectedRid(), "q");
+    EXPECT_EQ(route->bandwidth_state.load(), endpoint::DownlinkBandwidthState::WaitingKeyFrame);
+    EXPECT_EQ(transport->discarded, 383U); // Original high-layer packets and its queued retry.
+    ASSERT_EQ(transport->pacer.GetStats().queued_packets, 2U); // Audio + the other video.
+    input("q", 500, 1000, 0x61);
+    EXPECT_EQ(transport->pacer.GetStats().queued_packets, 2U);
+    input("q", 501, 4000);
+    ASSERT_EQ(route->bandwidth_state.load(), endpoint::DownlinkBandwidthState::Forwarding);
+    EXPECT_EQ(transport->pacer.GetStats().queued_packets, 3U);
+    EXPECT_EQ(transport->pacer.GetStats().rejected_packets, 1U);
+
+    route->layers[1].bitrate = layer(6250, now + 350);
+    links.manager.Tick(now + 350, true);
+    links.manager.Tick(now + 1351, true);
+    ASSERT_EQ(route->SelectedRid(), "f");
+    EXPECT_EQ(transport->pacer.GetStats().queued_packets, 2U);
+    input("f", 600, 2100000);
+    ASSERT_EQ(route->bandwidth_state.load(), endpoint::DownlinkBandwidthState::Forwarding);
+    EXPECT_EQ(transport->discarded, 384U);
+    EXPECT_EQ(transport->discarded_generations, (std::vector<uint64_t>{1, 2}));
+    EXPECT_EQ(transport->MediaCount(), 0U);
+
+    transport->rate_bps = 800000;
+    transport->Advance(transport->now_ms + 100);
+    EXPECT_EQ(transport->pacer.GetStats().queued_packets, 0U);
+    EXPECT_EQ(transport->pacer.GetStats().queued_bytes, 0U);
+    ASSERT_EQ(transport->MediaCount(), 3U);
+    EXPECT_EQ(transport->completions, 3U);
+    std::unordered_set<uint32_t> sent_ssrcs;
+    for (const auto& packet : transport->packets)
+        sent_ssrcs.insert(media_affinity::ReadUint32BE(packet.data() + 8));
+    EXPECT_EQ(sent_ssrcs, (std::unordered_set<uint32_t>{11, 12, 13}));
+}
+
+TEST(DownlinkBandwidth, BothVideoSendEntrypointsAndRetriesCarryTheSameSubscriptionTag)
+{
+    Downlinks links;
+    auto transport = std::make_shared<DeferredBandwidthTransport>(1);
+    transport->defer = true;
+    auto video = links.Add("video", transport, 11);
+    auto audio = links.Add("audio", transport, 12, true);
+    auto packet = Packet(100, 9000);
+    links.Input(video, packet);
+    ASSERT_EQ(video->send_transport->Send(MediaPacketType::Rtp, packet.data(), packet.size(), false), SendResult::Ok);
+    video->sender->OnRtcpNack({100});
+    links.Input(audio, packet);
+    const std::vector<uint8_t> rtcp{0x80, 206, 0, 0};
+    ASSERT_EQ(video->send_transport->Send(MediaPacketType::Rtcp, rtcp.data(), rtcp.size(), false), SendResult::Ok);
+    ASSERT_TRUE(video->sender->SendPadding(120, -1));
+    ASSERT_EQ(transport->pending.size(), 6U);
+    for (size_t i = 0; i < 3; ++i)
+    {
+        const auto& tag = transport->pending[i].media_tag;
+        ASSERT_TRUE(tag);
+        EXPECT_EQ(tag->owner, video->media_queue);
+        EXPECT_EQ(tag->generation, video->media_queue->generation.load());
+    }
+    for (size_t i = 3; i < 6; ++i) EXPECT_FALSE(transport->pending[i].media_tag);
+}
+
+TEST(DownlinkBandwidth, LayerSwitchPermanentlyInvalidatesQueuedMediaAndRetransmissions)
+{
+    Downlinks links;
+    auto transport = std::make_shared<DeferredBandwidthTransport>(1);
+    transport->defer = true;
+    auto route = links.Add("video", transport, 11);
+    auto audio = links.Add("audio", transport, 12, true);
+    auto other = links.Add("other", transport, 13);
+    DownlinkSubscriptionPolicy exempt;
+    exempt.enabled = false;
+    ASSERT_TRUE(links.manager.SetPolicy("other", exempt));
+    const auto now = Now();
+    const auto layer = [](size_t bytes, uint64_t at) {
+        auto estimator = std::make_shared<SourceBitrateEstimator>();
+        estimator->Observe(bytes, at - 500);
+        estimator->Observe(bytes, at);
+        return estimator;
+    };
+    route->layers = {{"q", layer(6250, now)}, {"f", layer(50000, now)}};
+    route->selected_layer.store(1);
+    const auto input = [&](const std::string& rid, uint16_t seq, uint32_t ts, uint8_t nal = 0x65) {
+        const auto packet = Packet(seq, ts, nal);
+        links.manager.Deliver(route, {packet.data(), packet.size()}, rid);
+    };
+    input("f", 100, 900000);
+    route->sender->OnRtcpNack({100});
+    links.Input(audio, Packet(200, 9000));
+    links.Input(other, Packet(300, 9000));
+    ASSERT_EQ(transport->pending.size(), 4U);
+    const auto old_media = transport->pending[0].valid;
+    const auto old_retry = transport->pending[1].valid;
+    const auto audio_valid = transport->pending[2].valid;
+    const auto other_valid = transport->pending[3].valid;
+    ASSERT_TRUE(old_media());
+    ASSERT_TRUE(old_retry());
+    const auto old_generation = route->media_queue->generation.load();
+
+    Feedback(transport->controller, 10000, now - 2200);
+    Feedback(transport->controller, 10010, now);
+    links.manager.Tick(now, true);
+    links.manager.Tick(now + 301, true);
+    ASSERT_EQ(route->SelectedRid(), "q");
+    EXPECT_EQ(route->media_queue->generation.load(), old_generation + 1);
+    EXPECT_FALSE(old_media());
+    EXPECT_FALSE(old_retry());
+    input("q", 400, 1000, 0x61);
+    ASSERT_EQ(transport->pending.size(), 4U);
+    input("q", 401, 4000);
+    ASSERT_EQ(route->bandwidth_state.load(), endpoint::DownlinkBandwidthState::Forwarding);
+    ASSERT_EQ(transport->pending.size(), 5U);
+    const auto low_media = transport->pending.back().valid;
+    EXPECT_TRUE(low_media());
+    EXPECT_FALSE(old_media()); // Forwarding must not revive the old layer.
+    EXPECT_FALSE(old_retry());
+    EXPECT_TRUE(audio_valid());
+    EXPECT_TRUE(other_valid());
+
+    // Make the high layer affordable and let the allocator switch back to it.
+    route->layers[1].bitrate = layer(6250, now + 350);
+    links.manager.Tick(now + 350, true);
+    links.manager.Tick(now + 1351, true);
+    ASSERT_EQ(route->SelectedRid(), "f");
+    EXPECT_EQ(route->media_queue->generation.load(), old_generation + 2);
+    input("f", 500, 930000);
+    ASSERT_EQ(route->bandwidth_state.load(), endpoint::DownlinkBandwidthState::Forwarding);
+    ASSERT_EQ(transport->pending.size(), 6U);
+    EXPECT_TRUE(transport->pending.back().valid());
+    EXPECT_FALSE(old_media()); // The RID matches again, but its generation does not.
+    EXPECT_FALSE(old_retry());
+    EXPECT_FALSE(low_media());
+    EXPECT_TRUE(audio_valid());
+    EXPECT_TRUE(other_valid());
+
+    // Emulate consuming the deferred Pacer/UDP packets after both switches.
+    for (const auto& packet : transport->pending)
+    {
+        if (packet.valid && !packet.valid()) continue;
+        ASSERT_EQ(transport->Send(MediaPacketType::Rtp, packet.bytes.data(), packet.bytes.size(), false), SendResult::Ok);
+        if (packet.complete) packet.complete();
+    }
+    EXPECT_EQ(transport->MediaCount(), 3U); // Audio, the other video, and the new high layer.
+}
+
+TEST(DownlinkBandwidth, WorkerPacketCannotSurviveSwitchAwayAndBackToSameRid)
+{
+    Downlinks links;
+    auto transport = std::make_shared<BandwidthTransport>(1);
+    auto route = links.Add("video", transport, 11);
+    route->layers = {{"q", std::make_shared<SourceBitrateEstimator>()},
+                     {"f", std::make_shared<SourceBitrateEstimator>()}};
+    const auto queued_generation = route->media_queue->generation.load();
+    const auto packet = Packet(100, 9000);
+    // The destination switched twice while this publisher job waited in the worker queue.
+    route->media_queue->generation.fetch_add(1);
+    route->selected_layer.store(1);
+    route->media_queue->generation.fetch_add(1);
+    route->selected_layer.store(0);
+    links.manager.Deliver(route, {packet.data(), packet.size()}, "q", queued_generation);
+    EXPECT_EQ(transport->MediaCount(), 0U);
+    links.manager.Deliver(route, {packet.data(), packet.size()}, "q", route->media_queue->generation.load());
+    EXPECT_EQ(transport->MediaCount(), 1U);
+}
 
 TEST(DownlinkBandwidth, MarksOnlyOriginalWebRtcH264PacketsWithOutgoingFrameIdentity)
 {

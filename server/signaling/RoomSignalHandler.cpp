@@ -9,6 +9,7 @@
 #include "EndpointBase.h"
 #include "Sdp.h"
 #include "SdpCodec.h"
+#include "Simulcast.h"
 #include "logger.h"
 #include "SfuEndpoint.h"
 #include "TrackPublication.h"
@@ -46,6 +47,22 @@ config::StreamKey RecordingStreamKey(uint64_t session_id)
     return {"webrtc-" + std::to_string(session_id), "webrtc"};
 }
 
+const char* RecordingStatusName(service::RoomRecordingState state)
+{
+    using State = service::RoomRecordingState;
+    switch (state)
+    {
+    case State::Starting: return "starting";
+    case State::Recording: return "recording";
+    case State::WaitingForMedia: return "waiting_for_media";
+    case State::Stopping: return "stopping";
+    case State::Completed: return "completed";
+    case State::Empty: return "empty";
+    case State::Failed: return "failed";
+    }
+    return "unknown";
+}
+
 Json MediaAnswer(const server::WebRtcSessionContext& session, std::string sdp)
 {
     Json reply{{"type", "answer"}, {"session_id", session.id}, {"sdp", std::move(sdp)}};
@@ -81,6 +98,7 @@ std::vector<WebRtcMediaDescription> Capabilities()
     // 能力表使用占位 ID，SDP answer 沿用 offer 中协商出的扩展 ID。
     video.headerExtensions.push_back({2, RtpHeaderExtensionUri::TRANSPORT_CC, MediaDirection::RecvOnly, {}});
     audio.headerExtensions = video.headerExtensions;
+    video.headerExtensions.push_back({3, RtpHeaderExtensionUri::SDES_RTP_STREAM_ID, MediaDirection::RecvOnly, {}});
     return {std::move(video), std::move(audio)};
 }
 
@@ -132,6 +150,7 @@ struct RoomSignalHandler::Subscription
 {
     std::string track_id;
     WebRtcMediaDescription media;
+    std::string rid;
 };
 
 /* 按连接和媒体方向查找会话 */
@@ -198,6 +217,7 @@ Json RoomSignalHandler::DispatchMessage(const std::string& connection, const Sig
         return HandleAudioControl(connection, request);
     case Type::StartRecording:
     case Type::StopRecording:
+    case Type::GetRecording:
         return HandleRecording(connection, request);
     case Type::Answer:
     case Type::Rollback:
@@ -229,7 +249,8 @@ std::optional<Json> RoomSignalHandler::AuthorizeMessage(const std::string& conne
     case Type::Participant: action = auth::Action::ListParticipants; break;
     case Type::RemoveParticipant: action = auth::Action::ManageParticipants; break;
     case Type::StartRecording:
-    case Type::StopRecording: action = auth::Action::ControlRecording; break;
+    case Type::StopRecording:
+    case Type::GetRecording: action = auth::Action::ControlRecording; break;
     case Type::UpdateParticipant:
     {
         const auto& body = request.body;
@@ -550,6 +571,18 @@ Json RoomSignalHandler::HandleSubscribe(const std::string& connection, const Sig
         auto media = FindPublishedMedia(connection, trackId);
         if (!media) return Error("Track is unavailable in this room");
         Subscription subscription{trackId, std::move(*media)};
+        const auto rids = sdp::SimulcastRids(subscription.media, "recv");
+        if (binding.contains("rid"))
+        {
+            if (!binding["rid"].is_string()) return Error("Invalid subscription RID");
+            subscription.rid = binding["rid"].get<std::string>();
+            if (std::find(rids.begin(), rids.end(), subscription.rid) == rids.end())
+                return Error("Requested RID is unavailable");
+        }
+        subscription.media.attributes.erase(std::remove_if(subscription.media.attributes.begin(),
+            subscription.media.attributes.end(), [](const auto& attr) {
+                return attr.key == "rid" || attr.key == "simulcast";
+            }), subscription.media.attributes.end());
         subscription.media.mid = mid;
         subscription.media.direction = MediaDirection::SendOnly;
         // Opus 内置 FEC 是接收端偏好，发布侧的声明只适用于上行。
@@ -990,7 +1023,7 @@ std::optional<std::string> RoomSignalHandler::SubscribeRoomTracks(Session& sessi
         }
         const auto codec = media->media == "video" ? CodecId::H264 : CodecId::OPUS;
         session.room_subscriptions.push_back(subscription.track_id);
-        if (!session.endpoint->ConfigureSubscription(subscription.track_id, sender, session.transport, codec) ||
+        if (!session.endpoint->ConfigureSubscription(subscription.track_id, sender, session.transport, codec, subscription.rid) ||
             !member.room->SubscribeTrack(member.participant->Id(), subscription.track_id))
             return "Could not connect room subscription";
     }
@@ -1281,42 +1314,57 @@ Json RoomSignalHandler::HandleParticipant(const std::string& connection, const S
 Json RoomSignalHandler::HandleRecording(const std::string& connection, const SignalRequest& request)
 {
     if (!room_recording_) return Error("Room recording is unavailable on this server");
-    const auto& room = memberships_.at(connection)->room;
+    const auto& member = *memberships_.at(connection);
+    const auto& room = member.room;
     const auto& body = request.body;
-    if (request.type == SignalRequest::Type::StopRecording)
+    if (request.type == SignalRequest::Type::StartRecording)
     {
-        const auto id = body.find("recording_id");
-
-        if (id == body.end() || !id->is_number_unsigned() || !id->get<uint64_t>())
-            return Error("Expected a positive recording_id");
-
-        const auto recording_id = id->get<uint64_t>();
-        const auto result = room_recording_->StopRoomRecording(room->Id(), recording_id);
-        if (!result)
-        {
-            return Error("Recording not found in this room");
-        }
-        const char* status = !result->finalized ? "failed" : result->files.empty() ? "empty" : "completed";
-
-        return {{"type", "recording_stopped"}, {"recording_id", recording_id},
-                {"status", status}, {"files", result->files}};
+        if (!member.caller.assignment_id.empty())
+            return Error("Start cluster room recordings through the Control HTTP API");
+        return StartRoomRecording(*room, body);
     }
+
+    const auto id = body.find("recording_id");
+    if (id == body.end() || !id->is_number_unsigned() || !id->get<uint64_t>())
+        return Error("Expected a positive recording_id");
+
+    const auto recording_id = id->get<uint64_t>();
+    if (request.type == SignalRequest::Type::GetRecording)
+    {
+        const auto status = room_recording_->GetRoomRecording(room->Id(), recording_id);
+        if (!status) return Error("Recording not found in this room");
+        return {{"type", "recording_status"}, {"recording_id", recording_id},
+                {"status", RecordingStatusName(status->state)}, {"files", status->files}};
+    }
+
+    const auto result = room_recording_->StopRoomRecording(room->Id(), recording_id);
+    if (!result) return Error("Recording not found in this room");
+    const char* status = !result->finalized ? "failed" : result->files.empty() ? "empty" : "completed";
+    return {{"type", "recording_stopped"}, {"recording_id", recording_id},
+            {"status", status}, {"files", result->files}};
+}
+
+Json RoomSignalHandler::StartRoomRecording(const room::Room& room, const Json& body)
+{
+    if (!room_recording_)
+        return {{"type", "error"}, {"code", "unavailable"}, {"error", "Room recording is unavailable on this server"}};
 
     const auto publisher = body.find("publisher_id");
-    if (publisher == body.end() || !publisher->is_string())
-    {
+    if (publisher == body.end() || !publisher->is_string() || publisher->get_ref<const std::string&>().empty())
         return Error("Expected publisher_id");
-    }
     const auto& id = publisher->get_ref<const std::string&>();
-    const auto participant = room->GetParticipant(id);
-    if (!participant) return Error("Publisher not found in this room");
+    const auto participant = room.GetParticipant(id);
+    if (!participant)
+        return {{"type", "error"}, {"code", "participant_not_found"}, {"error", "Publisher not found in this room"}};
     const auto binding = participant_connections_.find(id);
     const auto session = binding == participant_connections_.end() ? nullptr : FindSession(binding->second, false);
     if (!session || !session->media_stream || session->room_tracks.empty())
-        return Error("Participant has no active publication");
+        return {{"type", "error"}, {"code", "publication_not_active"}, {"error", "Participant has no active publication"}};
 
-    const auto recording_id = room_recording_->StartRoomRecording(room->Id(), RecordingStreamKey(session->id));
-    if (!recording_id) return Error("Could not start recording. Check the recording service and stream defaults");
+    const auto recording_id = room_recording_->StartRoomRecording(room.Id(), RecordingStreamKey(session->id));
+    if (!recording_id)
+        return {{"type", "error"}, {"code", "recording_start_rejected"},
+                {"error", "Could not start recording. Check the recording service and stream defaults"}};
     if (session->endpoint)
         for (const auto& track : participant->GetPublishedTracks())
         {
@@ -1466,6 +1514,11 @@ Json RoomSignalHandler::ControlRoom(const std::string& roomId, const std::string
         return {{"type", type == "end_room" ? "room_ended" : "room_reclaimed"}, {"room_id", roomId}, {"released", true}};
     }
     if (retired != retired_assignments_.end()) return reject("stale_assignment", "Room assignment was retired");
+    if (type == "start_recording")
+    {
+        if (room == rooms_.end()) return reject("room_not_running", "Room has no active participants");
+        return StartRoomRecording(*room->second, command);
+    }
     SignalRequest request; request.type = SignalRequest::ParseType(type); request.body = command;
     if (request.type != SignalRequest::Type::Participants && request.type != SignalRequest::Type::Participant &&
         request.type != SignalRequest::Type::UpdateParticipant && request.type != SignalRequest::Type::RemoveParticipant)

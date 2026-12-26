@@ -16,6 +16,41 @@ namespace
 {
 using namespace media;
 
+TEST(DownlinkLayers, ReservesAudioAndCommitsOnlyStableLayerChanges)
+{
+    DownlinkBandwidthAllocator allocator({100, 20, 300, 1000, 1500});
+    DownlinkDemand video{"video", false, true, 128, 900000, {150000, 450000, 900000}, 2};
+    DownlinkDemand audio{"audio", true, true, 128, 50000};
+    const auto tick = [&](uint64_t now, uint32_t bps) {
+        DownlinkBandwidthBudget budget;
+        budget.estimate_valid = true;
+        budget.measured_at_ms = now;
+        budget.target_bps = bps;
+        auto result = allocator.Allocate(budget, {video, audio}, now);
+        EXPECT_TRUE(result[1].allowed);
+        video.current_layer = result[0].layer;
+        video.required_bps = video.layer_bps[video.current_layer];
+        return result[0];
+    };
+    EXPECT_EQ(tick(0, 480000).layer, 2U);
+    EXPECT_EQ(tick(299, 480000).layer, 2U);
+    const auto low = tick(300, 480000);
+    EXPECT_TRUE(low.allowed);
+    EXPECT_EQ(low.layer, 0U);
+    EXPECT_EQ(low.bandwidth_delta_bps, -750000);
+    EXPECT_EQ(tick(400, 590000).layer, 0U);
+    EXPECT_EQ(tick(1399, 590000).layer, 0U);
+    EXPECT_EQ(tick(1400, 590000).layer, 1U);
+    EXPECT_EQ(tick(1500, 1000000).layer, 1U);
+    EXPECT_EQ(tick(2500, 1000000).layer, 1U);
+    EXPECT_TRUE(tick(2600, 180000).allowed);
+    EXPECT_FALSE(tick(2900, 180000).allowed);
+    EXPECT_FALSE(tick(3000, 230000).allowed);
+    const auto resumed = tick(4000, 230000);
+    EXPECT_TRUE(resumed.allowed);
+    EXPECT_EQ(resumed.layer, 0U);
+}
+
 TEST(RtpForwardingState, ResumesAcrossSequenceAndTimestampWrapAndRejectsOldPackets)
 {
     rtsp::RtpForwardingState state;
