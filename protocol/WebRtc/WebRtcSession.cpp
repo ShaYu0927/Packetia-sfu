@@ -597,9 +597,15 @@ bool WebRtcSession::AllowsRtp(const std::vector<uint8_t>& packet, bool sending)
 void WebRtcSession::HandleEncryptedRtp(network::transport::ReceivedDatagram datagram)
 {
     if (!srtp_ready_) return;
+    const auto trace = media_latency::BeginPacket(datagram.receive_steady_ns);
     auto plaintext = datagram.payload.ToVector();
-    if (!srtp_->UnprotectRtp(plaintext) || !AllowsRtp(plaintext, false)) return;
-    endpoint_->OnMediaPacket(ReceivedMediaPacket(MediaPacketType::Rtp, transport_->Id(), datagram.receive_time_ms, std::move(plaintext)));
+    const auto decrypt_start = trace ? media_latency::NowNs() : 0;
+    if (!srtp_->UnprotectRtp(plaintext)) return;
+    if (trace) media_latency::Observe(media_latency::Stage::SrtpUnprotect, decrypt_start, media_latency::NowNs());
+    if (!AllowsRtp(plaintext, false)) return;
+    ReceivedMediaPacket packet(MediaPacketType::Rtp, transport_->Id(), datagram.receive_time_ms, std::move(plaintext));
+    packet.latency_trace = trace;
+    endpoint_->OnMediaPacket(std::move(packet));
 }
 
 void WebRtcSession::HandleEncryptedRtcp(network::transport::ReceivedDatagram datagram)
@@ -619,9 +625,13 @@ bool WebRtcSession::SendRtp(std::vector<uint8_t> packet)
 bool WebRtcSession::SendRtpWithCompletion(std::vector<uint8_t> packet,
                                           std::function<bool()> valid, std::function<void()> on_sent)
 {
-    return state_ == WebRtcSessionState::Connected && CheckIceLiveness() && srtp_ready_ && AllowsRtp(packet, true) &&
-        srtp_->ProtectRtp(packet) && transport_->SendWithCompletion(Protocol::Rtp, packet.data(), packet.size(),
-            std::move(valid), std::move(on_sent)) == SendResult::Ok;
+    if (state_ != WebRtcSessionState::Connected || !CheckIceLiveness() || !srtp_ready_ ||
+        !AllowsRtp(packet, true)) return false;
+    const auto encrypt_start = media_latency::CurrentSend() ? media_latency::NowNs() : 0;
+    if (!srtp_->ProtectRtp(packet)) return false;
+    if (encrypt_start) media_latency::Observe(media_latency::Stage::SrtpProtect, encrypt_start, media_latency::NowNs());
+    return transport_->SendWithCompletion(Protocol::Rtp, packet.data(), packet.size(),
+        std::move(valid), std::move(on_sent)) == SendResult::Ok;
 }
 
 bool WebRtcSession::SendRtcp(std::vector<uint8_t> packet)

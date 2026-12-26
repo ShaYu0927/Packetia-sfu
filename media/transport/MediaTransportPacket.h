@@ -3,9 +3,11 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <utility>
 #include <vector>
 #include "SharedBuffer.h"
+#include "MediaLatency.h"
 
 enum class MediaPacketType
 {
@@ -80,6 +82,8 @@ public:
     uint64_t receive_time_ms = 0;
     int channel = kNoChannel;
     common::SharedBuffer payload;
+    // An engaged empty trace means the transport already decided against sampling.
+    std::optional<media_latency::PacketTrace> latency_trace;
 };
 
 #endif /* _MEDIA_TRANSPORT_PACKET_H_ */

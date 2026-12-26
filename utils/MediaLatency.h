@@ -31,7 +31,8 @@ enum class Stage : std::size_t
 {
     Ingress, WorkerQueue, BeforeForward, Fanout,
     UdpSend, UdpTotal, TcpSend, TcpTotal,
-    SubscriberQueue, AudioPacerQueue, VideoPacerQueue, UdpQueue, Count
+    SubscriberQueue, AudioPacerQueue, VideoPacerQueue, UdpQueue,
+    SrtpUnprotect, SrtpProtect, UdpSocketSend, Count
 };
 
 enum class Counter : std::size_t
@@ -67,7 +68,7 @@ struct Snapshot
 
 // Sampling is selected once at ingress, so every subscriber of a sampled
 // input carries the same trace. Config is read once from the environment.
-PacketTrace BeginPacket() noexcept;
+PacketTrace BeginPacket(uint64_t receive_steady_ns = 0) noexcept;
 void Count(Counter counter) noexcept;
 void Observe(Stage stage, uint64_t start_ns, uint64_t end_ns) noexcept;
 void WorkerStarted(PacketTrace& packet) noexcept;

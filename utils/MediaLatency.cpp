@@ -68,7 +68,8 @@ thread_local LocalState local;
 constexpr const char* kStageNames[] = {
     "ingress", "worker_queue", "before_forward", "fanout",
     "udp_send", "udp_total", "tcp_send", "tcp_total",
-    "subscriber_queue", "audio_pacer_queue", "video_pacer_queue", "udp_queue"
+    "subscriber_queue", "audio_pacer_queue", "video_pacer_queue", "udp_queue",
+    "srtp_unprotect", "srtp_protect", "udp_socket_send"
 };
 constexpr const char* kCounterNames[] = {
     "ingress_sampled", "worker_started", "queue_dropped", "forward_inputs",
@@ -112,12 +113,12 @@ uint64_t Histogram::PercentileUs(unsigned percentile) const noexcept
     return CeilUs(max_ns_);
 }
 
-PacketTrace BeginPacket() noexcept
+PacketTrace BeginPacket(uint64_t receive_steady_ns) noexcept
 {
     const auto every = Config().sample_every;
     if (every == 0 || local.sample_counter++ % every != 0) return {};
     Count(Counter::IngressSampled);
-    return {NowNs(), 0, 0};
+    return {receive_steady_ns ? receive_steady_ns : NowNs(), 0, 0};
 }
 
 void Count(Counter counter) noexcept { ++local.stats.counters[static_cast<std::size_t>(counter)]; }

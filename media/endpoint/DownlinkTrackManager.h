@@ -169,7 +169,8 @@ private:
      * @param reason 触发状态变化的原因。
      * @param now_ms 当前单调时钟时间，单位为毫秒。
      */
-    void TraceState(const Subscription& route, DownlinkBandwidthState before, const char* reason, uint64_t now_ms) const;
+    void TraceState(const Subscription& route, DownlinkBandwidthState before, const char* reason, uint64_t now_ms,
+                    std::optional<size_t> pacer_discarded_packets = std::nullopt) const;
 
     /** @brief 从完整关键帧恢复转发。发送失败时重新等待关键帧。 */
     void SendRecoveredVideo(Subscription& route, const rtsp::VideoResumeBuffer::Frame& packets,

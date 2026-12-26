@@ -355,19 +355,35 @@ void DownlinkTrackManager::SendRecoveredVideo(Subscription& route, const rtsp::V
     route.sender->BeginDiscontinuity();
     route.bandwidth_state.store(DownlinkBandwidthState::Forwarding);
     media_latency::PacketScope recovery_scope({});
-    bool trace_recovery_start = QosTraceEnabled();
+    const bool trace = QosTraceEnabled();
+    size_t accepted = 0;
     for (const auto& packet : packets)
     {
-        if (!route.sender->InputRtpPacket(packet.data(), packet.size(), trace_recovery_start))
-        {
-            route.bandwidth_state.store(DownlinkBandwidthState::WaitingKeyFrame);
-            TraceState(route, DownlinkBandwidthState::Forwarding, "recovery_send_rejected", now_ms);
-            route.sender->BeginDiscontinuity();
-            route.next_keyframe_request_ms = 0;
-            return;
-        }
-        trace_recovery_start = false;
+        if (!route.sender->InputRtpPacket(packet.data(), packet.size(), trace && accepted == 0)) break;
+        ++accepted;
     }
+    const bool complete = accepted == packets.size();
+    if (trace) try
+    {
+        const auto started = route.keyframe_wait_started_ms;
+        WriteQosEvent("qos_video_recovery", {{"transport_id", route.transport_id}, {"monotonic_ms", now_ms},
+            {"source_track_id", route.source_track_id}, {"sender_ssrc", route.sender->GetSsrc()},
+            {"selected_rid", route.SelectedRid()}, {"media_generation", route.media_queue->generation.load()},
+            {"keyframe_source", reason}, {"outcome", complete ? "queued" : "enqueue_rejected"},
+            {"keyframe_packets", packets.size()}, {"accepted_packets", accepted},
+            {"keyframe_wait_ms", started && now_ms >= *started
+                ? std::optional<uint64_t>(now_ms - *started) : std::nullopt}});
+    }
+    catch (...) {}
+    if (!complete)
+    {
+        route.bandwidth_state.store(DownlinkBandwidthState::WaitingKeyFrame);
+        TraceState(route, DownlinkBandwidthState::Forwarding, "recovery_send_rejected", now_ms);
+        route.sender->BeginDiscontinuity();
+        route.next_keyframe_request_ms = 0;
+        return;
+    }
+    route.keyframe_wait_started_ms.reset();
     TraceState(route, DownlinkBandwidthState::WaitingKeyFrame, reason, now_ms);
 }
 
@@ -376,12 +392,22 @@ void DownlinkTrackManager::ApplyVideoAllocation(Subscription& route, const Downl
 {
     const auto state = route.bandwidth_state.load();
     const bool allowed = !route.bandwidth_policy.enabled || allocation.allowed;
-    if (allowed && !route.layers.empty() && allocation.layer != route.selected_layer.load())
+    const auto previous_layer = route.selected_layer.load();
+    if (allowed && !route.layers.empty() && allocation.layer != previous_layer)
     {
         const auto generation = route.media_queue->generation.fetch_add(1) + 1;
         route.bandwidth_state.store(DownlinkBandwidthState::WaitingKeyFrame);
-        route.send_transport->DiscardQueuedMedia(route.media_queue, generation);
+        const auto discarded = route.send_transport->DiscardQueuedMedia(route.media_queue, generation);
         route.selected_layer.store(allocation.layer);
+        route.keyframe_wait_started_ms = now_ms;
+        if (QosTraceEnabled()) try
+        {
+            WriteQosEvent("qos_layer_switch", {{"transport_id", route.transport_id}, {"monotonic_ms", now_ms},
+                {"source_track_id", route.source_track_id}, {"sender_ssrc", route.sender->GetSsrc()},
+                {"from_rid", route.layers[previous_layer].rid}, {"to_rid", route.SelectedRid()},
+                {"media_generation", generation}, {"pacer_discarded_packets", discarded}});
+        }
+        catch (...) {}
         route.sender->BeginDiscontinuity(true);
         route.recovery.Reset();
         route.next_keyframe_request_ms = 0;
@@ -390,6 +416,7 @@ void DownlinkTrackManager::ApplyVideoAllocation(Subscription& route, const Downl
     else if (!allowed && state != DownlinkBandwidthState::Paused)
     {
         route.bandwidth_state.store(DownlinkBandwidthState::Paused);
+        route.keyframe_wait_started_ms.reset();
         route.sender->BeginDiscontinuity();
         route.recovery.Reset();
         TraceState(route, state, "allocation_denied", now_ms);
@@ -399,13 +426,14 @@ void DownlinkTrackManager::ApplyVideoAllocation(Subscription& route, const Downl
         route.bandwidth_state.store(DownlinkBandwidthState::WaitingKeyFrame);
 
         const auto generation = route.media_queue->generation.fetch_add(1) + 1;
-        route.send_transport->DiscardQueuedMedia(route.media_queue, generation);
+        const auto discarded = route.send_transport->DiscardQueuedMedia(route.media_queue, generation);
         route.sender->BeginDiscontinuity();
 
         route.recovery.Restart();
+        route.keyframe_wait_started_ms = now_ms;
         route.next_keyframe_request_ms = 0;
         const char* reason = allocation.resumed_after_probe ? "allocation_allowed_after_probe" : "allocation_allowed";
-        TraceState(route, state, reason, now_ms);
+        TraceState(route, state, reason, now_ms, discarded);
         const auto cached = route.recovery.TakeCached(now_ms);
         if (!cached.empty() && route.CanDeliver() && network_available)
             SendRecoveredVideo(route, cached, "cached_keyframe", now_ms);
@@ -419,7 +447,8 @@ void DownlinkTrackManager::ApplyVideoAllocation(Subscription& route, const Downl
 }
 
 void DownlinkTrackManager::TraceState(const Subscription& route, DownlinkBandwidthState before,
-                                      const char* reason, uint64_t now_ms) const
+                                      const char* reason, uint64_t now_ms,
+                                      std::optional<size_t> pacer_discarded_packets) const
 {
     if (!QosTraceEnabled()) return;
     const auto after = route.bandwidth_state.load();
@@ -438,7 +467,8 @@ void DownlinkTrackManager::TraceState(const Subscription& route, DownlinkBandwid
         {"path_epoch", controller ? std::optional<uint64_t>(controller->PathEpoch()) : std::nullopt},
         {"source_track_id", route.source_track_id}, {"sender_ssrc", route.sender->GetSsrc()},
         {"from", name(before)}, {"to", name(after)}, {"reason", reason},
-        {"selected_rid", route.SelectedRid()}, {"required_bps", RequiredBitrate(route)}});
+        {"selected_rid", route.SelectedRid()}, {"required_bps", RequiredBitrate(route)},
+        {"media_generation", route.media_queue->generation.load()}, {"pacer_discarded_packets", pacer_discarded_packets}});
 }
 
 uint32_t DownlinkTrackManager::RequiredBitrate(const Subscription& route) const
@@ -531,7 +561,9 @@ void DownlinkTrackManager::Tick(uint64_t now_ms, bool force)
                 route->sender->BeginDiscontinuity();
                 route->recovery.Reset();
                 route->next_keyframe_request_ms = 0;
-                if (route->bandwidth_state.load() == DownlinkBandwidthState::Forwarding)
+                const auto state = route->bandwidth_state.load();
+                if (state != DownlinkBandwidthState::Paused) route->keyframe_wait_started_ms = now_ms;
+                if (state == DownlinkBandwidthState::Forwarding)
                 {
                     route->bandwidth_state.store(DownlinkBandwidthState::WaitingKeyFrame);
                     TraceState(*route, DownlinkBandwidthState::Forwarding, "path_changed", now_ms);

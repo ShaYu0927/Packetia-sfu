@@ -98,6 +98,7 @@ struct Subscription
     bool audio = false;
     rtsp::VideoResumeBuffer recovery;
     uint64_t next_keyframe_request_ms = 0;
+    std::optional<uint64_t> keyframe_wait_started_ms;
 
     bool Closed() const
     {

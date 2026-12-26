@@ -15,7 +15,8 @@ MediaPacketIngressResult MediaEndpointIngress::OnMediaPacket(ReceivedMediaPacket
         return MediaPacketIngressResult::Dropped;
     }
     const auto trace = packet.type == MediaPacketType::Rtp
-        ? media_latency::BeginPacket() : media_latency::PacketTrace{};
+        ? (packet.latency_trace ? *packet.latency_trace : media_latency::BeginPacket())
+        : media_latency::PacketTrace{};
 
     WorkJob job{};
     job.target_id = endpoint_id_;

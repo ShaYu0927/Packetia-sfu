@@ -88,6 +88,12 @@ void UdpDatagramTransport::OnDatagram(const network::SocketAddr& source,
                                       const uint8_t* data,
                                       size_t size)
 {
+    OnDatagramAt(source, data, size, 0);
+}
+
+void UdpDatagramTransport::OnDatagramAt(const network::SocketAddr& source, const uint8_t* data,
+                                        size_t size, uint64_t received_steady_us)
+{
     if (!IsWritable() || !data || size == 0 || source.len == 0)
     {
         return;
@@ -100,7 +106,9 @@ void UdpDatagramTransport::OnDatagram(const network::SocketAddr& source,
     }
     if (sink)
     {
-        ReceivedDatagram packet(id_, Timestamp::NowMs(), source, data, size);
+        const auto delivered_us = Timestamp::NowUs();
+        ReceivedDatagram packet(id_, delivered_us / 1000, source, data, size);
+        packet.receive_steady_ns = (received_steady_us ? received_steady_us : delivered_us) * 1000;
         if (packet.IsValid()) sink->OnDatagram(std::move(packet));
     }
 }

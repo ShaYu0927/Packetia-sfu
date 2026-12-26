@@ -35,15 +35,20 @@ try
     const uint8_t rtp[] = {0x80, 96, 0, 1, 0, 0, 0, 1, 0, 0, 0, 42, 1};
     media::transport::MediaEndpointIngress ingress(7);
     const auto before = NowNs();
-    CHECK(ingress.OnMediaPacket(ReceivedMediaPacket(MediaPacketType::Rtp, 7, 999999999,
-        rtp, sizeof(rtp))) == MediaPacketIngressResult::Accepted);
+    const auto started = BeginPacket(before);
+    ReceivedMediaPacket sampled(MediaPacketType::Rtp, 7, 999999999, rtp, sizeof(rtp));
+    sampled.latency_trace = started;
+    CHECK(ingress.OnMediaPacket(std::move(sampled)) == MediaPacketIngressResult::Accepted);
     CHECK(ingress.OnMediaPacket(ReceivedMediaPacket(MediaPacketType::Rtp, 7, 999999999,
         rtp, sizeof(rtp))) == MediaPacketIngressResult::Dropped);
+    ReceivedMediaPacket unsampled(MediaPacketType::Rtp, 7, 999999999, rtp, sizeof(rtp));
+    unsampled.latency_trace = PacketTrace{};
+    CHECK(ingress.OnMediaPacket(std::move(unsampled)) == MediaPacketIngressResult::Dropped);
     const auto after_queue = NowNs();
     release.set_value();
     const auto trace = received.get();
     WorkerService::destroy_all(true);
-    CHECK(trace.ingress_ns >= before);
+    CHECK(trace.ingress_ns == before);
     CHECK(trace.enqueue_ns >= trace.ingress_ns && trace.enqueue_ns <= after_queue);
     CHECK(trace.worker_ns >= after_queue);
     const auto stats = TakeSnapshot();

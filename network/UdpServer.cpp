@@ -143,12 +143,15 @@ UdpServer::SendResult UdpServer::TrySendTo(const network::SocketAddr& dst,
             if (trace) media_latency::Count(media_latency::Counter::UdpFailed);
             return;
         }
+        const auto send_start = trace ? media_latency::NowNs() : 0;
         const int n = sock_.SendTo(dst, data, len);
-        if (trace)
+        if (trace && n == 0)
         {
-            if (n == 0) media_latency::SocketSent(trace, false, media_latency::NowNs());
-            else media_latency::Count(media_latency::Counter::UdpFailed);
+            const auto sent_at = media_latency::NowNs();
+            media_latency::Observe(media_latency::Stage::UdpSocketSend, send_start, sent_at);
+            media_latency::SocketSent(trace, false, sent_at);
         }
+        else if (trace) media_latency::Count(media_latency::Counter::UdpFailed);
         result = n == 0 ? SendResult::Sent :
             n == -1 ? SendResult::NotWritable : SendResult::Failed;
     });

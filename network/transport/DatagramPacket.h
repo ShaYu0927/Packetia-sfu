@@ -23,6 +23,7 @@ struct ReceivedDatagram
 {
     uint64_t transport_id = 0;
     uint64_t receive_time_ms = 0;
+    uint64_t receive_steady_ns = 0;
     network::SocketAddr remote{};
     common::SharedBuffer payload;
 

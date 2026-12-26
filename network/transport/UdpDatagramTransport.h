@@ -40,6 +40,8 @@ public:
     void OnDatagram(const network::SocketAddr& source,
                     const uint8_t* data,
                     size_t size) override;
+    void OnDatagramAt(const network::SocketAddr& source, const uint8_t* data, size_t size,
+                      uint64_t received_steady_us);
     void OnClosed(int reason) override;
     void OnError(int error) override;
 

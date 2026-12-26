@@ -265,6 +265,10 @@ C++ 测试验证可重复的算法行为。`check:quality` 和 `check` 验证本
 在 700 kbps 和解除限速两个阶段，测试分别要求解码帧计数不回退、至少两个采样窗口有新帧，
 并且首次检测到解码进展后，连续无新帧时长小于 2.5 秒（容许两个约一秒的空窗口及采样抖动）。
 这些检查允许恢复前有等待时间，首个有新帧的窗口仍需单独对比。
+每个阶段也报告 `video_layer_switches`、`video_recovery_attempts` 和 `video_recovery_keyframe_feedback`。
+切层事件包含前后 RID、媒体代次和 Pacer 立即清除的旧包数。恢复事件记录等待关键帧的时长、
+关键帧来源及发送路径接受的包数。Simulcast 实验要求每次预期切层都能找到同代次的关键帧入队记录。
+TWCC 确认的关键帧单独显示，浏览器解码进展仍由浏览器采样验证。
 
 追帧测量可运行 `PACKETIA_SIMULCAST=1 PACKETIA_VIDEO_AGE=1 npm run check:weak-network`。
 测试在合成画面顶部写入带校验的毫秒时间码，接收端用 `requestVideoFrameCallback` 读取画面，

@@ -5,7 +5,7 @@ import {setTimeout as delay} from 'node:timers/promises';
 import {fileURLToPath} from 'node:url';
 import {chromium} from 'playwright';
 import {readDemoSettings} from './demo-config.mjs';
-import {readQosLog, selectRoom, summarizeQos} from './qos-log.mjs';
+import {readQosLog, selectRoom, summarizeQos, summarizeVideoEvents} from './qos-log.mjs';
 import {impairments, openDownlinkProxy} from './weak-network-udp.mjs';
 import {agePercentiles, installVideoAgeMeter, summarizeVideoAge} from './video-age.mjs';
 
@@ -255,6 +255,7 @@ function summarizePhase({samples, started_at_ms, ended_at_ms}, records) {
       r.data.feedback_valid && r.data.bwe_estimate_valid).length,
     video_fps: (last.receive.state.frames - first.receive.state.frames) / seconds,
     ...summarizeVideoProgress(samples, started_at_ms),
+    ...summarizeVideoEvents(inPhase, started_at_ms),
     audio_bytes: last.receive.state.audioBytes - first.receive.state.audioBytes,
     audio_windows_with_packets: samples.slice(1).filter((entry, index) =>
       entry.receive.state.audioBytes > samples[index].receive.state.audioBytes).length,
@@ -266,7 +267,9 @@ function summarizePhase({samples, started_at_ms, ended_at_ms}, records) {
     video_freezes: first.receive.freeze_count === null || last.receive.freeze_count === null ? null :
       last.receive.freeze_count - first.receive.freeze_count,
     final_bwe_target_bps: targets.at(-1) ?? null,
-    track_transitions: states.map(record => ({to: record.data.to, reason: record.data.reason,
+    track_transitions: states.map(record => ({from: record.data.from, to: record.data.to, reason: record.data.reason,
+      media_generation: record.data.media_generation ?? null,
+      pacer_discarded_packets: record.data.pacer_discarded_packets ?? null,
       elapsed_ms: Date.parse(record.timestamp) - started_at_ms})),
     first_forwarding_ms: resumed ? Date.parse(resumed.timestamp) - started_at_ms : null,
     video_pauses_while_forwarding: states.filter(record =>
@@ -363,6 +366,17 @@ try {
     assert.ok(low, 'No lower resolution decoded under the bottleneck');
     assert.ok([...partial.samples, ...recovered.samples].some(s => s.receive.video.width > low.receive.video.width),
       'No higher resolution decoded after recovery');
+    const downgrade = limited.summary.video_layer_switches.find(event => event.from_rid === 'f' && event.to_rid === 'q');
+    const upgrade = [...partial.summary.video_layer_switches, ...recovered.summary.video_layer_switches]
+      .find(event => event.from_rid === 'q' && event.to_rid === 'f');
+    assert.ok(downgrade && upgrade, 'Missing SFU downgrade or upgrade event');
+    const attempts = [limited, partial, recovered].flatMap(phase => phase.summary.video_recovery_attempts);
+    for (const transition of [downgrade, upgrade]) {
+      assert.ok(attempts.some(event => event.sender_ssrc === transition.sender_ssrc &&
+        event.media_generation === transition.media_generation && event.selected_rid === transition.to_rid &&
+        event.outcome === 'queued' && event.accepted_packets > 0),
+      `No recovery keyframe queued for RID ${transition.to_rid}, generation ${transition.media_generation}`);
+    }
   }
   if (impairment) {
     const recovery = result.phases[2].summary;

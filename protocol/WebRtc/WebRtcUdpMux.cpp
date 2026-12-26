@@ -1,4 +1,5 @@
 #include "WebRtcUdpMux.h"
+#include "TimeUtil.h"
 
 #include "Stun.h"
 #include "DatagramProtocolClassifier.h"
@@ -106,6 +107,7 @@ void WebRtcUdpMux::OnDatagram(const network::SocketAddr& source,
 try
 {
     if (!data || size == 0 || source.len == 0) return;
+    const auto received_steady_us = Timestamp::NowUs();
     std::unique_lock<std::mutex> lock(mutex_);
     if (closed_) return;
     using Classifier = network::transport::DatagramProtocolClassifier;
@@ -135,14 +137,14 @@ try
     lock.unlock();
     if (!dispatch)
     {
-        if (active->load()) transport->OnDatagram(source, data, size);
+        if (active->load()) transport->OnDatagramAt(source, data, size, received_steady_us);
         return;
     }
     const auto packet = common::SharedBuffer::TryCopy(data, size);
     if (packet.Empty()) return;
     // 有界投递，队列中的旧 ICE 代次或已注销会话不能再次交付。
-    dispatch([transport, active, source, packet] {
-        if (active->load()) transport->OnDatagram(source, packet.Data(), packet.Size());
+    dispatch([transport, active, source, packet, received_steady_us] {
+        if (active->load()) transport->OnDatagramAt(source, packet.Data(), packet.Size(), received_steady_us);
     }, packet.StorageSize());
 }
 catch (const std::bad_alloc&) {} // Drop under memory pressure; keep IO alive.
